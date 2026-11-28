@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import * as Popover from '@radix-ui/react-popover';
 import * as Tooltip from '@radix-ui/react-tooltip';
-import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bot, BrainCircuit, ChartNoAxesColumnIncreasing, Check, ChevronDown, Clock3, Code2, Copy, FolderGit2, GitBranch, GitBranchPlus, HelpCircle, ListChecks, ListTodo, Monitor, Moon, PanelRightClose, PanelRightOpen, Paperclip, Plus, Puzzle, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, Sun, WandSparkles, Zap } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bot, BrainCircuit, ChartNoAxesColumnIncreasing, Check, ChevronDown, Clock3, Code2, Copy, FolderGit2, GitBranch, GitBranchPlus, LayoutGrid, HelpCircle, ListChecks, ListTodo, Monitor, Moon, PanelRightClose, PanelRightOpen, Paperclip, Plus, Puzzle, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, Sun, WandSparkles, Zap } from 'lucide-react';
 import type { Mode, PlanCard as Plan, PlanDecision, PlanStep, ProjectView, RunView, SessionDetail, SessionView, Snapshot, RunMetrics } from '../api/types';
 import CollapsibleBlock from './CollapsibleBlock';
 import MaestroLogo from './MaestroLogo';
@@ -28,6 +28,7 @@ import ComposerControls from './ComposerControls';
 import RightPanel from './RightPanel';
 import type { ExplorerViewState } from './ExplorerPanel';
 import ExtensionsView from './ExtensionsView';
+import AppsView from './AppsView';
 import useExtensions, { type ExtensionsController } from '../hooks/useExtensions';
 import useSlashSources from '../hooks/useSlashSources';
 import { extensionsApi } from '../api/extensions';
@@ -212,7 +213,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const [navigation, setNavigation] = useState<UiView>(() => {
     try {
       const saved = sessionStorage.getItem(navStorageKey);
-      if (saved && (['agents', 'activity', 'automations', 'extensions', 'sandbox'] as UiView[]).includes(saved as UiView)) {
+      if (saved && (['agents', 'activity', 'automations', 'apps', 'extensions', 'sandbox'] as UiView[]).includes(saved as UiView)) {
         return saved as UiView;
       }
     } catch { /* Storage unavailable. */ }
@@ -543,6 +544,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
       { id: 'new-project', label: '新建项目…', icon: <FolderGit2 size={14} />, run: () => setNewProjectOpen(true) },
       { id: 'agents', label: 'Go to Agents', icon: <Bot size={14} />, run: () => setNavigation('agents') },
       { id: 'activity', label: 'Go to Activity', hint: formatShortcut(preferences.shortcuts.activity), icon: <ChartNoAxesColumnIncreasing size={14} />, run: () => setNavigation('activity') },
+      { id: 'apps', label: 'Go to Apps', icon: <LayoutGrid size={14} />, run: () => setNavigation('apps') },
       { id: 'extensions', label: 'Go to Extensions', hint: formatShortcut(preferences.shortcuts.extensions), icon: <Puzzle size={14} />, run: () => setNavigation('extensions') },
       { id: 'sandbox', label: 'Go to Architecture Sandbox', icon: <GitBranchPlus size={14} />, run: () => setNavigation('sandbox') },
       { id: 'automations', label: 'Go to Automations', icon: <Zap size={14} />, run: () => setNavigation('automations') },
@@ -683,6 +685,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
         <nav className="primary-navigation" aria-label="核心导航">
           <button className="navigation-item" aria-current={navigation === 'agents' ? 'page' : undefined} onClick={() => setNavigation('agents')}><Bot size={17} strokeWidth={1.5} /><span>{text.agents}</span><span className="navigation-count">{c.sessions.length}</span></button>
           <button className="navigation-item" aria-current={navigation === 'automations' ? 'page' : undefined} onClick={() => setNavigation('automations')}><Zap size={17} strokeWidth={1.5} /><span>{text.automations}</span><span className="soon-label">待接入</span></button>
+          <button className="navigation-item" aria-current={navigation === 'apps' ? 'page' : undefined} onClick={() => setNavigation('apps')}><LayoutGrid size={17} strokeWidth={1.5} /><span>{text.apps}</span>{preview && <span className="soon-label">示例</span>}</button>
           <button className="navigation-item" aria-current={navigation === 'extensions' ? 'page' : undefined} onClick={() => setNavigation('extensions')}><Puzzle size={17} strokeWidth={1.5} /><span>{text.extensions}</span>{preview && <span className="soon-label">模拟</span>}</button>
           <button className="navigation-item" aria-current={navigation === 'sandbox' ? 'page' : undefined} onClick={() => setNavigation('sandbox')}><GitBranchPlus size={17} strokeWidth={1.5} /><span>{text.sandbox}</span></button>
         </nav>
@@ -732,9 +735,9 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
         </div>
       </aside>
       } conversation={
-      <main aria-label={navigation === 'activity' ? 'Activity 工作区' : 'Agent 对话'} className={`conversation-pane${c.pendingQuestion ? ' has-question' : ''}`}>
+      <main aria-label={navigation === 'activity' ? 'Activity 工作区' : navigation === 'apps' ? '应用连接工作区' : 'Agent 对话'} className={`conversation-pane${c.pendingQuestion ? ' has-question' : ''}`}>
         <header className="conversation-header">
-          <div className="conversation-title">{navigation !== 'agents' && <button type="button" className="back-to-chat" onClick={() => setNavigation('agents')}>← {text.backToChat}</button>}<span className="eyebrow">{navigation === 'agents' ? text.agentSession : text.workspace}</span><h2>{navigation === 'agents' ? session?.title ?? text.newAgent : navigation === 'activity' ? text.workspaceOverview : navigation === 'extensions' ? text.extensions : navigation === 'sandbox' ? text.sandbox : text.automations}</h2></div>
+          <div className="conversation-title">{navigation !== 'agents' && <button type="button" className="back-to-chat" onClick={() => setNavigation('agents')}>← {text.backToChat}</button>}<span className="eyebrow">{navigation === 'agents' ? text.agentSession : text.workspace}</span><h2>{navigation === 'agents' ? session?.title ?? text.newAgent : navigation === 'activity' ? text.workspaceOverview : navigation === 'apps' ? text.apps : navigation === 'extensions' ? text.extensions : navigation === 'sandbox' ? text.sandbox : text.automations}</h2></div>
           <div className="header-actions"><IconButton label="切换右侧面板" onClick={() => setReviewOpen(!reviewOpen)}>{reviewOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}</IconButton>
             <IconButton label="打开设置" onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></IconButton></div>
         </header>
@@ -745,7 +748,8 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
         {navigation === 'agents' && planSteps.length > 0 && <TaskPlanPanel steps={planSteps} running={planRunning} variant="card" />}
         {navigation === 'activity' ? <Suspense fallback={<div role="status" className="dashboard-loading">Loading dashboard…</div>}>
           <ActivityDashboard data={dashboardData} projectName={activityScopes.find((scope) => scope.id === activityScope)?.name ?? '全部项目'} scopes={activityScopes} scope={activityScope} onScopeChange={setActivityScope} onBack={() => setNavigation('agents')} loading={!preview && !liveDashboard && !activityError} error={activityError} />
-        </Suspense> : navigation === 'extensions' ? <ExtensionsView controller={extensions} onConfigureAgent={(name) => { setAgentFocus({ name, tick: Date.now() }); setSettingsOpen(true); }} />
+        </Suspense> : navigation === 'apps' ? <AppsView preview={preview} />
+          : navigation === 'extensions' ? <ExtensionsView controller={extensions} onConfigureAgent={(name) => { setAgentFocus({ name, tick: Date.now() }); setSettingsOpen(true); }} />
           : navigation === 'sandbox' ? <Suspense fallback={<div role="status" className="dashboard-loading">Loading sandbox…</div>}><ArchitectureSandbox preview={preview} extensions={extensions} trace={c.architectureTrace ?? null} /></Suspense> : navigation === 'automations' ? <div className="automation-page"><span className="welcome-icon"><Zap size={27} strokeWidth={1.25} /></span><h3>Your agents, on autopilot.</h3><p>定时执行重复性任务，让专注留给更重要的工作。</p><div className="automation-placeholder"><Clock3 size={19} /><div><strong>Scheduled agents</strong><p>自动任务尚未接入后端，本次重构仅展示入口。</p></div><span className="soon-label">Coming soon</span></div><button className="button-ghost" onClick={() => setNavigation('agents')}>返回 Agents<ArrowUpRight size={14} /></button></div>
           : <>
             <ChatStream historyRef={history} runs={c.runs} loadingSession={c.loadingSession}

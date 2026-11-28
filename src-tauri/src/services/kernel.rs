@@ -19,11 +19,11 @@ use crate::{
         policy::{self, ToolEffect, ToolGate},
         AppResult, ChatMessage, EventData, KernelEvent, Mode, PlanCard, PlanDecision, PlanDraft,
         ProjectView, RunMetrics, RunStatus, RunView, SessionDetail, SessionView, Snapshot,
-        format_answers, parse_questions, validate_answers, ApprovalCandidate, ApprovalDecision, ApprovalRule, ReasoningSegment, RunPart,
+        format_answers, parse_questions, validate_answers, validate_connector_name, validate_poll_seconds, ApprovalCandidate, ApprovalDecision, ApprovalRule, ReasoningSegment, RunPart,
         canonical_json, line_change_counts, merge_file_changes, ArmedObligation, ContextCompaction, GraphDecision, HistoryEntry,
-        MAX_RULE_PATTERN_CHARS, TraceStatus, TraceStep,
-        CommandScope, Question, QuestionAnswer, RunMessage, SubagentStatus,
-        SubagentTokenKind, SubagentView, ToolCallView, ToolPhase, ToolSpec, WorkspaceTrustStatus,
+        MAX_RULE_PATTERN_CHARS, MAX_CONNECTORS, MAX_SELECTED_BOARDS, DEFAULT_POLL_SECONDS, TraceStatus, TraceStep,
+        CommandScope, ConnectorKind, ConnectorStatus, ConnectorView, Question, QuestionAnswer, RunMessage, SubagentStatus,
+        SubagentTokenKind, SubagentView, ToolCallView, ToolPhase, ToolSpec, TrelloBoardSnapshot, TrelloBoardSummary, WorkspaceTrustStatus,
     },
     services::{agent_loop, extensions::ExtensionManager, tool_router::{ToolOutcome, ToolRouter}},
 };
@@ -205,6 +205,11 @@ pub struct Kernel {
     /// 上次 MCP 恢复所见到的工作区根——root 变更时幂等补跑一次恢复
     ///（启动恢复时 root 尚未就位，工作区相对命令的解析不同）。
     mcp_restored_for: Mutex<Option<PathBuf>>,
+    connector_worker: StdMutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    connector_syncing: StdMutex<HashSet<i64>>,
+    /// Unix timestamp before which a connector must not be polled again.
+    connector_backoff: StdMutex<HashMap<i64, i64>>,
+    connector_failures: StdMutex<HashMap<i64, u32>>,
 }
 
 impl Kernel {
@@ -240,6 +245,10 @@ impl Kernel {
             credentials,
             self_ref: std::sync::OnceLock::new(),
             mcp_restored_for: Mutex::new(None),
+            connector_worker: StdMutex::new(None),
+            connector_syncing: StdMutex::new(HashSet::new()),
+            connector_backoff: StdMutex::new(HashMap::new()),
+            connector_failures: StdMutex::new(HashMap::new()),
         });
         let _ = kernel.self_ref.set(Arc::downgrade(&kernel));
         // 全局架构规则不依赖工作区，启动即装载（项目规则随 set_workspace_root 生效）。
@@ -270,6 +279,12 @@ impl Kernel {
     fn emit_extensions_changed(&self) {
         if let Ok(mut state) = self.state.try_lock() {
             self.emit_locked(&mut state, EventData::ExtensionsChanged);
+        }
+    }
+
+    pub(crate) fn emit_connector_event(&self, data: EventData) {
+        if let Ok(mut state) = self.state.try_lock() {
+            self.emit_locked(&mut state, data);
         }
     }
 
@@ -3011,6 +3026,381 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         self.database.list_runs().await
     }
 
+    // ---- App connectors ------------------------------------------------------
+
+    pub async fn list_connectors(&self) -> AppResult<Vec<ConnectorView>> {
+        let mut connectors = self.database.list_connectors().await?;
+        let syncing = self.connector_syncing.lock().unwrap();
+        for connector in &mut connectors {
+            connector.syncing = syncing.contains(&connector.id);
+        }
+        Ok(connectors)
+    }
+
+    /// Validate Trello credentials against the real API before storing them.
+    /// `api_key`/`token` may be blank when editing an existing connector, in
+    /// which case the stored protected credential is reused.
+    pub async fn save_connector(
+        &self,
+        connector_id: Option<i64>,
+        name: String,
+        enabled: bool,
+        poll_seconds: u64,
+        api_key: String,
+        token: String,
+    ) -> AppResult<i64> {
+        let name = validate_connector_name(&name)?;
+        let poll_seconds = validate_poll_seconds(poll_seconds)?;
+        let existing = match connector_id {
+            Some(id) => {
+                if self.database.connector_basics(id).await?.is_none() {
+                    return Err("连接器不存在".into());
+                }
+                Some(id)
+            }
+            None => None,
+        };
+        let (api_key, token) = if api_key.trim().is_empty() && token.trim().is_empty() {
+            match existing {
+                Some(id) => self.connector_secret(id).await?,
+                None => return Err("Trello API Key 和 Token 不能为空".into()),
+            }
+        } else {
+            (api_key.trim().to_string(), token.trim().to_string())
+        };
+        let client = crate::adapters::trello::TrelloClient::new(api_key.clone(), token.clone())?;
+        client
+            .validate()
+            .await
+            .map_err(|error| crate::adapters::trello::error_message(&error))?;
+
+        let id = match existing {
+            Some(id) => {
+                if !self.database.update_connector(id, name, enabled, poll_seconds).await? {
+                    return Err("连接器不存在".into());
+                }
+                id
+            }
+            None => {
+                if self.database.connector_count().await? >= MAX_CONNECTORS {
+                    return Err(format!("最多只能创建 {MAX_CONNECTORS} 个连接器"));
+                }
+                self.database
+                    .create_connector(ConnectorKind::Trello, name, enabled, poll_seconds)
+                    .await?
+            }
+        };
+        let secret = serde_json::to_string(&ConnectorSecrets { api_key, token })
+            .map_err(|_| "凭据序列化失败".to_string())?;
+        if let Err(error) = self.credentials.save(&connector_credential_key(id), &secret) {
+            if existing.is_none() {
+                let _ = self.database.delete_connector(id).await;
+            }
+            return Err(error);
+        }
+        let _ = self
+            .database
+            .set_connector_state(id, ConnectorStatus::Connected, None, false)
+            .await;
+        self.emit_connector_event(EventData::ConnectorsChanged);
+        if enabled {
+            self.trigger_connector_sync(id);
+        }
+        Ok(id)
+    }
+
+    pub async fn delete_connector(&self, id: i64) -> AppResult<()> {
+        self.credentials.clear(&connector_credential_key(id))?;
+        if !self.database.delete_connector(id).await? {
+            return Err("连接器不存在".into());
+        }
+        self.connector_backoff.lock().unwrap().remove(&id);
+        self.connector_failures.lock().unwrap().remove(&id);
+        self.emit_connector_event(EventData::ConnectorsChanged);
+        Ok(())
+    }
+
+    pub async fn set_connector_enabled(&self, id: i64, enabled: bool) -> AppResult<()> {
+        if !self.database.set_connector_enabled(id, enabled).await? {
+            return Err("连接器不存在".into());
+        }
+        self.emit_connector_event(EventData::ConnectorsChanged);
+        if enabled {
+            self.trigger_connector_sync(id);
+        }
+        Ok(())
+    }
+
+    async fn connector_secret(&self, id: i64) -> AppResult<(String, String)> {
+        let stored = self
+            .credentials
+            .get(&connector_credential_key(id))?
+            .ok_or("Trello 凭据未配置，请重新连接")?;
+        let secret: ConnectorSecrets = serde_json::from_str(&stored)
+            .map_err(|_| "Trello 凭据无法解析，请重新连接".to_string())?;
+        Ok((secret.api_key, secret.token))
+    }
+
+    async fn trello_client(&self, id: i64) -> AppResult<crate::adapters::trello::TrelloClient> {
+        let (key, token) = self.connector_secret(id).await?;
+        crate::adapters::trello::TrelloClient::new(key, token)
+    }
+
+    pub async fn list_trello_boards(&self, connector_id: i64) -> AppResult<Vec<TrelloBoardSummary>> {
+        let selected_rows = self.database.trello_selected_board_rows(connector_id).await?;
+        let selected: HashSet<String> = selected_rows.iter().map(|(id, _, _)| id.clone()).collect();
+        let client = self.trello_client(connector_id).await?;
+        match client.list_boards().await {
+            Ok(mut boards) => {
+                for board in &mut boards {
+                    board.selected = selected.contains(&board.id);
+                }
+                Ok(boards)
+            }
+            Err(error) if !selected_rows.is_empty() => {
+                // Cached selection metadata keeps cached boards addressable offline;
+                // snapshot reads themselves never hit the network.
+                let _ = error;
+                Ok(selected_rows
+                    .into_iter()
+                    .map(|(id, name, url)| TrelloBoardSummary { id, name, url, closed: false, selected: true })
+                    .collect())
+            }
+            Err(error) => Err(crate::adapters::trello::error_message(&error)),
+        }
+    }
+
+    /// Selection rows are written immediately as empty placeholders. Snapshot
+    /// writes later use conditional UPDATE so deselection always wins races.
+    pub async fn set_trello_board_selection(
+        &self,
+        connector_id: i64,
+        boards: Vec<TrelloBoardSummary>,
+    ) -> AppResult<()> {
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        for board in boards.into_iter().filter(|board| board.selected) {
+            if board.id.trim().is_empty() || board.name.trim().is_empty() {
+                return Err("Trello 看板数据无效".into());
+            }
+            if seen.insert(board.id.clone()) {
+                rows.push((board.id, board.name, board.url));
+            }
+        }
+        if rows.len() > MAX_SELECTED_BOARDS {
+            return Err(format!("最多只能同步 {MAX_SELECTED_BOARDS} 个 Trello 看板"));
+        }
+        self.database.set_trello_board_selection(connector_id, rows).await?;
+        self.emit_connector_event(EventData::ConnectorsChanged);
+        self.trigger_connector_sync(connector_id);
+        Ok(())
+    }
+
+    pub async fn trello_board_snapshot(
+        &self,
+        connector_id: i64,
+        board_id: String,
+    ) -> AppResult<Option<TrelloBoardSnapshot>> {
+        self.database.trello_snapshot(connector_id, board_id).await
+    }
+
+    pub async fn sync_connector_now(&self, connector_id: i64) -> AppResult<()> {
+        let result = self.sync_connector_tracked(connector_id).await;
+        if result.is_ok() {
+            // Manual sync is user-visible: refresh last_sync_at even when the
+            // health status itself did not transition.
+            self.emit_connector_event(EventData::ConnectorsChanged);
+        }
+        result
+    }
+
+    fn trigger_connector_sync(&self, connector_id: i64) {
+        if let Some(kernel) = self.self_ref.get().and_then(|weak| weak.upgrade()) {
+            tauri::async_runtime::spawn(async move {
+                let _ = kernel.sync_connector_tracked(connector_id).await;
+            });
+        }
+    }
+
+    /// Start the single scanner task. It wakes cheaply, checks per-connector
+    /// backoff/due state and de-duplicates overlapping syncs. Poll cadence is
+    /// still user-configurable per connector.
+    pub fn start_connector_worker(self: &Arc<Self>) {
+        let mut guard = self.connector_worker.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        let kernel = self.clone();
+        *guard = Some(tauri::async_runtime::spawn(async move {
+            loop {
+                let now = crate::domain::unix_now();
+                let ids = kernel.database.connector_ids_enabled().await.unwrap_or_default();
+                for id in ids {
+                    let due = kernel
+                        .connector_backoff
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(0)
+                        <= now;
+                    let running = kernel.connector_syncing.lock().unwrap().contains(&id);
+                    if due && !running {
+                        let kernel = kernel.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = kernel.sync_connector_tracked(id).await;
+                        });
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        }));
+    }
+
+    async fn sync_connector_tracked(&self, connector_id: i64) -> AppResult<()> {
+        {
+            let mut syncing = self.connector_syncing.lock().unwrap();
+            if !syncing.insert(connector_id) {
+                return Ok(());
+            }
+        }
+        let result = self.sync_connector_inner(connector_id).await;
+        self.connector_syncing.lock().unwrap().remove(&connector_id);
+        match &result {
+            Ok(()) => {
+                let poll = self
+                    .database
+                    .connector_basics(connector_id)
+                    .await?
+                    .map(|(_, _, poll)| poll)
+                    .unwrap_or(DEFAULT_POLL_SECONDS);
+                self.connector_backoff
+                    .lock()
+                    .unwrap()
+                    .insert(connector_id, crate::domain::unix_now() + poll as i64);
+                self.connector_failures.lock().unwrap().remove(&connector_id);
+                self.update_connector_state_if_changed(connector_id, ConnectorStatus::Connected, None, true)
+                    .await?;
+            }
+            Err(message) => {
+                let failures = {
+                    let mut guard = self.connector_failures.lock().unwrap();
+                    let next = guard.get(&connector_id).copied().unwrap_or(0).saturating_add(1);
+                    guard.insert(connector_id, next);
+                    next
+                };
+                let exponential = 30i64.saturating_mul(2i64.saturating_pow(failures.saturating_sub(1).min(4)));
+                let backoff = if message.contains("过于频繁") { 300 } else { exponential.min(300) };
+                self.connector_backoff
+                    .lock()
+                    .unwrap()
+                    .insert(connector_id, crate::domain::unix_now() + backoff);
+                self.update_connector_state_if_changed(
+                    connector_id,
+                    ConnectorStatus::Error,
+                    Some(message.clone()),
+                    false,
+                )
+                .await?;
+            }
+        }
+        result
+    }
+
+    /// Full snapshot after an actions-based change signal. Cursor advancement
+    /// happens only in the same conditional SQLite write as the snapshot, so a
+    /// failed commit cannot lose the invalidation.
+    async fn sync_connector_inner(&self, connector_id: i64) -> AppResult<()> {
+        let Some((kind, enabled, _poll)) = self.database.connector_basics(connector_id).await? else {
+            return Err("连接器不存在".into());
+        };
+        if kind != ConnectorKind::Trello {
+            return Err("暂不支持的连接器类型".into());
+        }
+        if !enabled {
+            return Ok(());
+        }
+        let client = self.trello_client(connector_id).await?;
+        let boards = self.database.selected_boards(connector_id).await?;
+        for board_id in boards {
+            let existing = self
+                .database
+                .trello_snapshot(connector_id, board_id.clone())
+                .await?;
+            let cursor = self
+                .database
+                .trello_action_cursor(connector_id, board_id.clone())
+                .await?;
+            // Actions are only an invalidation signal; force a periodic full reconciliation.
+            let reconciliation_due = existing
+                .as_ref()
+                .is_none_or(|snapshot| crate::domain::unix_now() - snapshot.synced_at >= 900);
+            let should_refresh = if existing.is_none() || cursor.is_none() || reconciliation_due {
+                true
+            } else {
+                client
+                    .has_actions_since(&board_id, cursor.as_deref().unwrap_or_default())
+                    .await
+                    .map_err(|error| crate::adapters::trello::error_message(&error))?
+            };
+            if should_refresh {
+                // Cursor is captured before the snapshot. A concurrent Trello
+                // write can therefore cause one redundant refresh, never a lost one.
+                let next_cursor = client
+                    .latest_action_cursor(&board_id)
+                    .await
+                    .map_err(|error| crate::adapters::trello::error_message(&error))?;
+                let snapshot = client
+                    .board_snapshot(&board_id)
+                    .await
+                    .map_err(|error| crate::adapters::trello::error_message(&error))?;
+                let resource_key = snapshot.board_id.clone();
+                let synced_at = crate::domain::unix_now();
+                if self
+                    .database
+                    .save_trello_snapshot(connector_id, snapshot, next_cursor)
+                    .await?
+                {
+                    // Event ordering contract: SQLite commit first, invalidation second.
+                    self.emit_connector_event(EventData::ConnectorResourceUpdated {
+                        connector_id,
+                        resource_type: "trello_board".into(),
+                        resource_key,
+                        synced_at,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Avoid per-poll event churn: emit connectors_changed only when persisted
+    /// status/error actually changes (or a successful sync timestamp advances).
+    async fn update_connector_state_if_changed(
+        &self,
+        connector_id: i64,
+        status: ConnectorStatus,
+        error: Option<String>,
+        synced: bool,
+    ) -> AppResult<()> {
+        let before = self
+            .database
+            .list_connectors()
+            .await?
+            .into_iter()
+            .find(|connector| connector.id == connector_id);
+        self.database
+            .set_connector_state(connector_id, status, error.clone(), synced)
+            .await?;
+        let changed = before.is_none_or(|connector| {
+            connector.status != status || connector.last_error != error
+        });
+        if changed {
+            self.emit_connector_event(EventData::ConnectorsChanged);
+        }
+        Ok(())
+    }
+
     pub async fn shutdown(&self) -> AppResult<()> {
         let mut done = {
             let _command = self.commands.lock().await;
@@ -3034,6 +3424,9 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     .map_err(|_| "Agent stopped without completing shutdown".to_string())?;
             }
         }
+        if let Some(worker) = self.connector_worker.lock().unwrap().take() {
+            worker.abort();
+        }
         self.router.extensions().mcp.shutdown().await;
         self.database.shutdown().await?;
         if self.state.lock().await.storage_failed {
@@ -3041,6 +3434,17 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         }
         Ok(())
     }
+}
+
+// Stored as one protected JSON value because CredentialStore is a string map.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ConnectorSecrets {
+    api_key: String,
+    token: String,
+}
+
+fn connector_credential_key(id: i64) -> String {
+    format!("connector-trello-{id}")
 }
 
 #[cfg(test)]

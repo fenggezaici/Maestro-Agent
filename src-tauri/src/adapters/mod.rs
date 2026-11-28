@@ -14,4 +14,5 @@ pub mod plugins;
 pub mod repo_map;
 pub mod search;
 pub mod skills;
+pub mod trello;
 pub mod web;

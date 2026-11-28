@@ -78,6 +78,20 @@ pub enum EventData {
     /// MCP server 运行状态变化（启动恢复逐服务回调、手动启停）——扩展页应
     /// 重新拉取 `list_mcp_servers`。无载荷：内容无关，仅作刷新提示。
     ExtensionsChanged,
+    /// Connector configuration or health changed. Content-free invalidation;
+    /// the Apps view re-pulls `list_connectors` on demand.
+    ConnectorsChanged,
+    /// One connector resource snapshot changed after its SQLite commit.
+    ConnectorResourceUpdated {
+        #[serde(rename = "connectorId")]
+        connector_id: i64,
+        #[serde(rename = "resourceType")]
+        resource_type: String,
+        #[serde(rename = "resourceKey")]
+        resource_key: String,
+        #[serde(rename = "syncedAt")]
+        synced_at: i64,
+    },
     /// Streamed answer text.
     Content {
         #[serde(rename = "runId")]

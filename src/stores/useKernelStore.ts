@@ -40,6 +40,10 @@ export interface KernelStore {
   /// Bumped on every `extensions_changed` kernel event — the extensions page
   /// re-pulls MCP server state (startup restore completes per-server).
   extensionsTick: number;
+  /// Connector configuration/health invalidation tick.
+  connectorsTick: number;
+  /// Connector resource snapshot invalidation tick; payload is re-pulled.
+  connectorResourcesTick: number;
   /// Untrusted `.maestro/` assets awaiting a trust decision (null = none).
   trustPrompt: { path: string; assets: string[] } | null;
   /** Ordered reasoning bursts and tool rows for the live run. */
@@ -214,6 +218,8 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     compactions: [],
     workspaceTick: 0,
     extensionsTick: 0,
+    connectorsTick: 0,
+    connectorResourcesTick: 0,
     trustPrompt: null,
     liveTimeline: {},
     stoppingRunId: null,
@@ -324,6 +330,12 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       }
       if (event.type === 'extensions_changed') {
         set((s) => ({ extensionsTick: s.extensionsTick + 1 }));
+      }
+      if (event.type === 'connectors_changed') {
+        set((s) => ({ connectorsTick: s.connectorsTick + 1 }));
+      }
+      if (event.type === 'connector_resource_updated') {
+        set((s) => ({ connectorResourcesTick: s.connectorResourcesTick + 1 }));
       }
       if (event.type === 'workspace_trust_required') {
         set({ trustPrompt: { path: event.path, assets: event.assets } });

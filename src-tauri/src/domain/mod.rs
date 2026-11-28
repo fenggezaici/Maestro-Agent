@@ -8,6 +8,7 @@ pub mod activity;
 pub mod agent;
 pub mod approval;
 pub mod compaction;
+pub mod connector;
 pub mod change;
 pub mod command_policy;
 pub mod metrics;
@@ -57,5 +58,11 @@ pub use approval::{
     MAX_RULE_PATTERN_CHARS,
 };
 pub use compaction::ContextCompaction;
+pub use connector::{
+    truncate_card_text, validate_connector_name, validate_poll_seconds, ConnectorKind,
+    ConnectorStatus, ConnectorView, TrelloBoardSnapshot, TrelloBoardSummary, TrelloCard,
+    TrelloLabel, TrelloList, TrelloMember, DEFAULT_POLL_SECONDS, MAX_CARDS_PER_BOARD,
+    MAX_CONNECTORS, MAX_POLL_SECONDS, MAX_SELECTED_BOARDS, MIN_POLL_SECONDS,
+};
 pub use subagent::{SubagentStatus, SubagentTokenKind, SubagentView};
 pub use user_question::{format_answers, parse_questions, validate_answers, Question, QuestionAnswer, QuestionOption};

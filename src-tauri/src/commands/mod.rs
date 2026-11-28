@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod agents;
 pub mod architecture;
+pub mod connectors;
 pub mod credentials;
 pub mod debug;
 pub mod extensions;

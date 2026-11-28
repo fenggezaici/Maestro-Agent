@@ -42,6 +42,8 @@ export function kernelReducer(state: Snapshot, action: KernelAction): Snapshot {
     case 'workspace_trust_required':
     case 'workspace_trusted':
     case 'extensions_changed':
+    case 'connectors_changed':
+    case 'connector_resource_updated':
     case 'tool_call': return next;
     case 'subagent_started':
     case 'subagent_tool':

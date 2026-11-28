@@ -154,9 +154,13 @@ pub fn run() {
             }
             // 启动预热信任缓存：DB 空闲时一次性载入，之后 run 期间
             // trusted_project_root / 沙盘加载不再依赖 DB 队列。
-            tauri::async_runtime::spawn(async move {
-                kernel.prefetch_workspace_trust().await;
-            });
+            {
+                let kernel = kernel.clone();
+                tauri::async_runtime::spawn(async move {
+                    kernel.prefetch_workspace_trust().await;
+                });
+            }
+            kernel.start_connector_worker();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -228,6 +232,14 @@ pub fn run() {
             commands::extensions::recommended_mcps,
             commands::extensions::read_mcp_config,
             commands::extensions::scan_plugins,
+            commands::connectors::list_connectors,
+            commands::connectors::save_connector,
+            commands::connectors::delete_connector,
+            commands::connectors::set_connector_enabled,
+            commands::connectors::list_trello_boards,
+            commands::connectors::set_trello_board_selection,
+            commands::connectors::sync_connector_now,
+            commands::connectors::get_trello_board_snapshot,
             commands::architecture::get_architecture_graph,
             commands::architecture::save_architecture_graph,
             commands::kernel::stream_chat,
