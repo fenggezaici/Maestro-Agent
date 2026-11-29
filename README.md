@@ -98,7 +98,3 @@ cargo build --features tauri/test          # e2e-desktop 前置
 ## Roadmap
 
 - 可写子智能体（独立授权+审批）、Activity 费用估算、完整 i18n、自动任务
-
-## License
-
-当前仓库尚未指定项目许可证；公开源码不等于授权自由使用、修改或再分发。
