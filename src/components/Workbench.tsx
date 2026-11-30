@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import * as Popover from '@radix-ui/react-popover';
 import * as Tooltip from '@radix-ui/react-tooltip';
-import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bot, BrainCircuit, ChartNoAxesColumnIncreasing, Check, ChevronDown, Clock3, Code2, Copy, FolderGit2, GitBranch, GitBranchPlus, LayoutGrid, HelpCircle, ListChecks, ListTodo, Monitor, Moon, PanelRightClose, PanelRightOpen, Paperclip, Plus, Puzzle, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, Sun, WandSparkles, Zap } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bot, BrainCircuit, ChartNoAxesColumnIncreasing, Check, ChevronDown, Clock3, Code2, Copy, FolderGit2, GitBranch, GitBranchPlus, LayoutGrid, HelpCircle, ListChecks, ListTodo, Monitor, Moon, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Paperclip, Plus, Puzzle, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, Sun, WandSparkles, Zap } from 'lucide-react';
 import type { Mode, PlanCard as Plan, PlanDecision, PlanStep, ProjectView, RunView, SessionDetail, SessionView, Snapshot, RunMetrics } from '../api/types';
 import CollapsibleBlock from './CollapsibleBlock';
 import MaestroLogo from './MaestroLogo';
@@ -225,6 +225,13 @@ export default function Workbench({ controller: c, source = 'live', projects: su
     []);
   const [selectedPlanId, setSelectedPlanId] = useState<number | null>(null);
   const [reviewOpen, setReviewOpen] = useState(() => restoredPanel?.reviewOpen === true);
+  // 侧栏显隐是 chrome 级布局偏好（区别于 review 的会话级 sessionStorage）——localStorage 跨重启保留。
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    try { return localStorage.getItem('maestro.sidebar.open.v1') !== '0'; } catch { return true; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('maestro.sidebar.open.v1', sidebarOpen ? '1' : '0'); } catch { /* UI only. */ }
+  }, [sidebarOpen]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsVersion, setSettingsVersion] = useState(0);
   // 扩展面板「编辑 / 新建子智能体」深链目标：{name:null} 表示新建草稿。
@@ -459,6 +466,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
     { id: 'stop', description: '停止当前生成', disabled: !running || !c.state.activeRun, run: () => { if (c.state.activeRun) c.cancel(c.state.activeRun.id); } },
     { id: 'compact', description: '压缩当前会话上下文', disabled: running || c.selectedSessionId === null || !c.compactSession, run: () => { if (c.selectedSessionId && c.compactSession) void c.compactSession(c.selectedSessionId); } },
     { id: 'review', description: '切换右侧审查面板', run: () => setReviewOpen((value) => !value) },
+    { id: 'sidebar', description: '切换左侧会话面板', run: () => setSidebarOpen((value) => !value) },
     { id: 'extensions', description: '打开扩展（Skills / MCP）', run: () => setNavigation('extensions') },
     { id: 'activity', description: '打开活动面板', run: () => setNavigation('activity') },
     { id: 'settings', description: '打开设置', run: () => setSettingsOpen(true) },
@@ -549,6 +557,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
       { id: 'sandbox', label: 'Go to Architecture Sandbox', icon: <GitBranchPlus size={14} />, run: () => setNavigation('sandbox') },
       { id: 'automations', label: 'Go to Automations', icon: <Zap size={14} />, run: () => setNavigation('automations') },
       { id: 'review', label: 'Toggle Review Panel', hint: formatShortcut(preferences.shortcuts.review), icon: <PanelRightOpen size={14} />, run: () => setReviewOpen((value) => !value) },
+      { id: 'sidebar', label: 'Toggle Sidebar', hint: formatShortcut(preferences.shortcuts.sidebar), icon: <PanelLeftOpen size={14} />, run: () => setSidebarOpen((value) => !value) },
       { id: 'settings', label: 'Open Settings', hint: formatShortcut(preferences.shortcuts.settings), icon: <Settings2 size={14} />, run: () => setSettingsOpen(true) },
       { id: 'theme', label: `Theme: ${preferences.theme} (cycle)`, icon: themeIcon, run: cycleTheme },
       { id: 'mode-plan', label: 'Switch to Plan mode', icon: <ListChecks size={14} />, disabled: c.state.mode === 'plan', run: () => void c.setMode('plan') },
@@ -665,6 +674,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
       if (action === 'activity') setNavigation('activity');
       if (action === 'extensions') setNavigation('extensions');
       if (action === 'review') setReviewOpen((value) => !value);
+      if (action === 'sidebar') setSidebarOpen((value) => !value);
       if (action === 'search') setPaletteOpen(true);
     };
     window.addEventListener('keydown', onKey);
@@ -673,7 +683,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
 
   return <I18nProvider language={preferences.language}><Tooltip.Provider delayDuration={250}>
     <div className={`workbench ${preview ? 'is-preview' : ''} ${!reviewOpen ? 'review-hidden' : ''}`} style={{ zoom: `${Number(preferences.fontScale) / 100}` }}>
-      <WorkbenchLayout source={source} sidebar={
+      <WorkbenchLayout source={source} sidebar={sidebarOpen ?
       <aside aria-label="会话列表" className="sessions-pane">
         <div className="brand"><MaestroLogo size={24} /><h1>Maestro-Agent</h1><span className="brand-version">beta</span></div>
         {archivedProjects.length > 0 && <div className="archived-projects" aria-label="已归档项目">
@@ -733,10 +743,10 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
           <span className="build-stamp" title={__BUILD_TIME__}>构建 {new Date(__BUILD_TIME__).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
           <button type="button" className="navigation-item sidebar-settings-button" onClick={() => setSettingsOpen(true)}><Settings2 size={16} strokeWidth={1.5} /><span>{text.settings}</span></button>
         </div>
-      </aside>
-      } conversation={
+      </aside> : null} conversation={
       <main aria-label={navigation === 'activity' ? 'Activity 工作区' : navigation === 'apps' ? '应用连接工作区' : 'Agent 对话'} className={`conversation-pane${c.pendingQuestion ? ' has-question' : ''}`}>
         <header className="conversation-header">
+          <IconButton label="切换左侧面板" onClick={() => setSidebarOpen((value) => !value)}>{sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}</IconButton>
           <div className="conversation-title">{navigation !== 'agents' && <button type="button" className="back-to-chat" onClick={() => setNavigation('agents')}>← {text.backToChat}</button>}<span className="eyebrow">{navigation === 'agents' ? text.agentSession : text.workspace}</span><h2>{navigation === 'agents' ? session?.title ?? text.newAgent : navigation === 'activity' ? text.workspaceOverview : navigation === 'apps' ? text.apps : navigation === 'extensions' ? text.extensions : navigation === 'sandbox' ? text.sandbox : text.automations}</h2></div>
           <div className="header-actions"><IconButton label="切换右侧面板" onClick={() => setReviewOpen(!reviewOpen)}>{reviewOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}</IconButton>
             <IconButton label="打开设置" onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></IconButton></div>

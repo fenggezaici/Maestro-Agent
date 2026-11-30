@@ -35,7 +35,7 @@ function breakpoint() {
 /// Layout is never read during render: the shell width lives in state (updated
 /// by a ResizeObserver), so a keystroke cannot force a synchronous layout.
 export default function WorkbenchLayout({ sidebar, conversation, review }: {
-  sidebar: ReactNode; conversation: ReactNode; review: ReactNode | null; source: 'live' | 'preview';
+  sidebar: ReactNode | null; conversation: ReactNode; review: ReactNode | null; source: 'live' | 'preview';
 }) {
   const [mode, setMode] = useState(breakpoint);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -208,8 +208,10 @@ export default function WorkbenchLayout({ sidebar, conversation, review }: {
   if (mode === 'mobile') return <div className="workbench-mobile" data-layout="mobile">{sidebar}{conversation}{review}</div>;
 
   return <div className={`workbench-layout ${mode === 'stacked' ? 'is-stacked' : ''}`} data-layout={mode} ref={shellRef}>
-    <aside id="sidebar-panel" className="panel-content sidebar-panel">{sidebar}</aside>
-    <div className="resize-handle" data-pane="sidebar" {...separatorProps('sidebar', '调整侧栏宽度')} />
+    {sidebar && <>
+      <aside id="sidebar-panel" className="panel-content sidebar-panel">{sidebar}</aside>
+      <div className="resize-handle" data-pane="sidebar" {...separatorProps('sidebar', '调整侧栏宽度')} />
+    </>}
     <main className="panel-content main-panel">
       {mode === 'stacked'
         ? <div className="stacked-rows">

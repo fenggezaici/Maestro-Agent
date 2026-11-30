@@ -1,5 +1,5 @@
 export type UiView = 'agents' | 'activity' | 'automations' | 'apps' | 'extensions' | 'sandbox';
-export type ShortcutAction = 'settings' | 'activity' | 'extensions' | 'review' | 'search';
+export type ShortcutAction = 'settings' | 'activity' | 'extensions' | 'review' | 'search' | 'sidebar';
 export interface UiPreferences {
   language: 'en' | 'zh-CN'; startupView: 'agents' | 'activity' | 'extensions';
   theme: 'dark' | 'light' | 'system'; editorFont: string; editorFontSize: number;
@@ -11,10 +11,10 @@ export interface UiPreferences {
 }
 
 export const defaultShortcuts: Record<ShortcutAction, string> = {
-  settings: 'Mod+Comma', activity: 'Mod+Shift+KeyA', extensions: 'Mod+Shift+KeyX', review: 'Mod+Shift+KeyD', search: 'Mod+KeyK',
+  settings: 'Mod+Comma', activity: 'Mod+Shift+KeyA', extensions: 'Mod+Shift+KeyX', review: 'Mod+Shift+KeyD', search: 'Mod+KeyK', sidebar: 'Mod+KeyB',
 };
 export const shortcutLabels: Record<ShortcutAction, string> = {
-  settings: '打开设置', activity: '打开活动', extensions: '打开扩展', review: '切换右侧面板', search: '命令面板',
+  settings: '打开设置', activity: '打开活动', extensions: '打开扩展', review: '切换右侧面板', search: '命令面板', sidebar: '切换左侧面板',
 };
 export const defaultUiPreferences: UiPreferences = {
   language: 'zh-CN', startupView: 'agents', theme: 'dark', editorFont: 'Cascadia Code', editorFontSize: 12, fontScale: '100', reasoningDisplay: 'collapsed',

@@ -146,3 +146,25 @@ it('renders the stacked layout without a fake draggable divider', () => {
   expect(divider).toHaveAttribute('aria-hidden', 'true');
   expect(document.querySelector('.resize-handle.is-horizontal')).toBeNull();
 });
+
+it('omits the sidebar pane and its separator when sidebar is null', () => {
+  setViewport(1400);
+  const view = render(<WorkbenchLayout
+    source="live"
+    sidebar={null}
+    conversation={<div aria-label="对话内容" />}
+    review={<div aria-label="Diff 内容" />}
+  />);
+  expect(view.container.querySelector('.sidebar-panel')).toBeNull();
+  expect(screen.queryByRole('separator', { name: '调整侧栏宽度' })).toBeNull();
+  // 主对话与右侧 review 不受影响。
+  expect(screen.getByLabelText('对话内容')).toBeTruthy();
+  expect(screen.getByLabelText('Diff 内容')).toBeTruthy();
+  // review 的 separator 仍然存在——折叠只作用侧栏。
+  expect(screen.getByRole('separator', { name: '调整对话与 Diff 宽度' })).toBeTruthy();
+});
+
+it('keeps the sidebar separator when sidebar content is present', () => {
+  renderShell();
+  expect(screen.getByRole('separator', { name: '调整侧栏宽度' })).toBeTruthy();
+});
