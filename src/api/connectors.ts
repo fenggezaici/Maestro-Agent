@@ -41,19 +41,19 @@ export const connectorsApi = {
   list: () => invoke<ConnectorView[]>('list_connectors'),
   save: (input: { connectorId?: number | null; name: string; enabled: boolean; pollSeconds: number; apiKey: string; token: string }) =>
     invoke<number>('save_connector', {
-      connector_id: input.connectorId ?? null,
+      connectorId: input.connectorId ?? null,
       name: input.name,
       enabled: input.enabled,
-      poll_seconds: input.pollSeconds,
-      api_key: input.apiKey,
+      pollSeconds: input.pollSeconds,
+      apiKey: input.apiKey,
       token: input.token,
     }),
-  delete: (connectorId: number) => invoke<void>('delete_connector', { connector_id: connectorId }),
-  setEnabled: (connectorId: number, enabled: boolean) => invoke<void>('set_connector_enabled', { connector_id: connectorId, enabled }),
-  listTrelloBoards: (connectorId: number) => invoke<TrelloBoardSummary[]>('list_trello_boards', { connector_id: connectorId }),
+  delete: (connectorId: number) => invoke<void>('delete_connector', { connectorId }),
+  setEnabled: (connectorId: number, enabled: boolean) => invoke<void>('set_connector_enabled', { connectorId, enabled }),
+  listTrelloBoards: (connectorId: number) => invoke<TrelloBoardSummary[]>('list_trello_boards', { connectorId }),
   setTrelloBoardSelection: (connectorId: number, boards: TrelloBoardSummary[]) =>
-    invoke<void>('set_trello_board_selection', { connector_id: connectorId, boards }),
-  syncNow: (connectorId: number) => invoke<void>('sync_connector_now', { connector_id: connectorId }),
+    invoke<void>('set_trello_board_selection', { connectorId, boards }),
+  syncNow: (connectorId: number) => invoke<void>('sync_connector_now', { connectorId }),
   trelloBoardSnapshot: (connectorId: number, boardId: string) =>
-    invoke<TrelloBoardSnapshot | null>('get_trello_board_snapshot', { connector_id: connectorId, board_id: boardId }),
+    invoke<TrelloBoardSnapshot | null>('get_trello_board_snapshot', { connectorId, boardId }),
 };
