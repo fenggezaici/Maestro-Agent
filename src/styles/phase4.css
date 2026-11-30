@@ -345,16 +345,19 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  /* 窄距换行成多行——否则 flex 收缩把组压到内容宽以下，文本逐字竖排叠字。 */
+  flex-wrap: wrap;
+  gap: 6px 10px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--color-border);
   background: var(--color-panel);
   position: relative;
   z-index: 5;
 }
-.toolbar-group { display: flex; align-items: center; gap: 8px; }
+.toolbar-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .toolbar-btn {
   display: inline-flex; align-items: center; gap: 5px;
+  flex-shrink: 0; white-space: nowrap;
   padding: 5px 10px;
   font-size: var(--text-ui-sm);
   color: var(--color-foreground-subtle);
@@ -373,7 +376,7 @@
 }
 .toolbar-btn.primary:hover { filter: brightness(1.1); }
 .toolbar-btn.primary:disabled { opacity: 0.45; cursor: not-allowed; }
-.toolbar-meta { font-size: var(--text-ui-xs); color: var(--color-foreground-subtlest); }
+.toolbar-meta { font-size: var(--text-ui-xs); color: var(--color-foreground-subtlest); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 220px; }
 
 .template-picker { position: relative; }
 .template-menu {

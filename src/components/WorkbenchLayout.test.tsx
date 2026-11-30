@@ -147,24 +147,27 @@ it('renders the stacked layout without a fake draggable divider', () => {
   expect(document.querySelector('.resize-handle.is-horizontal')).toBeNull();
 });
 
-it('omits the sidebar pane and its separator when sidebar is null', () => {
+it('collapses the sidebar into a rail: aside stays mounted, separator hides', () => {
   setViewport(1400);
   const view = render(<WorkbenchLayout
     source="live"
-    sidebar={null}
+    sidebarCollapsed
+    sidebar={<nav aria-label="侧栏轨道" />}
     conversation={<div aria-label="对话内容" />}
     review={<div aria-label="Diff 内容" />}
   />);
-  expect(view.container.querySelector('.sidebar-panel')).toBeNull();
+  const aside = view.container.querySelector('.sidebar-panel');
+  // 轨道语义：aside 始终挂载（内容换成 rail）并带收窄类——不是卸载。
+  expect(aside).not.toBeNull();
+  expect(aside?.classList.contains('is-collapsed')).toBe(true);
+  expect(screen.getByLabelText('侧栏轨道')).toBeTruthy();
+  // 折叠态不可拖宽——separator 隐藏；review 的 separator 不受影响。
   expect(screen.queryByRole('separator', { name: '调整侧栏宽度' })).toBeNull();
-  // 主对话与右侧 review 不受影响。
-  expect(screen.getByLabelText('对话内容')).toBeTruthy();
-  expect(screen.getByLabelText('Diff 内容')).toBeTruthy();
-  // review 的 separator 仍然存在——折叠只作用侧栏。
   expect(screen.getByRole('separator', { name: '调整对话与 Diff 宽度' })).toBeTruthy();
 });
 
-it('keeps the sidebar separator when sidebar content is present', () => {
-  renderShell();
+it('keeps the sidebar separator and no collapsed class when expanded', () => {
+  const { view } = renderShell();
   expect(screen.getByRole('separator', { name: '调整侧栏宽度' })).toBeTruthy();
+  expect(view.container.querySelector('.sidebar-panel')?.classList.contains('is-collapsed')).toBe(false);
 });

@@ -1293,7 +1293,10 @@ function SandboxInner({ preview, extensions, trace }: SandboxProps) {
             <button type="button" className="toolbar-btn" onClick={() => setShowJson((v) => !v)}><FileCode2 size={13} /> JSON</button>
           </div>
           <div className="toolbar-group">
-            {loaded && <span className="toolbar-meta">{loaded.source === 'project' ? '项目' : loaded.source === 'global' ? '全局' : '示例'}{loaded.mergedWith ? ` · 与${loaded.mergedWith === 'project' ? '项目' : '全局'}规则合并生效` : ''}{dirty && ' · 未保存'}</span>}
+            {loaded && (() => {
+              const meta = `${loaded.source === 'project' ? '项目' : loaded.source === 'global' ? '全局' : '示例'}${loaded.mergedWith ? ` · 与${loaded.mergedWith === 'project' ? '项目' : '全局'}规则合并生效` : ''}${dirty ? ' · 未保存' : ''}`;
+              return <span className="toolbar-meta" title={meta}>{meta}</span>;
+            })()}
             <button type="button" className="toolbar-btn primary" onClick={() => void save()} disabled={preview}>
               <Save size={13} /> 保存沙盘
             </button>

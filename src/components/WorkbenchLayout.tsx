@@ -34,8 +34,11 @@ function breakpoint() {
 ///
 /// Layout is never read during render: the shell width lives in state (updated
 /// by a ResizeObserver), so a keystroke cannot force a synchronous layout.
-export default function WorkbenchLayout({ sidebar, conversation, review }: {
-  sidebar: ReactNode | null; conversation: ReactNode; review: ReactNode | null; source: 'live' | 'preview';
+export default function WorkbenchLayout({ sidebar, conversation, review, sidebarCollapsed = false }: {
+  sidebar: ReactNode; conversation: ReactNode; review: ReactNode | null; source: 'live' | 'preview';
+  /// 折叠态侧栏渲染为窄轨道（内容由调用方换成 rail）——布局层只负责
+  /// 收窄 aside 宽度并隐藏 resize separator，宽度记忆保持不变。
+  sidebarCollapsed?: boolean;
 }) {
   const [mode, setMode] = useState(breakpoint);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -208,10 +211,8 @@ export default function WorkbenchLayout({ sidebar, conversation, review }: {
   if (mode === 'mobile') return <div className="workbench-mobile" data-layout="mobile">{sidebar}{conversation}{review}</div>;
 
   return <div className={`workbench-layout ${mode === 'stacked' ? 'is-stacked' : ''}`} data-layout={mode} ref={shellRef}>
-    {sidebar && <>
-      <aside id="sidebar-panel" className="panel-content sidebar-panel">{sidebar}</aside>
-      <div className="resize-handle" data-pane="sidebar" {...separatorProps('sidebar', '调整侧栏宽度')} />
-    </>}
+    <aside id="sidebar-panel" className={`panel-content sidebar-panel${sidebarCollapsed ? ' is-collapsed' : ''}`}>{sidebar}</aside>
+    {!sidebarCollapsed && <div className="resize-handle" data-pane="sidebar" {...separatorProps('sidebar', '调整侧栏宽度')} />}
     <main className="panel-content main-panel">
       {mode === 'stacked'
         ? <div className="stacked-rows">

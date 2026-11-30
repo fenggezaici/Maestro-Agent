@@ -683,9 +683,9 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
 
   return <I18nProvider language={preferences.language}><Tooltip.Provider delayDuration={250}>
     <div className={`workbench ${preview ? 'is-preview' : ''} ${!reviewOpen ? 'review-hidden' : ''}`} style={{ zoom: `${Number(preferences.fontScale) / 100}` }}>
-      <WorkbenchLayout source={source} sidebar={sidebarOpen ?
+      <WorkbenchLayout source={source} sidebarCollapsed={!sidebarOpen} sidebar={sidebarOpen ?
       <aside aria-label="会话列表" className="sessions-pane">
-        <div className="brand"><MaestroLogo size={24} /><h1>Maestro-Agent</h1><span className="brand-version">beta</span></div>
+        <div className="brand"><MaestroLogo size={24} /><h1>Maestro-Agent</h1><span className="brand-version">beta</span><IconButton label="收起左侧面板" onClick={() => setSidebarOpen(false)}><PanelLeftClose size={15} /></IconButton></div>
         {archivedProjects.length > 0 && <div className="archived-projects" aria-label="已归档项目">
           <p className="session-group-label">已归档项目</p>
           {archivedProjects.map((project) => <button key={project.key} type="button" className="archived-project-row" disabled={!c.setProjectArchived && !sessionActions?.archiveProject}
@@ -743,10 +743,11 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
           <span className="build-stamp" title={__BUILD_TIME__}>构建 {new Date(__BUILD_TIME__).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
           <button type="button" className="navigation-item sidebar-settings-button" onClick={() => setSettingsOpen(true)}><Settings2 size={16} strokeWidth={1.5} /><span>{text.settings}</span></button>
         </div>
-      </aside> : null} conversation={
+      </aside> : <aside aria-label="侧栏轨道" className="sessions-pane is-rail">
+        <IconButton label="展开左侧面板" onClick={() => setSidebarOpen(true)}><PanelLeftOpen size={16} /></IconButton>
+      </aside>} conversation={
       <main aria-label={navigation === 'activity' ? 'Activity 工作区' : navigation === 'apps' ? '应用连接工作区' : 'Agent 对话'} className={`conversation-pane${c.pendingQuestion ? ' has-question' : ''}`}>
         <header className="conversation-header">
-          <IconButton label="切换左侧面板" onClick={() => setSidebarOpen((value) => !value)}>{sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}</IconButton>
           <div className="conversation-title">{navigation !== 'agents' && <button type="button" className="back-to-chat" onClick={() => setNavigation('agents')}>← {text.backToChat}</button>}<span className="eyebrow">{navigation === 'agents' ? text.agentSession : text.workspace}</span><h2>{navigation === 'agents' ? session?.title ?? text.newAgent : navigation === 'activity' ? text.workspaceOverview : navigation === 'apps' ? text.apps : navigation === 'extensions' ? text.extensions : navigation === 'sandbox' ? text.sandbox : text.automations}</h2></div>
           <div className="header-actions"><IconButton label="切换右侧面板" onClick={() => setReviewOpen(!reviewOpen)}>{reviewOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}</IconButton>
             <IconButton label="打开设置" onClick={() => setSettingsOpen(true)}><Settings2 size={17} /></IconButton></div>
