@@ -44,3 +44,21 @@ export const fixtureSnapshot: ConnectorSnapshot = {
     { id: 'list-done', name: '已完成', closed: false, pos: 3, cards: [] },
   ],
 };
+export const fixtureJiraSnapshot: ConnectorSnapshot = {
+  type: 'jiraBoard',
+  formatVersion: 1,
+  boardId: '7',
+  name: '后端迭代',
+  url: 'https://team.atlassian.net/secure/RapidBoard.jspa?rapidView=7',
+  syncedAt: Math.floor(Date.now() / 1000),
+  partial: false,
+  columns: [
+    {
+      id: 'To Do', name: 'To Do', pos: 0,
+      cards: [
+        { id: '10010', key: 'MAE-42', summary: '实现连接器泛化', url: 'https://team.atlassian.net/browse/MAE-42', issueType: '任务', priority: 'High', status: '待办', statusId: '10001', assignee: '琪', updated: '2025-01-01T10:00:00.000+0000', pos: 0 },
+      ],
+    },
+    { id: 'Done', name: 'Done', pos: 1, cards: [] },
+  ],
+};

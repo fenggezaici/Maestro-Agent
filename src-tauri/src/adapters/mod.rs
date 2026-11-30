@@ -7,6 +7,7 @@ pub mod db;
 pub mod exec;
 pub mod fs;
 pub mod git;
+pub mod jira;
 pub mod llm;
 pub mod mcp;
 pub mod media;

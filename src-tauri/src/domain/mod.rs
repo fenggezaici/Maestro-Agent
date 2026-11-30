@@ -60,7 +60,7 @@ pub use approval::{
 pub use compaction::ContextCompaction;
 pub use connector::{
     truncate_card_text, validate_base_url, validate_connector_name, validate_email, validate_poll_seconds,
-    ConnectorConfig, ConnectorResource, ConnectorSecrets, ConnectorSnapshot, JiraBoardSnapshot, OutlineCollectionSnapshot, ConnectorKind,
+    ConnectorConfig, ConnectorResource, ConnectorSecrets, ConnectorSnapshot, JiraBoardSnapshot, JiraCard, JiraColumn, OutlineCollectionSnapshot, OutlineDocNode, OutlineDocument, ConnectorKind,
     ConnectorStatus, ConnectorView, TrelloBoardSnapshot, TrelloBoardSummary, TrelloCard,
     TrelloLabel, TrelloList, TrelloMember, DEFAULT_POLL_SECONDS, MAX_CARDS_PER_BOARD,
     MAX_CONNECTORS, MAX_POLL_SECONDS, MAX_SELECTED_BOARDS, MIN_POLL_SECONDS,

@@ -3129,7 +3129,21 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     .await
                     .map_err(|error| crate::adapters::trello::error_message(&error))?;
             }
-            ConnectorKind::Jira | ConnectorKind::Outline => {
+            ConnectorKind::Jira => {
+                let crate::domain::ConnectorConfig::Jira { base_url, email } = &config else {
+                    return Err("Jira 配置不完整".into());
+                };
+                let client = crate::adapters::jira::JiraClient::new(
+                    base_url.clone(),
+                    email.clone(),
+                    secret.token.clone(),
+                )?;
+                client
+                    .validate()
+                    .await
+                    .map_err(|error| crate::adapters::jira::error_message(&error))?;
+            }
+            ConnectorKind::Outline => {
                 return Err("该类型即将支持，当前版本还不能创建".into());
             }
         }
@@ -3206,6 +3220,19 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         crate::adapters::trello::TrelloClient::new(secret.api_key.unwrap_or_default(), secret.token)
     }
 
+    async fn jira_client(&self, id: i64) -> AppResult<crate::adapters::jira::JiraClient> {
+        let config = self
+            .database
+            .connector_config(id)
+            .await?
+            .ok_or_else(|| "连接器不存在".to_string())?;
+        let crate::domain::ConnectorConfig::Jira { base_url, email } = config else {
+            return Err("Jira 配置不完整".into());
+        };
+        let secret = self.connector_secret(id).await?;
+        crate::adapters::jira::JiraClient::new(base_url, email, secret.token)
+    }
+
     /// List the syncable resources of a connector, merged with the persisted
     /// selection. The shape is uniform across kinds; kind-specific metadata
     /// stays out of v1.
@@ -3247,7 +3274,28 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     Err(error) => Err(crate::adapters::trello::error_message(&error)),
                 }
             }
-            ConnectorKind::Jira | ConnectorKind::Outline => Err("该类型即将支持，当前版本还不能使用".into()),
+            ConnectorKind::Jira => {
+                let client = self.jira_client(connector_id).await?;
+                match client.list_boards().await {
+                    Ok(mut boards) => {
+                        for board in &mut boards {
+                            board.selected = selected.contains(&board.id);
+                        }
+                        Ok(boards
+                            .into_iter()
+                            .map(|board| crate::domain::ConnectorResource {
+                                id: board.id,
+                                name: board.name,
+                                url: board.url,
+                                selected: board.selected,
+                                archived: board.closed,
+                            })
+                            .collect())
+                    }
+                    Err(error) => Err(crate::adapters::jira::error_message(&error)),
+                }
+            }
+            ConnectorKind::Outline => Err("该类型即将支持，当前版本还不能使用".into()),
         }
     }
 
@@ -3429,8 +3477,63 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         }
         match kind {
             ConnectorKind::Trello => self.sync_trello_connector(connector_id).await,
-            ConnectorKind::Jira | ConnectorKind::Outline => Err("该类型即将支持，当前版本还不能同步".into()),
+            ConnectorKind::Jira => self.sync_jira_connector(connector_id).await,
+            ConnectorKind::Outline => Err("该类型即将支持，当前版本还不能同步".into()),
         }
+    }
+
+    /// Jira refresh path: no cheap invalidation signal exists, so every round
+    /// re-fetches the full board and hash-compares the payload with synced_at
+    /// zeroed. Unchanged data produces no SQLite write and no broadcast.
+    async fn sync_jira_connector(&self, connector_id: i64) -> AppResult<()> {
+        let client = self.jira_client(connector_id).await?;
+        let boards = self.database.selected_resource_keys(connector_id, "jira_board").await?;
+        for board_id in boards {
+            let snapshot = client
+                .board_snapshot(&board_id)
+                .await
+                .map_err(|error| crate::adapters::jira::error_message(&error))?;
+            let existing_json = self
+                .database
+                .resource_data_json(connector_id, "jira_board", board_id.clone())
+                .await?;
+            // Hash comparison excludes synced_at: it changes every round and
+            // would defeat change detection. format_version upgrades count as changes.
+            let canonical = |json: &str| -> Option<String> {
+                let mut value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+                value.as_object_mut()?.insert("syncedAt".into(), serde_json::Value::from(0));
+                serde_json::to_string(&value).ok()
+            };
+            let payload = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
+            if existing_json.as_deref().and_then(canonical) == canonical(&payload) {
+                continue;
+            }
+            let resource_key = snapshot.board_id.clone();
+            let synced_at = crate::domain::unix_now();
+            if self
+                .database
+                .save_resource_snapshot(
+                    connector_id,
+                    "jira_board",
+                    snapshot.board_id.clone(),
+                    snapshot.name.clone(),
+                    snapshot.url.clone(),
+                    payload,
+                    None,
+                    snapshot.partial,
+                )
+                .await?
+            {
+                // Event ordering contract: SQLite commit first, invalidation second.
+                self.emit_connector_event(EventData::ConnectorResourceUpdated {
+                    connector_id,
+                    resource_type: "jira_board".into(),
+                    resource_key,
+                    synced_at,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Trello incremental path: actions cursor invalidates snapshots, and a

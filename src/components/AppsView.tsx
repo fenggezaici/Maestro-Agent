@@ -3,7 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
 import { AlignLeft, CheckSquare, Eye, ExternalLink, MessageSquare, Paperclip, RefreshCw, Square, Trash2, Kanban, X } from 'lucide-react';
 
-import type { ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot, ConnectorView, TrelloBoardSnapshot, TrelloCard } from '../api/connectors';
+import type { ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot, ConnectorView, JiraBoardSnapshot, JiraCard, TrelloBoardSnapshot, TrelloCard } from '../api/connectors';
 import { useConnectors, type ConnectorsController } from '../hooks/useConnectors';
 import { fixtureResources, fixtureConnector, fixtureSnapshot } from './appsFixture';
 
@@ -55,7 +55,7 @@ const CONNECTOR_TYPES: ConnectorTypeSpec[] = [
     kind: 'jira',
     label: 'Jira',
     description: '只读同步看板与事务',
-    available: false,
+    available: true,
     defaultName: 'Jira',
     secretFields: [{ key: 'token', label: 'API Token', placeholder: 'Atlassian 账户 API token' }],
     configFields: [
@@ -253,13 +253,62 @@ function TrelloBoard({ snapshot, loading, partialNote }: { snapshot: TrelloBoard
   </div>;
 }
 
-// 快照视图按标记联合的 type 分派：不看形状猜类型。Jira/Outline 视图在各自
-// 适配器落地时补全，此处先给出明确的状态而不是错误渲染。
+function JiraCardDetail({ card, onClose }: { card: JiraCard | null; onClose: () => void }) {
+  return <Dialog.Root open={card !== null} onOpenChange={(open) => !open && onClose()}>
+    <Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content className="dialog-content connector-card-dialog">
+      {card && <>
+        <div className="dialog-heading"><Dialog.Title>{card.key} · {card.summary}</Dialog.Title><Dialog.Close asChild><button type="button" className="icon-button" aria-label="关闭事务详情"><X size={14} /></button></Dialog.Close></div>
+        <div className="connector-card-meta">
+          <span className="jira-chip">{card.issueType}</span>
+          {card.priority && <span className="jira-chip">{card.priority}</span>}
+          <span className="jira-chip">{card.status}</span>
+          {card.assignee && <span className="trello-member">{card.assignee}</span>}
+        </div>
+        {card.updated && <p className="connector-detail-line">更新于：{new Date(card.updated).toLocaleString('zh-CN')}</p>}
+        <p className="connector-detail-line">只读同步，不能在 Maestro 中修改</p>
+        <a className="button-ghost connector-open-link" href={card.url} target="_blank" rel="noreferrer">在 Jira 中打开<ExternalLink size={13} /></a>
+      </>}
+    </Dialog.Content></Dialog.Portal>
+  </Dialog.Root>;
+}
+
+function JiraBoard({ snapshot, loading }: { snapshot: JiraBoardSnapshot | null; loading: boolean }) {
+  const [card, setCard] = useState<JiraCard | null>(null);
+  if (loading && !snapshot) return <div className="connector-loading">正在读取看板快照…</div>;
+  if (!snapshot) return <div className="connector-empty"><Kanban size={30} /><h3>尚未同步看板</h3><p>在“连接设置”中选择看板后，后端会在下一次同步时缓存快照。</p></div>;
+  return <div className="trello-board-view">
+    <div className="trello-board-toolbar">
+      <div><h3>{snapshot.name}</h3><p>只读快照 · {fmtTime(snapshot.syncedAt)}{snapshot.partial ? ' · 部分数据（超过事务上限）' : ''}</p></div>
+      <a className="button-ghost" href={snapshot.url} target="_blank" rel="noreferrer">打开 Jira<ExternalLink size={13} /></a>
+    </div>
+    <div className="kanban-scroll" aria-label={`${snapshot.name} 看板列`}>
+      {snapshot.columns.map((column) => <section className="kanban-column" key={column.id}>
+        <header><strong>{column.name}</strong><span>{column.cards.length}</span></header>
+        <div className="kanban-cards">
+          {column.cards.map((item) => <button type="button" className="kanban-card" key={item.id} onClick={() => setCard(item)}>
+            <span className="kanban-card-title"><em className="jira-key">{item.key}</em>{item.summary}</span>
+            {(item.priority || item.assignee) && <span className="kanban-card-meta">
+              {item.priority && <em className="jira-chip small">{item.priority}</em>}
+              {item.assignee && <em className="jira-assignee">{item.assignee}</em>}
+            </span>}
+          </button>)}
+          {column.cards.length === 0 && <p className="kanban-empty">无事务</p>}
+        </div>
+      </section>)}
+    </div>
+    <JiraCardDetail card={card} onClose={() => setCard(null)} />
+  </div>;
+}
+
+// 快照视图按标记联合的 type 分派：不看形状猜类型。Outline 视图随其适配器补全。
 function SnapshotView({ snapshot, loading }: { snapshot: ConnectorSnapshot | null; loading: boolean }) {
   if (snapshot === null || snapshot.type === 'trelloBoard') {
     return <TrelloBoard snapshot={snapshot} loading={loading} />;
   }
-  return <div className="connector-empty"><Kanban size={30} /><h3>该类型即将支持</h3><p>Jira 与 Outline 视图会随对应适配器一起提供。</p></div>;
+  if (snapshot.type === 'jiraBoard') {
+    return <JiraBoard snapshot={snapshot} loading={loading} />;
+  }
+  return <div className="connector-empty"><Kanban size={30} /><h3>该类型即将支持</h3><p>Outline 文档浏览会随对应适配器一起提供。</p></div>;
 }
 
 export interface AppsFocus {
