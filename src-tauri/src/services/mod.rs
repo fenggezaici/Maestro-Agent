@@ -3,4 +3,5 @@ pub mod agent_loop;
 pub mod architecture;
 pub mod extensions;
 pub mod kernel;
+pub mod summarize;
 pub mod tool_router;

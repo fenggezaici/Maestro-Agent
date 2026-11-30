@@ -19,7 +19,7 @@ use crate::{
         RunStatus, RunView, SessionDetail, SubagentStatus, SubagentTokenKind, SubagentView,
         ToolCallSpec, ToolCallView, ToolPhase, ToolSpec,
     },
-    services::{kernel::Kernel, tool_router::{ResolvedSquad, SubagentGrant}},
+    services::{kernel::Kernel, summarize::{heuristic_summary, summarize_with_model}, tool_router::{ResolvedSquad, SubagentGrant}},
 };
 
 /// Safety cap for one run; can be raised with MAESTRO_MAX_TOOL_ROUNDS.
@@ -2260,62 +2260,6 @@ fn is_context_error(error: &str) -> bool {
         || value.contains("too many tokens")
         || value.contains("context window")
         || value.contains("context_length_exceeded")
-}
-
-fn heuristic_summary(messages: &[ChatMessage]) -> String {
-    let mut summary = String::from("[启发式压缩] 早期对话摘要：\n");
-    for message in messages {
-        summary.push_str(&format!(
-            "- {}: {}\n",
-            message.role,
-            message.content.chars().take(300).collect::<String>()
-        ));
-    }
-    summary.chars().take(12000).collect()
-}
-
-async fn summarize_with_model(
-    provider: &Arc<dyn LlmProvider>,
-    config: &ChatConfig,
-    transcript: &str,
-    cancel: &mut watch::Receiver<bool>,
-) -> Option<String> {
-    let summary_config = ChatConfig {
-        api_key: config.api_key.clone(),
-        base_url: config.base_url.clone(),
-        model: config.model.clone(),
-        provider: config.provider,
-        reasoning: None,
-        max_output: Some(1024),
-        context_window: None,
-        session: config.session.clone(),
-        vision_capable: false,
-    };
-    let messages = vec![
-        ChatMessage::text(
-            "system",
-            "你是上下文压缩器。把下面的历史压缩成简洁中文摘要，必须保留：已完成的工作、涉及的文件路径、未完成事项、关键结论与风险。不要调用工具，不要编造。",
-        ),
-        ChatMessage::text("user", transcript),
-    ];
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let streamed = tokio::time::timeout(
-        Duration::from_secs(60),
-        provider.clone().stream(&summary_config, &messages, &[], cancel, tx),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !streamed.done {
-        return None;
-    }
-    let mut text = String::new();
-    while let Ok(event) = rx.try_recv() {
-        if let StreamEvent::Token(token) = event {
-            text.push_str(&token);
-        }
-    }
-    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Compaction call context: the owning run, the audit trigger label, the

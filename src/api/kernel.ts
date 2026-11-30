@@ -33,7 +33,11 @@ export const kernelApi = {
   abort: (runId: number) => invoke<void>('abort_chat', { runId }),
   answerQuestion: (runId: number, requestId: string, answers: QuestionAnswer[]) =>
     invoke<void>('answer_user_question', { runId, requestId, answers }),
-  compactSession: (sessionId: number) => invoke<void>('compact_session', { sessionId }),
+  compactSession: (sessionId: number, settings: LlmSettings) => invoke<void>('compact_session', {
+    session_id: sessionId, base_url: settings.baseUrl, model: settings.model,
+    ...(settings.provider ? { provider: wireProvider(settings.provider) } : {}),
+    ...(settings.provider ? { credential_provider: settings.provider } : {}),
+  }),
   /// Untrusted `.maestro/` assets in the live workspace, if any — polled on
   /// mount because the `workspace_trust_required` event does not replay.
   workspaceTrustStatus: () => invoke<import('./types').WorkspaceTrustStatus | null>('workspace_trust_status'),

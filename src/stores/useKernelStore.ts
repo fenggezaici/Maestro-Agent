@@ -597,7 +597,8 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     },
 
     compactSession: async (sessionId) => {
-      await command(() => kernelApi.compactSession(sessionId));
+      const settings = validateLlmSettings(readLlmSettings(), { requireKey: false });
+      await command(() => kernelApi.compactSession(sessionId, settings));
       await refreshDetail(sessionId);
     },
 

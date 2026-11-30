@@ -980,8 +980,14 @@ impl Kernel {
     }
 
     /// Manual `/compact`: fold terminal runs into one persisted summary. The
-    /// next run replays the summary instead of the covered runs.
-    pub async fn compact_session(&self, session_id: i64) -> AppResult<()> {
+    /// next run replays the summary instead of the covered runs. Preferred
+    /// path is a paid model summary (same compressor as mid-run auto
+    /// compaction); any failure falls back to the zero-cost mechanical fold,
+    /// so the operation itself never fails.
+    pub async fn compact_session(&self, session_id: i64, config: ChatConfig) -> AppResult<()> {
+        if self.state.lock().await.active_run.is_some() {
+            return Err("压缩上下文需要当前无运行中的任务".into());
+        }
         let detail = self.session_detail(session_id).await?;
         let terminal: Vec<_> = detail
             .runs
@@ -991,9 +997,10 @@ impl Kernel {
         let Some(latest) = terminal.last() else {
             return Ok(());
         };
-        let mut summary = String::from("[手动压缩] 会话历史摘要：\n");
+        // 机械折叠物料双用：既是喂给压缩器的转录，也是失败时的兜底摘要。
+        let mut fold = String::from("[手动压缩] 会话历史摘要：\n");
         for run in &terminal {
-            summary.push_str(&format!(
+            fold.push_str(&format!(
                 "- [{}] {}: {}\n",
                 run.status.as_str(),
                 run.prompt.chars().take(200).collect::<String>(),
@@ -1002,30 +1009,45 @@ impl Kernel {
             let calls: Vec<_> = detail.tools.iter().filter(|call| call.run_id == run.id).collect();
             let start = calls.len().saturating_sub(12);
             for call in &calls[start..] {
-                summary.push_str(&format!(
+                fold.push_str(&format!(
                     "  · {} · {}\n",
                     call.tool,
                     call.detail.replace(['\n', '\r'], " ").chars().take(120).collect::<String>()
                 ));
             }
         }
-        let summary: String = summary.chars().take(12000).collect();
+        let fold: String = fold.chars().take(12000).collect();
         let pre: u64 = terminal
             .iter()
             .map(|run| (run.prompt.len() + run.output.len()) as u64 / 4)
             .sum();
-        let compaction = ContextCompaction {
-            operation_id: format!("compact-manual-{}-{}", session_id, crate::domain::unix_now()),
+        let operation_id = format!("compact-manual-{}-{}", session_id, crate::domain::unix_now());
+        let running = ContextCompaction {
+            operation_id: operation_id.clone(),
             session_id,
             through_run_id: latest.id,
-            post_tokens: Some((summary.len() / 4) as u64),
-            summary,
+            post_tokens: None,
+            summary: String::new(),
             trigger: "manual".into(),
-            status: "completed".into(),
+            status: "running".into(),
             pre_tokens: pre,
             created_at: crate::domain::unix_now(),
         };
-        self.save_compaction(compaction).await
+        self.save_compaction(running.clone()).await?;
+        // 一次性命令没有外部取消通道，给一个永不触发的 receiver 即可。
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let provider = self.llm_provider(&config);
+        let summary = crate::services::summarize::summarize_with_model(&provider, &config, &fold, &mut cancel_rx)
+            .await
+            .unwrap_or(fold);
+        self.save_compaction(ContextCompaction {
+            operation_id,
+            post_tokens: Some((summary.len() / 4) as u64),
+            summary,
+            status: "completed".into(),
+            ..running
+        })
+        .await
     }
 
     pub async fn latest_compaction(&self, session_id: i64) -> AppResult<Option<ContextCompaction>> {
@@ -5649,6 +5671,111 @@ mod tests {
             "子智能体循环必须接线压缩并落库：{compactions:?}"
         );
         assert!(summary.contains("最终综合结论"), "压缩后续跑仍应收尾：{summary}");
+        kernel.shutdown().await.unwrap();
+    }
+
+    struct FailProvider;
+
+    impl LlmProvider for FailProvider {
+        fn stream<'a>(
+            self: Arc<Self>,
+            _config: &'a ChatConfig,
+            _messages: &'a [crate::domain::ChatMessage],
+            _tools: &'a [crate::domain::ToolSpec],
+            _cancel: &'a mut watch::Receiver<bool>,
+            _events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
+            Box::pin(async move { Err("provider down".into()) })
+        }
+    }
+
+    async fn seed_terminal_run(kernel: &Arc<Kernel>, session_id: i64) -> i64 {
+        let id = kernel
+            .database
+            .create_run_in_session(session_id, "迁移数据库".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        let mut run = kernel
+            .database
+            .list_runs()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == id)
+            .unwrap();
+        run.status = RunStatus::Completed;
+        run.output = "迁移完成，涉及 migrations.sql 与回滚脚本".into();
+        kernel.database.finish_run(run).await.unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn manual_compact_uses_model_summary_when_provider_succeeds() {
+        let (kernel, _) = test_kernel().await;
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(StubProvider));
+        let session = kernel.create_session(None).await.unwrap();
+        let run_id = seed_terminal_run(&kernel, session.id).await;
+        kernel.compact_session(session.id, test_config()).await.unwrap();
+        let compaction = kernel
+            .latest_compaction(session.id)
+            .await
+            .unwrap()
+            .expect("压缩应落库");
+        assert_eq!(compaction.status, "completed");
+        assert_eq!(compaction.through_run_id, run_id);
+        assert_eq!(compaction.trigger, "manual");
+        assert_eq!(compaction.summary, "Hello 世界", "应采用模型压缩器摘要：{}", compaction.summary);
+        assert!(compaction.pre_tokens > 0);
+        assert!(compaction.post_tokens.unwrap() > 0);
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_compact_falls_back_to_mechanical_fold_when_provider_fails() {
+        let (kernel, _) = test_kernel().await;
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(FailProvider));
+        let session = kernel.create_session(None).await.unwrap();
+        seed_terminal_run(&kernel, session.id).await;
+        // 压缩操作本身永不失败——LLM 摘要不可用时回退机械折叠。
+        kernel.compact_session(session.id, test_config()).await.unwrap();
+        let compaction = kernel
+            .latest_compaction(session.id)
+            .await
+            .unwrap()
+            .expect("兜底压缩也应落库");
+        assert_eq!(compaction.status, "completed");
+        assert!(compaction.summary.starts_with("[手动压缩]"), "应回退机械折叠：{}", compaction.summary);
+        assert!(compaction.summary.contains("迁移数据库"), "折叠物料应保留轮次要点：{}", compaction.summary);
+        kernel.shutdown().await.unwrap();
+    }
+
+    struct HangProvider;
+
+    impl LlmProvider for HangProvider {
+        fn stream<'a>(
+            self: Arc<Self>,
+            _config: &'a ChatConfig,
+            _messages: &'a [crate::domain::ChatMessage],
+            _tools: &'a [crate::domain::ToolSpec],
+            _cancel: &'a mut watch::Receiver<bool>,
+            _events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
+            Box::pin(async move {
+                futures_util::future::pending::<()>().await;
+                unreachable!()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_compact_is_refused_while_a_run_is_active() {
+        let (kernel, _) = test_kernel().await;
+        // 挂起 provider：run 永续活动，杜绝「run 先失败退出」的测试竞争。
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(HangProvider));
+        let (_run_id, _rx) = seed_run(&kernel).await;
+        let session_id = kernel.database.list_runs().await.unwrap()[0].session_id;
+        let result = kernel.compact_session(session_id, test_config()).await;
+        assert!(result.is_err(), "活动 run 期间压缩必须被拒绝");
         kernel.shutdown().await.unwrap();
     }
 }

@@ -218,7 +218,28 @@ pub async fn compact_session(
     window: WebviewWindow,
     kernel: State<'_, Arc<Kernel>>,
     session_id: i64,
+    base_url: String,
+    model: String,
+    provider: Option<Provider>,
+    // 与 stream_chat 同口径：key 从 OS 保护的凭据库按 profile 解析，不经请求体。
+    credential_provider: Option<String>,
 ) -> AppResult<()> {
     require_main(&window)?;
-    kernel.compact_session(session_id).await
+    let provider = provider.unwrap_or_default();
+    let api_key = kernel
+        .credentials()
+        .get(credential_provider.as_deref().unwrap_or_else(|| provider.name()))?
+        .unwrap_or_default();
+    let config = ChatConfig {
+        api_key,
+        base_url,
+        model,
+        provider,
+        reasoning: None,
+        max_output: None,
+        context_window: None,
+        session: None,
+        vision_capable: false,
+    };
+    kernel.compact_session(session_id, config).await
 }

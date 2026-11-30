@@ -1,7 +1,14 @@
 import { expect, it } from 'vitest';
 
-import type { RunMetrics, RunView } from '../api/types';
+import type { ContextCompaction, RunMetrics, RunView } from '../api/types';
 import { cacheHitPercent, sessionUsage } from './SessionStats';
+
+function compaction(throughRunId: number, postTokens: number, createdAt = 1): ContextCompaction {
+  return {
+    operationId: `op-${throughRunId}`, sessionId: 1, throughRunId, summary: 's',
+    trigger: 'manual', status: 'completed', preTokens: 10_000, postTokens, createdAt,
+  };
+}
 
 it('keeps live output moving and reports cache hit as an integer percent (DSH)', () => {
   const run: RunView = { id: 1, sessionId: 1, prompt: 'hello', mode: 'code', status: 'running', output: 'streaming text', error: null };
@@ -136,4 +143,52 @@ it('keeps the last known prompt size when the newest report has no usage yet', (
     cacheHitTokens: null, elapsedMs: 0, firstTokenMs: null, lastInputTokens: null,
   };
   expect(sessionUsage(runs, { 10: older, 11: newer }, 1_000_000).contextUsed).toBe(136_047);
+});
+
+it('projects compaction postTokens once a manual compaction covers every measured run', () => {
+  // 手动压缩（throughRunId = 最新终态 run）完成后、下一轮真实测量落地前，
+  // 上下文占用必须立即反映压缩后体量，而不是停在压缩前的陈旧测量。
+  const runs: RunView[] = [
+    { id: 10, sessionId: 1, prompt: 'a', mode: 'code', status: 'completed', output: '', error: null },
+  ];
+  const metrics: RunMetrics = {
+    runId: 10, sessionId: 1, provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1,
+    cacheHitTokens: 0, elapsedMs: 1, firstTokenMs: null, lastInputTokens: 40_000,
+  };
+  const usage = sessionUsage(runs, { 10: metrics }, 100_000, [compaction(10, 1_300)]);
+  expect(usage.contextUsed).toBe(1_300);
+  expect(usage.contextEstimated).toBe(true);
+  // 无压缩数据时维持测量值（对照）。
+  expect(sessionUsage(runs, { 10: metrics }, 100_000).contextUsed).toBe(40_000);
+});
+
+it('releases the compaction projection as soon as a post-compaction measurement lands', () => {
+  const runs: RunView[] = [
+    { id: 10, sessionId: 1, prompt: 'a', mode: 'code', status: 'completed', output: '', error: null },
+    { id: 11, sessionId: 1, prompt: 'b', mode: 'code', status: 'completed', output: '', error: null },
+  ];
+  const older: RunMetrics = {
+    runId: 10, sessionId: 1, provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1,
+    cacheHitTokens: 0, elapsedMs: 1, firstTokenMs: null, lastInputTokens: 40_000,
+  };
+  // run 11（压缩边界之后）首个响应已落账 5k——真实测量必须交棒override。
+  const fresh: RunMetrics = { ...older, runId: 11, lastInputTokens: 5_200 };
+  const usage = sessionUsage(runs, { 10: older, 11: fresh }, 100_000, [compaction(10, 1_300)]);
+  expect(usage.contextUsed).toBe(5_200);
+  expect(usage.contextEstimated).toBe(false);
+});
+
+it('does not override mid-run auto compaction — the next request self-corrects', () => {
+  // auto 压缩 throughRunId = 当前 run−1：当前 run 已有（压缩前）测量，
+  // override 不适用；同一 run 下一请求的 input 自然回落。
+  const runs: RunView[] = [
+    { id: 12, sessionId: 1, prompt: 'a', mode: 'code', status: 'running', output: '', error: null },
+  ];
+  const metrics: RunMetrics = {
+    runId: 12, sessionId: 1, provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1,
+    cacheHitTokens: 0, elapsedMs: 1, firstTokenMs: null, lastInputTokens: 40_000,
+  };
+  const usage = sessionUsage(runs, { 12: metrics }, 100_000, [compaction(11, 1_300)]);
+  expect(usage.contextUsed).toBe(40_000);
+  expect(usage.contextEstimated).toBe(false);
 });

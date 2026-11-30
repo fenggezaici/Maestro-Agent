@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { Clock3, Database, Gauge } from 'lucide-react';
-import type { RunMetrics, RunView } from '../api/types';
+import type { ContextCompaction, RunMetrics, RunView } from '../api/types';
 import { formatContextPercent, getRenderableContextUsage } from '../lib/contextUsage';
 
 export function estimateTokens(text: string): number {
@@ -34,7 +34,7 @@ export function formatDuration(ms: number): string {
 /// Session-level projection from provider-reported run metrics, following the
 /// Harness tokenUsage/contextPressure split: Input is billed (cache + uncached),
 /// Output is provider-reported, Context is the newest prompt.
-export function sessionUsage(runs: RunView[], metrics: Record<number, RunMetrics> | undefined, context: number | null) {
+export function sessionUsage(runs: RunView[], metrics: Record<number, RunMetrics> | undefined, context: number | null, compactions?: ContextCompaction[]) {
   const current = runs.at(-1);
   const reports = runs.map((run) => metrics?.[run.id]).filter((report): report is RunMetrics => Boolean(report));
   const exactInput = reports.reduce((total, report) => total + (report.inputTokens ?? 0), 0);
@@ -56,10 +56,24 @@ export function sessionUsage(runs: RunView[], metrics: Record<number, RunMetrics
   // tick without usage never clears the value. This last-known fold is the
   // defence layer for older rows/events; ZCode does the same via its session
   // projection (zcodeSessionProjection.ts:3146-3200).
-  const contextUsed = reports.reduce<number | null>(
+  const measuredContext = reports.reduce<number | null>(
     (latest, report) => report.lastInputTokens ?? latest,
     null,
   );
+  // 压缩感知投影：压缩完成后、下一次真实测量落地前，provider 侧没有新
+  // 请求——唯一真相是压缩记录的 postTokens。判据 `throughRunId >= 最新已测
+  // run`：手动压缩（= 最新终态 run）立即生效；auto 压缩（= 当前 run−1）不
+  // 覆盖，维持下一请求自我纠正；压缩后首个在途请求无测量，override 保持。
+  const latestMeasuredRunId = runs.reduce(
+    (latest, run) => metrics?.[run.id]?.lastInputTokens != null ? Math.max(latest, run.id) : latest,
+    0,
+  );
+  const compaction = (compactions ?? [])
+    .filter((item) => item.status === 'completed' && typeof item.postTokens === 'number')
+    .reduce<ContextCompaction | null>((best, item) => !best || item.createdAt > best.createdAt ? item : best, null);
+  const compacted = compaction !== null && compaction.throughRunId >= latestMeasuredRunId;
+  const contextUsed = compacted ? compaction.postTokens ?? null : measuredContext;
+  const contextEstimated = compacted && contextUsed !== null;
   const inputKnown = reports.length > 0 && reports.every((report) => report.inputTokens != null);
   const cacheKnown = reports.length > 0 && reports.every((report) => report.cacheHitTokens != null && report.inputTokens != null);
   // DSH surfaceTokens 口径：后端按当前请求流式 delta 文本估算（含
@@ -117,12 +131,12 @@ export function sessionUsage(runs: RunView[], metrics: Record<number, RunMetrics
 
   return {
     current, report, known: inputKnown && !estimated, input: exactInput, output, total, used: total,
-    cacheRead, cacheWrite, reasoning, attempts, ttft, contextUsed, contextPercent,
+    cacheRead, cacheWrite, reasoning, attempts, ttft, contextUsed, contextPercent, contextEstimated,
     cachePct, uncachedInput, speed, toolMs, context, estimated, elapsed, liveTps, lastTps,
   };
 }
 
-export default function SessionStats({ runs, metrics, context }: { runs: RunView[]; metrics?: Record<number, RunMetrics>; context: number | null }) {
+export default function SessionStats({ runs, metrics, context, compactions }: { runs: RunView[]; metrics?: Record<number, RunMetrics>; context: number | null; compactions?: ContextCompaction[] }) {
   const current = runs.at(-1);
   const [elapsed, setElapsed] = useState(0);
   const started = useRef(performance.now());
@@ -138,7 +152,7 @@ export default function SessionStats({ runs, metrics, context }: { runs: RunView
     const timer = window.setInterval(() => setElapsed(performance.now() - started.current), 250);
     return () => window.clearInterval(timer);
   }, [current?.id, current?.status]);
-  const usage = sessionUsage(runs, metrics, context);
+  const usage = sessionUsage(runs, metrics, context, compactions);
   const liveMs = current?.status === 'running' ? Math.max(usage.elapsed, elapsed) : usage.elapsed;
   const hasData = runs.length > 0;
   const sep = <span className="stats-sep" />;
@@ -177,6 +191,7 @@ export default function SessionStats({ runs, metrics, context }: { runs: RunView
           <dt>思考 token</dt><dd>{usage.reasoning ? compactTokens(usage.reasoning) : '—'}</dd>
           <dt>缓存命中</dt><dd>{usage.cachePct === null ? '—' : `${usage.cachePct}%`}</dd>
           <dt>上下文</dt><dd>{context ? compactTokens(context) : '服务端配置'}</dd>
+          <dt>上下文占用</dt><dd>{usage.contextPercent === null ? '—' : formatContextPercent(usage.contextPercent / 100)}{usage.contextEstimated && <small> est.（压缩后投影，下一请求后刷新）</small>}</dd>
         </dl>
       </Popover.Content></Popover.Portal>
     </Popover.Root>

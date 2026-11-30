@@ -834,7 +834,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
               onError={setToastError} onCapability={updateCapability}
               running={running} pending={c.pending}
               onCancel={() => { const run = c.state.activeRun; if (run) void c.cancel(run.id); }}
-              runs={c.runs} metrics={c.metrics} context={capability.context} modelLabel={capability.model} sessionId={c.selectedSessionId}
+              runs={c.runs} metrics={c.metrics} context={capability.context} compactions={compactions} modelLabel={capability.model} sessionId={c.selectedSessionId}
               slash={{ actions: slashActions, skills: slashSources.skills, commands: slashSources.commands, onRefresh: slashSources.refresh, onRunCommand: runSlashCommand }} />
             </div>
           </>}

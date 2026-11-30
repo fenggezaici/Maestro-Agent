@@ -86,3 +86,15 @@ If the same failure repeats at the same point, check the gateway/proxy or networ
 - 第 4–5 次（`DOOM_BLOCK`）：**拦截不执行**，合成错误结果喂回模型（error-as-observation），首次拦截写审计；
 - 第 6 次（`DOOM_ABORT`）：硬终止本轮 run——可见标记 + `doom_abort` 审计行，run 以 completed 收尾（停滞上下文已落库，「继续」时模型能看到完整记录）。
 - 主循环与子智能体循环同口径；架构沙盘的必调义务天然不受影响——义务按「工具名 + 目标」匹配，不同 skill/文件/MCP 工具是不同签名，且前 3 次真实执行已满足义务。
+
+## 上下文压缩（compaction）
+
+三条压缩路径共用同一回放语义——压缩边界（`through_run_id`）之前的历史以摘要替代原文装配，边界之后原样保留：
+
+- **自动压缩**：run 中段上下文逼近窗口时触发，LLM 摘要（失败兜底启发式折叠）；`through_run_id = 当前 run − 1`。因压缩发生在运行中，下一请求的 input 自然回落，指示器自我纠正。
+- **手动压缩**：命令面板触发（仅空闲时，活动 run 拒绝）。同样走 LLM 摘要——`compact_session` 命令接受 `base_url`/`model`/`provider` 并从凭据存储服务端解析密钥（镜像 `stream_chat` 链路）；摘要失败时兜底机械折叠，压缩操作本身绝不因 LLM 不可用而失败。`through_run_id = 最新终态 run`。
+- **反应式压缩**：provider 报 context overflow 后的补救路径。
+
+**指示器投影**：上下文占用 % 的唯一实时数据源是每次请求的 provider `input_tokens`；手动压缩发生在轮次之间，其后没有任何新请求，陈旧测量会滞留到下一轮首个响应落地。为此前端做压缩感知投影——当最新**已完成**压缩记录的 `through_run_id` ≥ 最新已测 run 时，以该记录的 `post_tokens`（字符数/4 估算）替代测量值，popover 标注 `est.`；压缩后首个请求的真实测量落地即自动交棒。自动压缩不触发投影（`through_run_id` 恒小于当前 run）。**累计 token 总量是计费口径，单调不减**——压缩只降上下文占用，不降累计用量。
+
+手动压缩执行期间写 `running` 态压缩记录并广播事件，前端可见进行中状态；失败时记录转 `failed`。
