@@ -24,15 +24,16 @@
 | **Provider 聊天** | OpenAI 兼容/Anthropic SSE 统一适配；reasoning/content Rust 侧分类，经单一 `kernel-event` 通道下发（32ms 窗口合并同 key token，前端再按 40ms tick 合并调度——流式高峰期不饿死 invoke 与懒加载） |
 | **工具循环与审批** | `ToolRouter` 统一注册内置/MCP 工具；Plan 只读直放 + 白名单只读命令直放（≤4 段手工管道）（非白名单命令/非只读 MCP/写操作硬拒）、Code 对齐 ZCode 自主模式（写直接执行；命令三档分类——只读 argv 免审/未命中危险规则直接执行/命中挂起，嵌套 shell 一律询问）、Confirm 全审、Auto 放行；审批卡片支持 本次/批量/会话/始终 四级；拒绝原因回传模型。循环兜底：tool_calls 三形状回退捕获（delta/message/function_call + flat name）+ 丢碎片计数，空轮（零正文零调用）追问 ×2 后仍空以可见标记收尾不静默、写 `turn_empty` 审计；停滞检测——同名同参调用连续 3 次附警告 / 4–5 拦截不执行 / 6 次硬终止（`doom_abort` 审计，OpenCode DOOM 同口径）。网络工具：`web_fetch`（30s/≤5 重定向/512KB 上限，HTML 提取剔 script/style，输出包不可信边界）与 `web_search`（BYO key Tavily/Brave，凭据复用 DPAPI 存储）属 `NetworkEgress` 第四效应——Plan 物理剥离、Code+Confirm 审批、Auto 放行；审批目标按 URL origin 粒度隔离。`grep_files` 正则语义 + 上下文行（0–5），非法正则报错回传模型可自修正 |
 | **Skills / MCP / 命令** | `~/.maestro` + `<workspace>/.maestro` 双源（项目覆盖全局，项目源需显式信任工作区）；`load_skill` 真实加载；MCP stdio + HTTP/SSE 双传输（headers 支持 JSON 或逐行粘贴）、`mcp__server__tool` 注入、trust/readOnlyHint 门禁、每服务 `timeoutMs`、配置即自动启动（`disabled` 除外，单服务失败行内提示；子进程 PATH 去重归一防超长失效；启动恢复逐服务 `extensions_changed` 推送刷新，工作区切换幂等补恢复）；`/` 斜杠命令面板 |
-| **子智能体** | `spawn_subagent` 只读研究循环（内置 explore/general + 自定义 `.maestro/agents`，frontmatter 支持 `tool_budget`），独立 trace 面板可下钻/回看，超时/单独停止；轮次/预算留空无硬顶（模型自然收尾+上下文压缩续命，显式设值触发收尾轮）；管理在「扩展 → 子智能体」（搜索/新建/删除 + 本地目录/GitHub 批量导入角色包，agency-agents-zh 类格式：文件名作 slug、中文名归位描述、强制 `mode: subagent`、同名跳过），编辑/新建深链打开「设置 → 子智能体」单配置器；`~/.maestro/agents.json` 全局默认（模型/轮次/预算）——agent 字段留空即继承 |
-| **附件与多模态** | 文件选择/剪贴板粘贴/拖拽三通道统一接入（图片/文本，20MiB 上限；文本 ≤64KB 内联），粘贴文本行为不受拦截。图片端到端多模态：超 1MiB 自动 canvas 缩放至 1568px 长边 + webp 重编码、vision 能力门控、Anthropic/OpenAI 双适配 base64 注入；随 run 持久化（重启不丢），历史回放保留最近 2 轮含图消息、更早降级为文本提示 |
+| **子智能体** | `spawn_subagent` 只读研究循环（内置 explore/general + 自定义 `.maestro/agents`，frontmatter 支持 `tool_budget`），独立 trace 面板可下钻/回看，超时/单独停止；轮次/预算留空无硬顶（模型自然收尾+上下文压缩续命，显式设值触发收尾轮）；静默看门狗为导线级无锁测量（provider→drain 间转发打点，不受 token 锁车队干扰）、首次静默重排队一次保住全部进展、连续二次才诚实失败；并行派发逐完成发射、行徽章联动 trace 真态（快子智能体不再被最慢者劫持）；管理在「扩展 → 子智能体」（搜索/新建/删除 + 本地目录/GitHub 批量导入角色包，agency-agents-zh 类格式：文件名作 slug、中文名归位描述、强制 `mode: subagent`、同名跳过），编辑/新建深链打开「设置 → 子智能体」单配置器；`~/.maestro/agents.json` 全局默认（模型/轮次/预算）——agent 字段留空即继承 |
+| **附件与多模态** | 文件选择/剪贴板粘贴/拖拽三通道统一接入（图片/文本，20MiB 上限；文本 ≤64KB 内联），粘贴文本行为不受拦截。图片端到端多模态：超 1MiB 自动 canvas 缩放至 1568px 长边 + webp 重编码、vision 能力门控、Anthropic/OpenAI 双适配 base64 注入；随 run 持久化（重启不丢），历史回放保留最近 2 轮含图消息、更早降级为文本提示；已发送图片在消息内附件条标注解码尺寸+体积+「已注入模型上下文」回执（陈述注入事实，不承诺模型理解） |
 | **停止与队列** | 前端乐观终结 + 迟到 token 丢弃；停止期间输入入队，旧 run 终态后自动续跑；取消按 run_id 精确作用域，不误伤新 run |
 | **执行时间线** | reasoning/工具/正文按真实事件顺序穿插，连续项折叠为「已工作 X 秒」；running 块 markdown 用 `useDeferredValue`，陈旧帧不重解析 |
 | **Activity 仪表盘** | 本地时区日切用量热力图 + 模型维度用量/趋势（Anthropic cache token 计入），项目作用域切换（含「无项目」视图），7/30 天窗口 |
 | **会话与项目** | SQLite 持久化（专用 OS 线程 + 有界 mpsc，audit 已建索引）；多项目分组、归档/删除级联、异常中断恢复 |
 | **变更卡 / 撤销** | 轮级变更卡（summary 先行、明细含多次写入的累计净差），preview(safe/unsafe) → apply 只回退安全文件 |
-| **IDE 工作台** | 三栏可拖拽（rAF + CSS 变量），右侧 文件/变更/任务/子智能体/浏览器/Git 可开合 Tab；`Ctrl/Cmd+K` 命令面板；Explorer Shiki 预览（只读限界 + in-flight 去重）。浏览器 Tab 整幅 iframe 预览 dev server（URL 按项目持久化；元素选取/截图回灌属 P2） |
+| **IDE 工作台** | 三栏可拖拽（rAF + CSS 变量），左侧会话面板可折叠——brand 行按钮/`Ctrl/Cmd+B`/命令面板三通道，折叠为 44px 窄轨道常驻展开按钮（ZCode 同构），显隐跨重启记忆、拖宽记忆互不影响；右侧 文件/变更/任务/子智能体/浏览器/Git 可开合 Tab；`Ctrl/Cmd+K` 命令面板；Explorer Shiki 预览（只读限界 + in-flight 去重）。浏览器 Tab 整幅 iframe 预览 dev server（URL 按项目持久化；元素选取/截图回灌属 P2） |
 | **Git 只读感知** | git CLI porcelain v2 机器解析（非 repo 结构化占位、git 缺失可区分；cwd 后端解析无注入面）；面板四来源——未暂存/已暂存/与上游分支对比/commit 历史（refs 徽章+详情+逐文件 diff+分页），diff 懒加载展开、512KB 截断与二进制检测；分支徽章（ahead/behind）进文件面板头部、点击直达；与文件树共用 workspaceTick 节拍自动刷新。写操作（commit/push）明确不做——变更管理走快照制变更卡双轨 |
+| **应用连接器（Trello）** | 「应用」工作区连接外部 SaaS 只读同步：Trello API Key/Token 先在后端验证再以 DPAPI 保护存储（明文不入库/日志/前端）；看板多选（≤10）按 15–300s（默认 30s）轮询增量拉取列表/卡片/评论/附件/徽标入本地 SQLite，连接可停用/删除、支持手动立即同步；卡片只读浏览含描述/标签/到期/评论/附件/清单徽标——不会在 Trello 创建或修改任何内容 |
 
 ## 快速开始
 
