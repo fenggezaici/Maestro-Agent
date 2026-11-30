@@ -1360,6 +1360,8 @@ body[data-scroll-locked] { padding-right: 0 !important; }
 
 /* Apps launcher popover: small connected-apps list anchored to the nav button.
    背景/阴影/圆角并入 .dropdown-content 主题选择器组，随主题自动调整，此处只管布局与文字色。 */
+.apps-nav-wrap { position: relative; }
+.apps-popover-anchor { position: absolute; left: 50%; bottom: 0; width: 1px; height: 1px; pointer-events: none; }
 .apps-launcher-popover { z-index: 70; }
 .apps-launcher { width: 264px; padding: 5px; }
 .apps-launcher-heading { padding: 4px 8px 8px; color: #888; font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }

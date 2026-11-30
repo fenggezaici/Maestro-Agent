@@ -709,9 +709,14 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
           <button className="navigation-item" aria-current={navigation === 'agents' ? 'page' : undefined} onClick={() => setNavigation('agents')}><Bot size={17} strokeWidth={1.5} /><span>{text.agents}</span><span className="navigation-count">{c.sessions.length}</span></button>
           <button className="navigation-item" aria-current={navigation === 'automations' ? 'page' : undefined} onClick={() => setNavigation('automations')}><Zap size={17} strokeWidth={1.5} /><span>{text.automations}</span><span className="soon-label">待接入</span></button>
           <Popover.Root open={appsOpen} onOpenChange={setAppsOpen}>
-            <Popover.Trigger asChild>
-              <button className="navigation-item" aria-current={navigation === 'apps' ? 'page' : undefined}><LayoutGrid size={17} strokeWidth={1.5} /><span>{text.apps}</span>{preview && <span className="soon-label">示例</span>}</button>
-            </Popover.Trigger>
+            {/* 虚拟锚点定位：锚点在行的水平中点，弹层左上角随 side=bottom/align=start
+                落在行中部——横向右移压在侧栏右半区，与侧栏宽度解耦，无需 JS 测量。 */}
+            <div className="apps-nav-wrap">
+              <Popover.Trigger asChild>
+                <button className="navigation-item" aria-current={navigation === 'apps' ? 'page' : undefined}><LayoutGrid size={17} strokeWidth={1.5} /><span>{text.apps}</span>{preview && <span className="soon-label">示例</span>}</button>
+              </Popover.Trigger>
+              <Popover.Anchor className="apps-popover-anchor" aria-hidden />
+            </div>
             <Popover.Portal>
               <Popover.Content className="apps-launcher-popover" side="bottom" align="start" sideOffset={4} collisionPadding={8}>
                 <AppsLauncher
