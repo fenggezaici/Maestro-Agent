@@ -713,7 +713,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
               <button className="navigation-item" aria-current={navigation === 'apps' ? 'page' : undefined}><LayoutGrid size={17} strokeWidth={1.5} /><span>{text.apps}</span>{preview && <span className="soon-label">示例</span>}</button>
             </Popover.Trigger>
             <Popover.Portal>
-              <Popover.Content className="apps-launcher-popover" side="right" align="start" sideOffset={8} collisionPadding={8}>
+              <Popover.Content className="apps-launcher-popover" side="bottom" align="start" sideOffset={4} collisionPadding={8}>
                 <AppsLauncher
                   connectors={preview ? [fixtureConnector] : connectors.connectors}
                   loading={!preview && connectors.loading}
