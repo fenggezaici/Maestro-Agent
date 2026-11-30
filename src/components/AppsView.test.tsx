@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import AppsView from './AppsView';
-import { fixtureBoards, fixtureConnector } from './appsFixture';
+import { fixtureResources, fixtureConnector } from './appsFixture';
 import type { ConnectorsController } from '../hooks/useConnectors';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
@@ -18,16 +18,16 @@ const makeController = (overrides: Partial<ConnectorsController> = {}): Connecto
   deleteConnector: vi.fn(async () => null),
   setEnabled: vi.fn(async () => null),
   syncNow: vi.fn(async () => null),
-  listTrelloBoards: vi.fn(async () => fixtureBoards),
-  setTrelloBoardSelection: vi.fn(async () => null),
-  trelloBoardSnapshot: vi.fn(async () => null),
+  listResources: vi.fn(async () => fixtureResources),
+  setResourceSelection: vi.fn(async () => null),
+  resourceSnapshot: vi.fn(async () => null),
   ...overrides,
 });
 
 describe('AppsView', () => {
   it('renders preview fixture as clearly sample data with disabled actions', async () => {
     render(<AppsView preview />);
-    expect(await screen.findByText('示例数据 · 未连接 Trello')).toBeInTheDocument();
+    expect(await screen.findByText('示例数据 · 未连接应用')).toBeInTheDocument();
     expect(screen.getByText('产品迭代看板')).toBeInTheDocument();
     expect(screen.getByText('实现 Trello 只读同步')).toBeInTheDocument();
     expect(screen.getAllByTitle('清单进度')[0]).toHaveTextContent('2/4');
@@ -45,19 +45,31 @@ describe('AppsView', () => {
     expect(dialog.querySelector('script')).toBeNull();
   });
 
-  it('saves selected trello boards through the connector controller', async () => {
-    const setTrelloBoardSelection = vi.fn(async () => null);
-    render(<AppsView controller={makeController({ setTrelloBoardSelection })} />);
+  it('saves selected resources through the connector controller', async () => {
+    const setResourceSelection = vi.fn(async () => null);
+    render(<AppsView controller={makeController({ setResourceSelection })} />);
     fireEvent.click(await screen.findByRole('button', { name: '连接设置' }));
     fireEvent.click(await screen.findByRole('button', { name: /运营计划/ }));
-    fireEvent.click(screen.getByRole('button', { name: '保存看板选择' }));
-    await waitFor(() => expect(setTrelloBoardSelection).toHaveBeenCalledWith(
+    fireEvent.click(screen.getByRole('button', { name: '保存资源选择' }));
+    await waitFor(() => expect(setResourceSelection).toHaveBeenCalledWith(
       fixtureConnector.id,
-      fixtureBoards.map((board) => ({ ...board, selected: true })),
+      fixtureResources.map((resource) => ({ ...resource, selected: true })),
     ));
   });
 
-  it('submits credentials for validation and storage through the backend boundary', async () => {
+  it('shows a type picker where only available kinds can be chosen', async () => {
+    render(<AppsView controller={makeController({ connectors: [] })} />);
+    expect(await screen.findByRole('radiogroup', { name: '应用类型' })).toBeInTheDocument();
+    const trello = screen.getByRole('radio', { name: /Trello/ });
+    const jira = screen.getByRole('radio', { name: /Jira/ });
+    const outline = screen.getByRole('radio', { name: /Outline/ });
+    expect(trello).toHaveAttribute('aria-checked', 'true');
+    expect(jira).toBeDisabled();
+    expect(outline).toBeDisabled();
+    expect(screen.getAllByText(/即将支持/)).toHaveLength(2);
+  });
+
+  it('submits credentials with typed config through the backend boundary', async () => {
     const saveConnector = vi.fn(async () => null);
     render(<AppsView controller={makeController({ connectors: [], saveConnector })} />);
     fireEvent.change(await screen.findByLabelText('连接名称'), { target: { value: '团队 Trello' } });
@@ -66,8 +78,10 @@ describe('AppsView', () => {
     fireEvent.click(screen.getByRole('button', { name: '验证并连接' }));
     await waitFor(() => expect(saveConnector).toHaveBeenCalledWith(expect.objectContaining({
       connectorId: null,
+      kind: 'trello',
       name: '团队 Trello',
       pollSeconds: 30,
+      config: { type: 'trello' },
       apiKey: 'key',
       token: 'token',
     })));
@@ -79,7 +93,7 @@ describe('AppsView', () => {
     expect(await screen.findByRole('button', { name: '看板' })).toHaveClass('active');
     rerender(<AppsView controller={controller} focus={{ id: fixtureConnector.id, tab: 'settings', tick: 1 }} />);
     expect(await screen.findByRole('button', { name: '连接设置' })).toHaveClass('active');
-    expect(await screen.findByText('同步看板')).toBeInTheDocument();
+    expect(await screen.findByText('同步资源')).toBeInTheDocument();
     rerender(<AppsView controller={controller} focus={{ id: fixtureConnector.id, tab: 'boards', tick: 2 }} />);
     await waitFor(() => expect(screen.getByRole('button', { name: '看板' })).toHaveClass('active'));
   });

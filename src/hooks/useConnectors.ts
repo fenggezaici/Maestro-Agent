@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 
-import { connectorsApi, type ConnectorView, type TrelloBoardSummary } from '../api/connectors';
+import { connectorsApi, type ConnectorResource, type ConnectorView, type SaveConnectorInput } from '../api/connectors';
 import { useKernelStore } from '../stores/useKernelStore';
 
 function message(reason: unknown) {
@@ -50,15 +50,15 @@ export function useConnectors(active: boolean) {
     pending,
     refresh,
     connectorResourcesTick,
-    saveConnector: (input: { connectorId?: number | null; name: string; enabled: boolean; pollSeconds: number; apiKey: string; token: string }) =>
+    saveConnector: (input: SaveConnectorInput) =>
       run('save', () => connectorsApi.save(input)),
     deleteConnector: (id: number) => run(`delete-${id}`, () => connectorsApi.delete(id)),
     setEnabled: (id: number, enabled: boolean) => run(`enable-${id}`, () => connectorsApi.setEnabled(id, enabled)),
     syncNow: (id: number) => run(`sync-${id}`, () => connectorsApi.syncNow(id)),
-    listTrelloBoards: (id: number) => connectorsApi.listTrelloBoards(id),
-    setTrelloBoardSelection: (id: number, boards: TrelloBoardSummary[]) =>
-      run(`boards-${id}`, () => connectorsApi.setTrelloBoardSelection(id, boards)),
-    trelloBoardSnapshot: connectorsApi.trelloBoardSnapshot,
+    listResources: (id: number) => connectorsApi.listResources(id),
+    setResourceSelection: (id: number, resources: ConnectorResource[]) =>
+      run(`boards-${id}`, () => connectorsApi.setResourceSelection(id, resources)),
+    resourceSnapshot: connectorsApi.resourceSnapshot,
   };
 }
 

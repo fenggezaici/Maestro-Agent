@@ -3,9 +3,9 @@ import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
 import { AlignLeft, CheckSquare, Eye, ExternalLink, MessageSquare, Paperclip, RefreshCw, Square, Trash2, Kanban, X } from 'lucide-react';
 
-import type { ConnectorView, TrelloBoardSnapshot, TrelloBoardSummary, TrelloCard } from '../api/connectors';
+import type { ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot, ConnectorView, TrelloBoardSnapshot, TrelloCard } from '../api/connectors';
 import { useConnectors, type ConnectorsController } from '../hooks/useConnectors';
-import { fixtureBoards, fixtureConnector, fixtureSnapshot } from './appsFixture';
+import { fixtureResources, fixtureConnector, fixtureSnapshot } from './appsFixture';
 
 function fmtTime(value: number | null) {
   if (!value) return '尚未同步';
@@ -20,40 +20,134 @@ function statusText(connector: ConnectorView) {
   return '未连接';
 }
 
+// ---- 类型注册表 -------------------------------------------------------------
+// 表单/文案全部由该表驱动：新增连接器类型时只需加一行，不出现类型硬编码散落。
+// available=false 的类型在选择器中展示但禁用，作为「即将支持」的预告。
+
+interface SecretFieldSpec { key: 'apiKey' | 'token'; label: string; placeholder: string }
+interface ConfigFieldSpec { key: 'baseUrl' | 'email'; label: string; placeholder: string }
+interface ConnectorTypeSpec {
+  kind: ConnectorKind;
+  label: string;
+  description: string;
+  available: boolean;
+  defaultName: string;
+  secretFields: SecretFieldSpec[];
+  configFields: ConfigFieldSpec[];
+  credentialHelp: string;
+}
+
+const CONNECTOR_TYPES: ConnectorTypeSpec[] = [
+  {
+    kind: 'trello',
+    label: 'Trello',
+    description: '只读同步看板、列表与卡片',
+    available: true,
+    defaultName: 'Trello',
+    secretFields: [
+      { key: 'apiKey', label: 'API Key', placeholder: '在 Trello App 管理页生成' },
+      { key: 'token', label: 'User Token', placeholder: '授权页面显示的令牌' },
+    ],
+    configFields: [],
+    credentialHelp: 'API Key 在 trello.com/apps/admin 创建 App 后生成；User Token 通过授权链接获取（scope=read 即可）。',
+  },
+  {
+    kind: 'jira',
+    label: 'Jira',
+    description: '只读同步看板与事务',
+    available: false,
+    defaultName: 'Jira',
+    secretFields: [{ key: 'token', label: 'API Token', placeholder: 'Atlassian 账户 API token' }],
+    configFields: [
+      { key: 'baseUrl', label: '实例地址', placeholder: 'https://your-team.atlassian.net' },
+      { key: 'email', label: '邮箱', placeholder: 'Atlassian 账户邮箱' },
+    ],
+    credentialHelp: 'API Token 在 id.atlassian.com 的安全设置中创建。',
+  },
+  {
+    kind: 'outline',
+    label: 'Outline',
+    description: '只读浏览知识库文档',
+    available: false,
+    defaultName: 'Outline',
+    secretFields: [{ key: 'token', label: 'API Key', placeholder: 'ol_api_ 开头的密钥' }],
+    configFields: [{ key: 'baseUrl', label: '实例地址', placeholder: 'https://app.getoutline.com 或自建地址' }],
+    credentialHelp: 'API Key 在 Outline 设置 → API & Apps 中创建。',
+  },
+];
+
+function typeSpec(kind: ConnectorKind) {
+  return CONNECTOR_TYPES.find((spec) => spec.kind === kind) ?? CONNECTOR_TYPES[0];
+}
+
+function buildConfig(kind: ConnectorKind, data: FormData): ConnectorConfig {
+  if (kind === 'jira') return { type: 'jira', baseUrl: String(data.get('baseUrl') ?? ''), email: String(data.get('email') ?? '') };
+  if (kind === 'outline') return { type: 'outline', baseUrl: String(data.get('baseUrl') ?? '') };
+  return { type: 'trello' };
+}
+
 function ConnectorSetup({ connector, pending, disabled, onCancel, onSubmit }: {
   connector: ConnectorView | null;
   pending: boolean;
   disabled: boolean;
   onCancel: (() => void) | null;
-  onSubmit: (values: { name: string; enabled: boolean; pollSeconds: number; apiKey: string; token: string }) => Promise<string | null>;
+  onSubmit: (values: { kind: ConnectorKind; name: string; enabled: boolean; pollSeconds: number; config: ConnectorConfig; apiKey: string; token: string }) => Promise<string | null>;
 }) {
-  const [error, setError] = useState<string | null>(null);
   const editing = connector !== null;
+  const [kind, setKind] = useState<ConnectorKind>(connector?.kind ?? 'trello');
+  const [error, setError] = useState<string | null>(null);
+  const spec = typeSpec(kind);
+  const config = connector?.config;
+  const configDefault = (key: 'baseUrl' | 'email') => {
+    if (!config) return '';
+    if (config.type === 'jira') return key === 'email' ? config.email : config.baseUrl;
+    if (config.type === 'outline') return key === 'baseUrl' ? config.baseUrl : '';
+    return '';
+  };
+  // 编辑时类型锁定：类型决定凭据结构、同步逻辑与视图，中途换类型等价于换连接。
   return <form className="connector-setup" onSubmit={(event) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     void onSubmit({
+      kind,
       name: String(data.get('name') ?? ''),
       enabled: data.get('enabled') === 'on',
       pollSeconds: Number(data.get('pollSeconds') ?? 30),
+      config: buildConfig(kind, data),
       apiKey: String(data.get('apiKey') ?? ''),
       token: String(data.get('token') ?? ''),
     }).then(setError);
   }}>
     <div className="connector-setup-heading">
       <span className="connector-icon"><Kanban size={18} /></span>
-      <div><h3>{editing ? `编辑 ${connector.name}` : '连接 Trello'}</h3><p>只读同步看板、列表与卡片；不会在 Trello 中创建或修改任何内容。</p></div>
+      <div><h3>{editing ? `编辑 ${connector.name}` : '连接应用'}</h3><p>只读同步数据；不会在远程应用中创建或修改任何内容。</p></div>
     </div>
-    <label>连接名称<input name="name" required maxLength={80} defaultValue={connector?.name ?? 'Trello'} disabled={disabled || pending} /></label>
+    {!editing && <div className="connector-type-picker" role="radiogroup" aria-label="应用类型">
+      {CONNECTOR_TYPES.map((item) => <button
+        type="button"
+        key={item.kind}
+        role="radio"
+        aria-checked={kind === item.kind}
+        className={`connector-type-choice${kind === item.kind ? ' selected' : ''}`}
+        disabled={!item.available || disabled || pending}
+        onClick={() => setKind(item.kind)}
+      >
+        <strong>{item.label}</strong>
+        <em>{item.available ? item.description : `${item.description} · 即将支持`}</em>
+      </button>)}
+    </div>}
+    <label>连接名称<input name="name" required maxLength={80} defaultValue={connector?.name ?? spec.defaultName} disabled={disabled || pending} /></label>
+    {spec.configFields.length > 0 && <div className="connector-form-grid">
+      {spec.configFields.map((field) => <label key={field.key}>{field.label}<input name={field.key} required placeholder={field.placeholder} defaultValue={configDefault(field.key)} disabled={disabled || pending} /></label>)}
+    </div>}
     <div className="connector-form-grid">
-      <label>API Key<input name="apiKey" type="password" autoComplete="off" placeholder={editing ? '留空则保留已保存凭据' : 'Trello API Key'} required={!editing} disabled={disabled || pending} /></label>
-      <label>User Token<input name="token" type="password" autoComplete="off" placeholder={editing ? '留空则保留已保存凭据' : 'Trello User Token'} required={!editing} disabled={disabled || pending} /></label>
+      {spec.secretFields.map((field) => <label key={field.key}>{field.label}<input name={field.key} type="password" autoComplete="off" placeholder={editing ? '留空则保留已保存凭据' : field.placeholder} required={!editing && field.key === 'token'} disabled={disabled || pending} /></label>)}
     </div>
     <div className="connector-form-grid connector-form-inline">
       <label>同步频率（秒）<input name="pollSeconds" type="number" min={15} max={300} step={1} defaultValue={connector?.pollSeconds ?? 30} disabled={disabled || pending} /></label>
       <label className="connector-switch-row">启用同步<Switch.Root name="enabled" className="settings-switch" defaultChecked={connector?.enabled ?? true} disabled={disabled || pending}><Switch.Thumb /></Switch.Root></label>
     </div>
-    <p className="connector-help">凭据会先在后端验证，再使用系统 DPAPI 保护存储；明文不会写入 SQLite、日志或前端持久化。</p>
+    <p className="connector-help">{spec.credentialHelp}凭据会先在后端验证，再使用系统 DPAPI 保护存储；明文不会写入 SQLite、日志或前端持久化。</p>
     {error && <p role="alert" className="settings-form-error">{error}</p>}
     <div className="connector-setup-actions">
       {onCancel && <button type="button" className="button-ghost" onClick={onCancel} disabled={pending}>取消</button>}
@@ -62,33 +156,33 @@ function ConnectorSetup({ connector, pending, disabled, onCancel, onSubmit }: {
   </form>;
 }
 
-function BoardSelection({ boards, disabled, pending, onSave }: {
-  boards: TrelloBoardSummary[];
+function ResourceSelection({ resources, disabled, pending, onSave }: {
+  resources: ConnectorResource[];
   disabled: boolean;
   pending: boolean;
-  onSave: (boards: TrelloBoardSummary[]) => Promise<string | null>;
+  onSave: (resources: ConnectorResource[]) => Promise<string | null>;
 }) {
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => setSelected(new Set(boards.filter((board) => board.selected).map((board) => board.id))), [boards]);
+  useEffect(() => setSelected(new Set(resources.filter((resource) => resource.selected).map((resource) => resource.id))), [resources]);
   const toggle = (id: string) => setSelected((current) => {
     const next = new Set(current);
     if (next.has(id)) next.delete(id); else if (next.size < 10) next.add(id);
     return next;
   });
-  return <section className="connector-board-picker" aria-label="Trello 看板选择">
-    <div className="extension-section-heading"><h4><CheckSquare size={14} />同步看板</h4><span>{selected.size}/10</span></div>
-    {boards.length === 0 && <p className="sidebar-empty">未找到可看板。请确认 Token 有读取权限。</p>}
+  return <section className="connector-board-picker" aria-label="同步资源选择">
+    <div className="extension-section-heading"><h4><CheckSquare size={14} />同步资源</h4><span>{selected.size}/10</span></div>
+    {resources.length === 0 && <p className="sidebar-empty">未找到可同步的资源。请确认凭据有读取权限。</p>}
     <div className="connector-board-list">
-      {boards.map((board) => <button type="button" key={board.id} className={`connector-board-choice${selected.has(board.id) ? ' selected' : ''}`} disabled={disabled || pending} onClick={() => toggle(board.id)}>
-        {selected.has(board.id) ? <CheckSquare size={15} /> : <Square size={15} />}
-        <span>{board.name}</span>{board.closed && <em>已归档</em>}
+      {resources.map((resource) => <button type="button" key={resource.id} className={`connector-board-choice${selected.has(resource.id) ? ' selected' : ''}`} disabled={disabled || pending} onClick={() => toggle(resource.id)}>
+        {selected.has(resource.id) ? <CheckSquare size={15} /> : <Square size={15} />}
+        <span>{resource.name}</span>{resource.archived && <em>已归档</em>}
       </button>)}
     </div>
     {error && <p role="alert" className="settings-form-error">{error}</p>}
     <button type="button" className="button-approve" disabled={disabled || pending} onClick={() => {
-      void onSave(boards.map((board) => ({ ...board, selected: selected.has(board.id) }))).then(setError);
-    }}>{pending ? '保存中…' : '保存看板选择'}</button>
+      void onSave(resources.map((resource) => ({ ...resource, selected: selected.has(resource.id) }))).then(setError);
+    }}>{pending ? '保存中…' : '保存资源选择'}</button>
   </section>;
 }
 
@@ -159,6 +253,15 @@ function TrelloBoard({ snapshot, loading, partialNote }: { snapshot: TrelloBoard
   </div>;
 }
 
+// 快照视图按标记联合的 type 分派：不看形状猜类型。Jira/Outline 视图在各自
+// 适配器落地时补全，此处先给出明确的状态而不是错误渲染。
+function SnapshotView({ snapshot, loading }: { snapshot: ConnectorSnapshot | null; loading: boolean }) {
+  if (snapshot === null || snapshot.type === 'trelloBoard') {
+    return <TrelloBoard snapshot={snapshot} loading={loading} />;
+  }
+  return <div className="connector-empty"><Kanban size={30} /><h3>该类型即将支持</h3><p>Jira 与 Outline 视图会随对应适配器一起提供。</p></div>;
+}
+
 export interface AppsFocus {
   id: number | null;
   tab: 'boards' | 'settings';
@@ -173,10 +276,10 @@ export default function AppsView({ preview = false, controller, focus }: { previ
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [tab, setTab] = useState<'boards' | 'settings'>('boards');
   const [setup, setSetup] = useState<'new' | 'edit' | null>(null);
-  const [boards, setBoards] = useState<TrelloBoardSummary[]>(preview ? fixtureBoards : []);
-  const [boardsError, setBoardsError] = useState<string | null>(null);
-  const [boardId, setBoardId] = useState<string | null>(preview ? fixtureSnapshot.boardId : null);
-  const [snapshot, setSnapshot] = useState<TrelloBoardSnapshot | null>(preview ? fixtureSnapshot : null);
+  const [resources, setResources] = useState<ConnectorResource[]>(preview ? fixtureResources : []);
+  const [resourcesError, setResourcesError] = useState<string | null>(null);
+  const [resourceKey, setResourceKey] = useState<string | null>(preview && fixtureSnapshot.type === 'trelloBoard' ? fixtureSnapshot.boardId : null);
+  const [snapshot, setSnapshot] = useState<ConnectorSnapshot | null>(preview ? fixtureSnapshot : null);
   const [snapshotLoading, setSnapshotLoading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<ConnectorView | null>(null);
@@ -194,41 +297,41 @@ export default function AppsView({ preview = false, controller, focus }: { previ
     setSetup(focus.setup ?? null);
   }, [focus?.tick]);
   useEffect(() => {
-    if (preview) { setBoards(fixtureBoards); return; }
-    if (!connector) { setBoards([]); return; }
+    if (preview) { setResources(fixtureResources); return; }
+    if (!connector) { setResources([]); return; }
     let cancelled = false;
-    setBoardsError(null);
-    c.listTrelloBoards(connector.id)
-      .then((items) => { if (!cancelled) setBoards(items); })
-      .catch((reason) => { if (!cancelled) setBoardsError(reason instanceof Error ? reason.message : String(reason)); });
+    setResourcesError(null);
+    c.listResources(connector.id)
+      .then((items) => { if (!cancelled) setResources(items); })
+      .catch((reason) => { if (!cancelled) setResourcesError(reason instanceof Error ? reason.message : String(reason)); });
     return () => { cancelled = true; };
   }, [connector?.id, preview]);
-  const selectedBoards = useMemo(() => boards.filter((board) => board.selected), [boards]);
+  const selectedResources = useMemo(() => resources.filter((resource) => resource.selected), [resources]);
   useEffect(() => {
-    if (!selectedBoards.some((board) => board.id === boardId)) setBoardId(selectedBoards[0]?.id ?? null);
-  }, [selectedBoards, boardId]);
+    if (!selectedResources.some((resource) => resource.id === resourceKey)) setResourceKey(selectedResources[0]?.id ?? null);
+  }, [selectedResources, resourceKey]);
   useEffect(() => {
     if (preview) { setSnapshot(fixtureSnapshot); return; }
-    if (!connector || !boardId) { setSnapshot(null); return; }
+    if (!connector || !resourceKey) { setSnapshot(null); return; }
     let cancelled = false;
     setSnapshotLoading(true);
-    c.trelloBoardSnapshot(connector.id, boardId)
+    c.resourceSnapshot(connector.id, resourceKey)
       .then((item) => { if (!cancelled) setSnapshot(item); })
       .catch(() => { if (!cancelled) setSnapshot(null); })
       .finally(() => { if (!cancelled) setSnapshotLoading(false); });
     return () => { cancelled = true; };
-  }, [connector?.id, boardId, preview, c.connectorResourcesTick]);
+  }, [connector?.id, resourceKey, preview, c.connectorResourcesTick]);
 
-  const saveConnector = async (values: { name: string; enabled: boolean; pollSeconds: number; apiKey: string; token: string }) => {
-    if (preview) return '预览模式使用示例数据，不能连接 Trello';
+  const saveConnector = async (values: { kind: ConnectorKind; name: string; enabled: boolean; pollSeconds: number; config: ConnectorConfig; apiKey: string; token: string }) => {
+    if (preview) return '预览模式使用示例数据，不能连接应用';
     const result = await c.saveConnector({ ...values, connectorId: setup === 'edit' ? connector?.id ?? null : null });
     if (!result) { setSetup(null); setTab('settings'); }
     return result;
   };
-  const saveSelection = async (items: TrelloBoardSummary[]) => {
-    if (preview || !connector) return '预览模式不能修改看板选择';
-    const result = await c.setTrelloBoardSelection(connector.id, items);
-    if (!result) { setBoards(items); setTab('boards'); }
+  const saveSelection = async (items: ConnectorResource[]) => {
+    if (preview || !connector) return '预览模式不能修改资源选择';
+    const result = await c.setResourceSelection(connector.id, items);
+    if (!result) { setResources(items); setTab('boards'); }
     return result;
   };
   const syncNow = async () => {
@@ -241,14 +344,14 @@ export default function AppsView({ preview = false, controller, focus }: { previ
 
   const showSetup = setup !== null || (!preview && connectors.length === 0);
   return <div className="apps-view">
-    {preview && <div className="preview-fixture-banner">示例数据 · 未连接 Trello</div>}
+    {preview && <div className="preview-fixture-banner">示例数据 · 未连接应用</div>}
     <section className="apps-content">
       {!preview && c.error && <p role="alert" className="settings-form-error">{c.error}</p>}
-      {!connector && !showSetup && <div className="connector-empty"><Kanban size={34} /><h3>连接你的第一个应用</h3><p>从 Trello 开始，把看板只读同步到 Maestro。</p><button type="button" className="button-approve" disabled={preview} onClick={() => setSetup('new')}>连接 Trello</button></div>}
+      {!connector && !showSetup && <div className="connector-empty"><Kanban size={34} /><h3>连接你的第一个应用</h3><p>把任务看板与知识库只读同步到 Maestro。</p><button type="button" className="button-approve" disabled={preview} onClick={() => setSetup('new')}>连接应用</button></div>}
       {showSetup && <ConnectorSetup connector={setup === 'edit' ? connector : null} pending={c.pending === 'save'} disabled={preview} onCancel={connectors.length > 0 ? () => setSetup(null) : null} onSubmit={saveConnector} />}
       {!showSetup && connector && <>
         <header className="apps-header">
-          <div><span className="eyebrow">APP CONNECTOR</span><h2>{connector.name}</h2><p>{statusText(connector)} · 最近同步 {fmtTime(connector.lastSyncAt)}{connector.lastError ? ` · ${connector.lastError}` : ''}</p></div>
+          <div><span className="eyebrow">{typeSpec(connector.kind).label} CONNECTOR</span><h2>{connector.name}</h2><p>{statusText(connector)} · 最近同步 {fmtTime(connector.lastSyncAt)}{connector.lastError ? ` · ${connector.lastError}` : ''}</p></div>
           <div className="apps-header-actions">
             <button type="button" className="button-ghost" disabled={preview || c.pending === `sync-${connector.id}` || !connector.enabled} onClick={() => void syncNow()}><RefreshCw size={13} />{c.pending === `sync-${connector.id}` ? '同步中…' : '立即同步'}</button>
             <Switch.Root aria-label="启用连接器" className="settings-switch" checked={connector.enabled} disabled={preview || c.pending === `enable-${connector.id}`} onCheckedChange={(enabled) => void c.setEnabled(connector.id, enabled).then(setActionError)}><Switch.Thumb /></Switch.Root>
@@ -258,12 +361,12 @@ export default function AppsView({ preview = false, controller, focus }: { previ
         {actionError && <p role="alert" className="settings-form-error">{actionError}</p>}
         <nav className="apps-tabs" aria-label="连接器页面"><button type="button" className={tab === 'boards' ? 'active' : ''} onClick={() => setTab('boards')}>看板</button><button type="button" className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>连接设置</button></nav>
         {tab === 'settings' ? <div className="connector-settings-page">
-          <BoardSelection boards={boards} disabled={preview || !connector.enabled} pending={c.pending === `boards-${connector.id}`} onSave={saveSelection} />
-          {boardsError && <p role="alert" className="settings-form-error">{boardsError}</p>}
+          <ResourceSelection resources={resources} disabled={preview || !connector.enabled} pending={c.pending === `boards-${connector.id}`} onSave={saveSelection} />
+          {resourcesError && <p role="alert" className="settings-form-error">{resourcesError}</p>}
           <button type="button" className="button-ghost" disabled={preview} onClick={() => setSetup('edit')}>编辑凭据与同步频率</button>
         </div> : <div className="connector-boards-page">
-          {selectedBoards.length > 1 && <div className="board-selector">{selectedBoards.map((board) => <button type="button" key={board.id} className={board.id === boardId ? 'active' : ''} onClick={() => setBoardId(board.id)}>{board.name}</button>)}</div>}
-          {selectedBoards.length === 0 ? <div className="connector-empty"><CheckSquare size={30} /><h3>尚未选择看板</h3><p>先在连接设置中选择最多 10 个要同步的 Trello 看板。</p><button type="button" className="button-approve" onClick={() => setTab('settings')}>选择看板</button></div> : <TrelloBoard snapshot={snapshot} loading={snapshotLoading} />}
+          {selectedResources.length > 1 && <div className="board-selector">{selectedResources.map((resource) => <button type="button" key={resource.id} className={resource.id === resourceKey ? 'active' : ''} onClick={() => setResourceKey(resource.id)}>{resource.name}</button>)}</div>}
+          {selectedResources.length === 0 ? <div className="connector-empty"><CheckSquare size={30} /><h3>尚未选择资源</h3><p>先在连接设置中选择最多 10 个要同步的资源。</p><button type="button" className="button-approve" onClick={() => setTab('settings')}>选择资源</button></div> : <SnapshotView snapshot={snapshot} loading={snapshotLoading} />}
         </div>}
       </>}
     </section>
@@ -278,7 +381,7 @@ function ConfirmDelete({ connector, onClose, onConfirm }: { connector: Connector
   return <Dialog.Root open={connector !== null} onOpenChange={(open) => !open && onClose()}>
     <Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content className="dialog-content connector-delete-dialog">
       <Dialog.Title>删除连接器</Dialog.Title>
-      <p>删除「{connector?.name}」后会移除本地看板缓存和受保护凭据。此操作不可撤销，但不会修改 Trello 数据。</p>
+      <p>删除「{connector?.name}」后会移除本地缓存和受保护凭据。此操作不可撤销，但不会修改远程应用数据。</p>
       <div className="connector-setup-actions"><button type="button" className="button-ghost" onClick={onClose}>取消</button><button type="button" className="button-approve danger" onClick={onConfirm}>删除</button></div>
     </Dialog.Content></Dialog.Portal>
   </Dialog.Root>;

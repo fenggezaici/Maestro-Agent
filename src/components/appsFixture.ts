@@ -1,4 +1,4 @@
-import type { ConnectorView, TrelloBoardSnapshot, TrelloBoardSummary } from '../api/connectors';
+import type { ConnectorResource, ConnectorSnapshot, ConnectorView } from '../api/connectors';
 
 export const fixtureConnector: ConnectorView = {
   id: 1,
@@ -13,14 +13,16 @@ export const fixtureConnector: ConnectorView = {
   updatedAt: Math.floor(Date.now() / 1000) - 45,
   resourceCount: 1,
   syncing: false,
+  config: { type: 'trello' },
 };
 
-export const fixtureBoards: TrelloBoardSummary[] = [
-  { id: 'board-demo', name: '产品迭代看板', url: 'https://trello.com/b/demo', closed: false, selected: true },
-  { id: 'board-ops', name: '运营计划', url: 'https://trello.com/b/ops', closed: false, selected: false },
+export const fixtureResources: ConnectorResource[] = [
+  { id: 'board-demo', name: '产品迭代看板', url: 'https://trello.com/b/demo', selected: true, archived: false },
+  { id: 'board-ops', name: '运营计划', url: 'https://trello.com/b/ops', selected: false, archived: false },
 ];
 
-export const fixtureSnapshot: TrelloBoardSnapshot = {
+export const fixtureSnapshot: ConnectorSnapshot = {
+  type: 'trelloBoard',
   formatVersion: 2,
   boardId: 'board-demo',
   name: '产品迭代看板',

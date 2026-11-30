@@ -1304,6 +1304,17 @@ body[data-scroll-locked] { padding-right: 0 !important; }
 .connector-setup-heading { display: flex; gap: 12px; margin-bottom: 18px; }
 .connector-setup-heading h3 { margin: 1px 0 5px; color: #f1f1f3; font-size: 16px; }
 .connector-setup-heading p, .connector-help { margin: 0; color: #85858c; font-size: 10px; line-height: 1.5; }
+.connector-type-picker { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 4px; }
+.connector-type-choice { display: flex; flex-direction: column; gap: 3px; padding: 10px; border: 1px solid #ffffff12; border-radius: 9px; background: transparent; color: #c7c7cc; text-align: left; cursor: pointer; }
+.connector-type-choice:hover:not(:disabled) { background: #ffffff08; }
+.connector-type-choice.selected { border-color: #6b6f8f; background: #ffffff0a; color: #ededed; }
+.connector-type-choice:disabled { opacity: 0.45; cursor: not-allowed; }
+.connector-type-choice strong { font-size: 12px; }
+.connector-type-choice em { font-style: normal; color: #7f7f86; font-size: 10px; line-height: 1.4; }
+[data-theme="light"] .connector-type-choice { border-color: #00000014; color: #444; }
+[data-theme="light"] .connector-type-choice:hover:not(:disabled) { background: #00000006; }
+[data-theme="light"] .connector-type-choice.selected { border-color: #8e83a0; background: #ece9f2; }
+
 .connector-setup label { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; color: #aaa; font-size: 10px; }
 .connector-setup input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #303036; border-radius: 6px; outline: 0; color: #eee; background: #0b0b0d; font-size: 11px; }
 .connector-setup input:focus { border-color: #4b76a8; }

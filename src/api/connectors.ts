@@ -1,10 +1,18 @@
 import { invoke } from '@tauri-apps/api/core';
 
+export type ConnectorKind = 'trello' | 'jira' | 'outline';
 export type ConnectorStatus = 'disconnected' | 'connected' | 'error';
+
+/// Non-secret per-kind configuration, mirrored from the backend tagged union.
+/// Stored in SQLite rather than the credential store so edit forms can prefill.
+export type ConnectorConfig =
+  | { type: 'trello' }
+  | { type: 'jira'; baseUrl: string; email: string }
+  | { type: 'outline'; baseUrl: string };
 
 export interface ConnectorView {
   id: number;
-  kind: 'trello';
+  kind: ConnectorKind;
   name: string;
   enabled: boolean;
   status: ConnectorStatus;
@@ -15,14 +23,16 @@ export interface ConnectorView {
   updatedAt: number;
   resourceCount: number;
   syncing: boolean;
+  config: ConnectorConfig;
 }
 
-export interface TrelloBoardSummary {
+/// Uniform resource row across kinds; selection UI is kind-agnostic.
+export interface ConnectorResource {
   id: string;
   name: string;
   url: string;
-  closed: boolean;
   selected: boolean;
+  archived: boolean;
 }
 
 export interface TrelloLabel { id: string; name: string; color: string | null }
@@ -40,23 +50,63 @@ export interface TrelloBoardSnapshot {
   lists: TrelloList[]; labels: TrelloLabel[]; members: TrelloMember[];
 }
 
+export interface JiraCard {
+  id: string; key: string; summary: string; url: string;
+  issueType: string; priority: string | null; status: string; statusId: string;
+  assignee: string | null; updated: string | null; pos: number;
+}
+export interface JiraColumn { id: string; name: string; pos: number; cards: JiraCard[] }
+export interface JiraBoardSnapshot {
+  formatVersion: number;
+  boardId: string; name: string; url: string; syncedAt: number; partial: boolean;
+  columns: JiraColumn[];
+}
+
+export interface OutlineDocNode {
+  id: string; title: string; parentId: string | null; url: string; updatedAt: string | null;
+}
+export interface OutlineCollectionSnapshot {
+  formatVersion: number;
+  collectionId: string; name: string; url: string; syncedAt: number; partial: boolean;
+  documents: OutlineDocNode[];
+}
+
+/// Tagged snapshot union; the `type` tag drives view dispatch, never shape probing.
+export type ConnectorSnapshot =
+  | ({ type: 'trelloBoard' } & TrelloBoardSnapshot)
+  | ({ type: 'jiraBoard' } & JiraBoardSnapshot)
+  | ({ type: 'outlineCollection' } & OutlineCollectionSnapshot);
+
+export interface SaveConnectorInput {
+  connectorId?: number | null;
+  kind: ConnectorKind;
+  name: string;
+  enabled: boolean;
+  pollSeconds: number;
+  config: ConnectorConfig;
+  apiKey?: string;
+  token?: string;
+}
+
 export const connectorsApi = {
   list: () => invoke<ConnectorView[]>('list_connectors'),
-  save: (input: { connectorId?: number | null; name: string; enabled: boolean; pollSeconds: number; apiKey: string; token: string }) =>
+  save: (input: SaveConnectorInput) =>
     invoke<number>('save_connector', {
       connectorId: input.connectorId ?? null,
+      kind: input.kind,
       name: input.name,
       enabled: input.enabled,
       pollSeconds: input.pollSeconds,
-      apiKey: input.apiKey,
-      token: input.token,
+      config: input.config,
+      apiKey: input.apiKey ?? null,
+      token: input.token ?? null,
     }),
   delete: (connectorId: number) => invoke<void>('delete_connector', { connectorId }),
   setEnabled: (connectorId: number, enabled: boolean) => invoke<void>('set_connector_enabled', { connectorId, enabled }),
-  listTrelloBoards: (connectorId: number) => invoke<TrelloBoardSummary[]>('list_trello_boards', { connectorId }),
-  setTrelloBoardSelection: (connectorId: number, boards: TrelloBoardSummary[]) =>
-    invoke<void>('set_trello_board_selection', { connectorId, boards }),
+  listResources: (connectorId: number) => invoke<ConnectorResource[]>('list_connector_resources', { connectorId }),
+  setResourceSelection: (connectorId: number, resources: ConnectorResource[]) =>
+    invoke<void>('set_connector_resource_selection', { connectorId, resources }),
   syncNow: (connectorId: number) => invoke<void>('sync_connector_now', { connectorId }),
-  trelloBoardSnapshot: (connectorId: number, boardId: string) =>
-    invoke<TrelloBoardSnapshot | null>('get_trello_board_snapshot', { connectorId, boardId }),
+  resourceSnapshot: (connectorId: number, resourceKey: string) =>
+    invoke<ConnectorSnapshot | null>('get_connector_resource_snapshot', { connectorId, resourceKey }),
 };

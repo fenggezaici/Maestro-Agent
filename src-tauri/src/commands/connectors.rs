@@ -5,7 +5,7 @@ use tauri::{State, WebviewWindow};
 
 use crate::{
     commands::require_main,
-    domain::{AppResult, ConnectorView, TrelloBoardSnapshot, TrelloBoardSummary},
+    domain::{AppResult, ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot, ConnectorView},
     services::kernel::Kernel,
 };
 
@@ -24,15 +24,17 @@ pub async fn save_connector(
     window: WebviewWindow,
     kernel: State<'_, Arc<Kernel>>,
     connector_id: Option<i64>,
+    kind: ConnectorKind,
     name: String,
     enabled: bool,
     poll_seconds: u64,
-    api_key: String,
-    token: String,
+    config: ConnectorConfig,
+    api_key: Option<String>,
+    token: Option<String>,
 ) -> AppResult<i64> {
     require_main(&window)?;
     kernel
-        .save_connector(connector_id, name, enabled, poll_seconds, api_key, token)
+        .save_connector(connector_id, kind, name, enabled, poll_seconds, config, api_key, token)
         .await
 }
 
@@ -58,25 +60,25 @@ pub async fn set_connector_enabled(
 }
 
 #[tauri::command]
-pub async fn list_trello_boards(
+pub async fn list_connector_resources(
     window: WebviewWindow,
     kernel: State<'_, Arc<Kernel>>,
     connector_id: i64,
-) -> AppResult<Vec<TrelloBoardSummary>> {
+) -> AppResult<Vec<ConnectorResource>> {
     require_main(&window)?;
-    kernel.list_trello_boards(connector_id).await
+    kernel.list_connector_resources(connector_id).await
 }
 
 #[tauri::command]
-pub async fn set_trello_board_selection(
+pub async fn set_connector_resource_selection(
     window: WebviewWindow,
     kernel: State<'_, Arc<Kernel>>,
     connector_id: i64,
-    boards: Vec<TrelloBoardSummary>,
+    resources: Vec<ConnectorResource>,
 ) -> AppResult<()> {
     require_main(&window)?;
     kernel
-        .set_trello_board_selection(connector_id, boards)
+        .set_connector_resource_selection(connector_id, resources)
         .await
 }
 
@@ -91,12 +93,12 @@ pub async fn sync_connector_now(
 }
 
 #[tauri::command]
-pub async fn get_trello_board_snapshot(
+pub async fn get_connector_resource_snapshot(
     window: WebviewWindow,
     kernel: State<'_, Arc<Kernel>>,
     connector_id: i64,
-    board_id: String,
-) -> AppResult<Option<TrelloBoardSnapshot>> {
+    resource_key: String,
+) -> AppResult<Option<ConnectorSnapshot>> {
     require_main(&window)?;
-    kernel.trello_board_snapshot(connector_id, board_id).await
+    kernel.connector_resource_snapshot(connector_id, resource_key).await
 }

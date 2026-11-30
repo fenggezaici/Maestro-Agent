@@ -23,7 +23,7 @@ use crate::{
         canonical_json, line_change_counts, merge_file_changes, ArmedObligation, ContextCompaction, GraphDecision, HistoryEntry,
         MAX_RULE_PATTERN_CHARS, MAX_CONNECTORS, MAX_SELECTED_BOARDS, DEFAULT_POLL_SECONDS, TraceStatus, TraceStep,
         CommandScope, ConnectorKind, ConnectorStatus, ConnectorView, Question, QuestionAnswer, RunMessage, SubagentStatus,
-        SubagentTokenKind, SubagentView, ToolCallView, ToolPhase, ToolSpec, TrelloBoardSnapshot, TrelloBoardSummary, WorkspaceTrustStatus,
+        SubagentTokenKind, SubagentView, ToolCallView, ToolPhase, ToolSpec, TrelloBoardSnapshot, WorkspaceTrustStatus,
     },
     services::{agent_loop, extensions::ExtensionManager, tool_router::{ToolOutcome, ToolRouter}},
 };
@@ -3059,46 +3059,85 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         Ok(connectors)
     }
 
-    /// Validate Trello credentials against the real API before storing them.
-    /// `api_key`/`token` may be blank when editing an existing connector, in
-    /// which case the stored protected credential is reused.
+    /// Validate credentials against the real API before storing them. Blank
+    /// secret fields in edit forms mean "keep the stored credential" and are
+    /// resolved against the DPAPI credential store before validation.
+    #[allow(clippy::too_many_arguments)]
     pub async fn save_connector(
         &self,
         connector_id: Option<i64>,
+        kind: ConnectorKind,
         name: String,
         enabled: bool,
         poll_seconds: u64,
-        api_key: String,
-        token: String,
+        config: crate::domain::ConnectorConfig,
+        api_key: Option<String>,
+        token: Option<String>,
     ) -> AppResult<i64> {
         let name = validate_connector_name(&name)?;
         let poll_seconds = validate_poll_seconds(poll_seconds)?;
+        if config.kind() != kind {
+            return Err("连接器类型与配置不匹配".into());
+        }
+        // Non-secret config is validated before persistence; secrets are only
+        // ever trimmed and handed to the credential store.
+        let config = match &config {
+            crate::domain::ConnectorConfig::Trello => config.clone(),
+            crate::domain::ConnectorConfig::Jira { base_url, email } => crate::domain::ConnectorConfig::Jira {
+                base_url: crate::domain::validate_base_url(base_url, "Jira ")?,
+                email: crate::domain::validate_email(email)?,
+            },
+            crate::domain::ConnectorConfig::Outline { base_url } => crate::domain::ConnectorConfig::Outline {
+                base_url: crate::domain::validate_base_url(base_url, "Outline ")?,
+            },
+        };
         let existing = match connector_id {
             Some(id) => {
-                if self.database.connector_basics(id).await?.is_none() {
+                let Some((existing_kind, _, _)) = self.database.connector_basics(id).await? else {
                     return Err("连接器不存在".into());
+                };
+                if existing_kind != kind {
+                    return Err("不能修改连接器类型，请删除后重新创建".into());
                 }
                 Some(id)
             }
             None => None,
         };
-        let (api_key, token) = if api_key.trim().is_empty() && token.trim().is_empty() {
+        let secret_input = crate::domain::ConnectorSecrets {
+            api_key: api_key.and_then(|value| { let trimmed = value.trim().to_string(); (!trimmed.is_empty()).then_some(trimmed) }),
+            token: token.map(|value| value.trim().to_string()).unwrap_or_default(),
+        };
+        let secret = if secret_input.token.is_empty() {
             match existing {
                 Some(id) => self.connector_secret(id).await?,
-                None => return Err("Trello API Key 和 Token 不能为空".into()),
+                None => return Err("凭据不能为空".into()),
             }
         } else {
-            (api_key.trim().to_string(), token.trim().to_string())
+            if kind == ConnectorKind::Trello && secret_input.api_key.is_none() {
+                return Err("Trello API Key 不能为空".into());
+            }
+            secret_input
         };
-        let client = crate::adapters::trello::TrelloClient::new(api_key.clone(), token.clone())?;
-        client
-            .validate()
-            .await
-            .map_err(|error| crate::adapters::trello::error_message(&error))?;
+        match kind {
+            ConnectorKind::Trello => {
+                let client = crate::adapters::trello::TrelloClient::new(
+                    secret.api_key.clone().unwrap_or_default(),
+                    secret.token.clone(),
+                )?;
+                client
+                    .validate()
+                    .await
+                    .map_err(|error| crate::adapters::trello::error_message(&error))?;
+            }
+            ConnectorKind::Jira | ConnectorKind::Outline => {
+                return Err("该类型即将支持，当前版本还不能创建".into());
+            }
+        }
 
+        let config_json = Some(serde_json::to_string(&config).map_err(|error| error.to_string())?);
         let id = match existing {
             Some(id) => {
-                if !self.database.update_connector(id, name, enabled, poll_seconds).await? {
+                if !self.database.update_connector(id, name, enabled, poll_seconds, config_json).await? {
                     return Err("连接器不存在".into());
                 }
                 id
@@ -3108,22 +3147,20 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     return Err(format!("最多只能创建 {MAX_CONNECTORS} 个连接器"));
                 }
                 self.database
-                    .create_connector(ConnectorKind::Trello, name, enabled, poll_seconds)
+                    .create_connector(kind, name, enabled, poll_seconds, config_json)
                     .await?
             }
         };
-        let secret = serde_json::to_string(&ConnectorSecrets { api_key, token })
-            .map_err(|_| "凭据序列化失败".to_string())?;
-        if let Err(error) = self.credentials.save(&connector_credential_key(id), &secret) {
+        let secret_json = serde_json::to_string(&secret).map_err(|error| error.to_string())?;
+        if let Err(error) = self.credentials.save(&connector_credential_key(id), &secret_json) {
             if existing.is_none() {
                 let _ = self.database.delete_connector(id).await;
             }
-            return Err(error);
+            return Err(format!("凭据保护存储失败：{error}"));
         }
-        let _ = self
-            .database
+        self.database
             .set_connector_state(id, ConnectorStatus::Connected, None, false)
-            .await;
+            .await?;
         self.emit_connector_event(EventData::ConnectorsChanged);
         if enabled {
             self.trigger_connector_sync(id);
@@ -3133,6 +3170,7 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
 
     pub async fn delete_connector(&self, id: i64) -> AppResult<()> {
         self.credentials.clear(&connector_credential_key(id))?;
+        self.credentials.clear(&legacy_trello_credential_key(id))?;
         if !self.database.delete_connector(id).await? {
             return Err("连接器不存在".into());
         }
@@ -3153,77 +3191,127 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         Ok(())
     }
 
-    async fn connector_secret(&self, id: i64) -> AppResult<(String, String)> {
+    async fn connector_secret(&self, id: i64) -> AppResult<crate::domain::ConnectorSecrets> {
         let stored = self
             .credentials
             .get(&connector_credential_key(id))?
-            .ok_or("Trello 凭据未配置，请重新连接")?;
-        let secret: ConnectorSecrets = serde_json::from_str(&stored)
-            .map_err(|_| "Trello 凭据无法解析，请重新连接".to_string())?;
-        Ok((secret.api_key, secret.token))
+            .or(self.credentials.get(&legacy_trello_credential_key(id))?)
+            .ok_or("凭据未配置，请重新连接")?;
+        serde_json::from_str(&stored)
+            .map_err(|_| "凭据无法解析，请重新连接".to_string())
     }
 
     async fn trello_client(&self, id: i64) -> AppResult<crate::adapters::trello::TrelloClient> {
-        let (key, token) = self.connector_secret(id).await?;
-        crate::adapters::trello::TrelloClient::new(key, token)
+        let secret = self.connector_secret(id).await?;
+        crate::adapters::trello::TrelloClient::new(secret.api_key.unwrap_or_default(), secret.token)
     }
 
-    pub async fn list_trello_boards(&self, connector_id: i64) -> AppResult<Vec<TrelloBoardSummary>> {
-        let selected_rows = self.database.trello_selected_board_rows(connector_id).await?;
+    /// List the syncable resources of a connector, merged with the persisted
+    /// selection. The shape is uniform across kinds; kind-specific metadata
+    /// stays out of v1.
+    pub async fn list_connector_resources(&self, connector_id: i64) -> AppResult<Vec<crate::domain::ConnectorResource>> {
+        let Some((kind, _, _)) = self.database.connector_basics(connector_id).await? else {
+            return Err("连接器不存在".into());
+        };
+        let resource_type = kind.resource_type();
+        let selected_rows = self.database.selected_resource_rows(connector_id, resource_type).await?;
         let selected: HashSet<String> = selected_rows.iter().map(|(id, _, _)| id.clone()).collect();
-        let client = self.trello_client(connector_id).await?;
-        match client.list_boards().await {
-            Ok(mut boards) => {
-                for board in &mut boards {
-                    board.selected = selected.contains(&board.id);
+        match kind {
+            ConnectorKind::Trello => {
+                let client = self.trello_client(connector_id).await?;
+                match client.list_boards().await {
+                    Ok(mut boards) => {
+                        for board in &mut boards {
+                            board.selected = selected.contains(&board.id);
+                        }
+                        Ok(boards
+                            .into_iter()
+                            .map(|board| crate::domain::ConnectorResource {
+                                id: board.id,
+                                name: board.name,
+                                url: board.url,
+                                selected: board.selected,
+                                archived: board.closed,
+                            })
+                            .collect())
+                    }
+                    Err(error) if !selected_rows.is_empty() => {
+                        // Cached selection metadata keeps cached boards addressable offline;
+                        // snapshot reads themselves never hit the network.
+                        let _ = error;
+                        Ok(selected_rows
+                            .into_iter()
+                            .map(|(id, name, url)| crate::domain::ConnectorResource { id, name, url, selected: true, archived: false })
+                            .collect())
+                    }
+                    Err(error) => Err(crate::adapters::trello::error_message(&error)),
                 }
-                Ok(boards)
             }
-            Err(error) if !selected_rows.is_empty() => {
-                // Cached selection metadata keeps cached boards addressable offline;
-                // snapshot reads themselves never hit the network.
-                let _ = error;
-                Ok(selected_rows
-                    .into_iter()
-                    .map(|(id, name, url)| TrelloBoardSummary { id, name, url, closed: false, selected: true })
-                    .collect())
-            }
-            Err(error) => Err(crate::adapters::trello::error_message(&error)),
+            ConnectorKind::Jira | ConnectorKind::Outline => Err("该类型即将支持，当前版本还不能使用".into()),
         }
     }
 
     /// Selection rows are written immediately as empty placeholders. Snapshot
     /// writes later use conditional UPDATE so deselection always wins races.
-    pub async fn set_trello_board_selection(
+    pub async fn set_connector_resource_selection(
         &self,
         connector_id: i64,
-        boards: Vec<TrelloBoardSummary>,
+        resources: Vec<crate::domain::ConnectorResource>,
     ) -> AppResult<()> {
+        let Some((kind, _, _)) = self.database.connector_basics(connector_id).await? else {
+            return Err("连接器不存在".into());
+        };
+        let resource_type = kind.resource_type();
         let mut seen = HashSet::new();
         let mut rows = Vec::new();
-        for board in boards.into_iter().filter(|board| board.selected) {
-            if board.id.trim().is_empty() || board.name.trim().is_empty() {
-                return Err("Trello 看板数据无效".into());
+        for resource in resources.into_iter().filter(|resource| resource.selected) {
+            if resource.id.trim().is_empty() || resource.name.trim().is_empty() {
+                return Err("资源数据无效".into());
             }
-            if seen.insert(board.id.clone()) {
-                rows.push((board.id, board.name, board.url));
+            if seen.insert(resource.id.clone()) {
+                rows.push((resource.id, resource.name, resource.url));
             }
         }
         if rows.len() > MAX_SELECTED_BOARDS {
-            return Err(format!("最多只能同步 {MAX_SELECTED_BOARDS} 个 Trello 看板"));
+            return Err(format!("最多只能同步 {MAX_SELECTED_BOARDS} 个资源"));
         }
-        self.database.set_trello_board_selection(connector_id, rows).await?;
+        self.database.set_resource_selection(connector_id, resource_type, rows).await?;
         self.emit_connector_event(EventData::ConnectorsChanged);
         self.trigger_connector_sync(connector_id);
         Ok(())
     }
 
-    pub async fn trello_board_snapshot(
+    /// Snapshots are stored as opaque JSON in SQLite; the kind read from the
+    /// connector row determines the deserialization target, never the caller.
+    pub async fn connector_resource_snapshot(
         &self,
         connector_id: i64,
-        board_id: String,
-    ) -> AppResult<Option<TrelloBoardSnapshot>> {
-        self.database.trello_snapshot(connector_id, board_id).await
+        resource_key: String,
+    ) -> AppResult<Option<crate::domain::ConnectorSnapshot>> {
+        let Some((kind, _, _)) = self.database.connector_basics(connector_id).await? else {
+            return Err("连接器不存在".into());
+        };
+        let Some(json) = self
+            .database
+            .resource_data_json(connector_id, kind.resource_type(), resource_key)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let parse = |json: &str| -> AppResult<crate::domain::ConnectorSnapshot> {
+            match kind {
+                ConnectorKind::Trello => serde_json::from_str::<TrelloBoardSnapshot>(json)
+                    .map(crate::domain::ConnectorSnapshot::TrelloBoard)
+                    .map_err(|error| error.to_string()),
+                ConnectorKind::Jira => serde_json::from_str::<crate::domain::JiraBoardSnapshot>(json)
+                    .map(crate::domain::ConnectorSnapshot::JiraBoard)
+                    .map_err(|error| error.to_string()),
+                ConnectorKind::Outline => serde_json::from_str::<crate::domain::OutlineCollectionSnapshot>(json)
+                    .map(crate::domain::ConnectorSnapshot::OutlineCollection)
+                    .map_err(|error| error.to_string()),
+            }
+        };
+        parse(&json).map(Some)
     }
 
     pub async fn sync_connector_now(&self, connector_id: i64) -> AppResult<()> {
@@ -3336,22 +3424,30 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         let Some((kind, enabled, _poll)) = self.database.connector_basics(connector_id).await? else {
             return Err("连接器不存在".into());
         };
-        if kind != ConnectorKind::Trello {
-            return Err("暂不支持的连接器类型".into());
-        }
         if !enabled {
             return Ok(());
         }
+        match kind {
+            ConnectorKind::Trello => self.sync_trello_connector(connector_id).await,
+            ConnectorKind::Jira | ConnectorKind::Outline => Err("该类型即将支持，当前版本还不能同步".into()),
+        }
+    }
+
+    /// Trello incremental path: actions cursor invalidates snapshots, and a
+    /// full board refresh happens only after a change signal or periodic
+    /// reconciliation. Jira/Outline use the simpler hash-compared full refresh.
+    async fn sync_trello_connector(&self, connector_id: i64) -> AppResult<()> {
         let client = self.trello_client(connector_id).await?;
-        let boards = self.database.selected_boards(connector_id).await?;
+        let boards = self.database.selected_resource_keys(connector_id, "trello_board").await?;
         for board_id in boards {
             let existing = self
                 .database
-                .trello_snapshot(connector_id, board_id.clone())
-                .await?;
+                .resource_data_json(connector_id, "trello_board", board_id.clone())
+                .await?
+                .and_then(|json| serde_json::from_str::<TrelloBoardSnapshot>(&json).ok());
             let cursor = self
                 .database
-                .trello_action_cursor(connector_id, board_id.clone())
+                .resource_action_cursor(connector_id, "trello_board", board_id.clone())
                 .await?;
             // Actions are only an invalidation signal; force a periodic full reconciliation.
             let reconciliation_due = existing
@@ -3381,9 +3477,19 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     .map_err(|error| crate::adapters::trello::error_message(&error))?;
                 let resource_key = snapshot.board_id.clone();
                 let synced_at = crate::domain::unix_now();
+                let payload = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
                 if self
                     .database
-                    .save_trello_snapshot(connector_id, snapshot, next_cursor)
+                    .save_resource_snapshot(
+                        connector_id,
+                        "trello_board",
+                        snapshot.board_id.clone(),
+                        snapshot.name.clone(),
+                        snapshot.url.clone(),
+                        payload,
+                        next_cursor,
+                        snapshot.partial,
+                    )
                     .await?
                 {
                     // Event ordering contract: SQLite commit first, invalidation second.
@@ -3462,13 +3568,14 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
 }
 
 // Stored as one protected JSON value because CredentialStore is a string map.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ConnectorSecrets {
-    api_key: String,
-    token: String,
+fn connector_credential_key(id: i64) -> String {
+    format!("connector-{id}")
 }
 
-fn connector_credential_key(id: i64) -> String {
+/// v1 wrote Trello credentials under a kind-prefixed key. Reading falls back
+/// to the legacy key so existing connections survive the rename; saving always
+/// writes the new key.
+fn legacy_trello_credential_key(id: i64) -> String {
     format!("connector-trello-{id}")
 }
 

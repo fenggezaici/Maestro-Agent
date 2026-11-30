@@ -8,7 +8,6 @@ use tokio::sync::{mpsc, oneshot};
 use crate::domain::{
     ActivityDay, ActivitySnapshot, AppResult, ConnectorKind, ConnectorStatus, ConnectorView,
     ContextCompaction, ModelTrendDay, ModelUsage, RunChangeSummary, RunFileChange, Mode, PlanCard,
-    TrelloBoardSnapshot,
     RunMessage,
     PlanDecision, PlanDraft, PlanStatus, ProjectView, RunMetrics, RunStatus, RunView, SessionDetail,
     SessionView, SubagentStatus, SubagentView, ToolCallView,
@@ -1391,7 +1390,8 @@ impl Database {
                     "SELECT c.id, c.kind, c.name, c.enabled, c.status, c.last_error,
                             c.poll_seconds, c.last_sync_at, c.created_at, c.updated_at,
                             (SELECT COUNT(*) FROM connector_resources r
-                              WHERE r.connector_id = c.id AND r.selected = 1)
+                              WHERE r.connector_id = c.id AND r.selected = 1),
+                            c.config_json
                      FROM connectors c ORDER BY c.id",
                 )
                 .map_err(db_error)?;
@@ -1410,6 +1410,12 @@ impl Database {
                         updated_at: row.get(9)?,
                         resource_count: row.get::<_, i64>(10)?.max(0) as usize,
                         syncing: false,
+                        config: row
+                            .get::<_, Option<String>>(11)?
+                            .and_then(|json| serde_json::from_str::<crate::domain::ConnectorConfig>(&json).ok())
+                            .unwrap_or_else(|| crate::domain::ConnectorConfig::for_kind(
+                                ConnectorKind::from_db(&row.get::<_, String>(1).unwrap_or_default()).unwrap_or(ConnectorKind::Trello),
+                            )),
                     })
                 })
                 .map_err(db_error)?;
@@ -1418,13 +1424,13 @@ impl Database {
         .await
     }
 
-    pub async fn create_connector(&self, kind: ConnectorKind, name: String, enabled: bool, poll_seconds: u64) -> AppResult<i64> {
+    pub async fn create_connector(&self, kind: ConnectorKind, name: String, enabled: bool, poll_seconds: u64, config_json: Option<String>) -> AppResult<i64> {
         self.call(move |connection| {
             connection
                 .execute(
-                    "INSERT INTO connectors(kind, name, enabled, status, poll_seconds)
-                     VALUES (?1, ?2, ?3, 'disconnected', ?4)",
-                    params![kind.as_str(), name, enabled as i64, poll_seconds as i64],
+                    "INSERT INTO connectors(kind, name, enabled, status, poll_seconds, config_json)
+                     VALUES (?1, ?2, ?3, 'disconnected', ?4, ?5)",
+                    params![kind.as_str(), name, enabled as i64, poll_seconds as i64, config_json],
                 )
                 .map_err(db_error)?;
             Ok(connection.last_insert_rowid())
@@ -1432,15 +1438,36 @@ impl Database {
         .await
     }
 
-    pub async fn update_connector(&self, id: i64, name: String, enabled: bool, poll_seconds: u64) -> AppResult<bool> {
+    pub async fn update_connector(&self, id: i64, name: String, enabled: bool, poll_seconds: u64, config_json: Option<String>) -> AppResult<bool> {
         self.call(move |connection| {
             connection
                 .execute(
-                    "UPDATE connectors SET name=?2, enabled=?3, poll_seconds=?4, updated_at=unixepoch() WHERE id=?1",
-                    params![id, name, enabled as i64, poll_seconds as i64],
+                    "UPDATE connectors SET name=?2, enabled=?3, poll_seconds=?4, config_json=?5, updated_at=unixepoch() WHERE id=?1",
+                    params![id, name, enabled as i64, poll_seconds as i64, config_json],
                 )
                 .map_err(db_error)
                 .map(|changed| changed > 0)
+        })
+        .await
+    }
+
+    pub async fn connector_config(&self, id: i64) -> AppResult<Option<crate::domain::ConnectorConfig>> {
+        self.call(move |connection| {
+            connection
+                .query_row("SELECT kind, config_json FROM connectors WHERE id=?1", [id], |row| {
+                    Ok((
+                        ConnectorKind::from_db(&row.get::<_, String>(0)?).unwrap_or(ConnectorKind::Trello),
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                })
+                .optional()
+                .map_err(db_error)
+                .map(|row| {
+                    row.map(|(kind, json)| {
+                        json.and_then(|value| serde_json::from_str::<crate::domain::ConnectorConfig>(&value).ok())
+                            .unwrap_or_else(|| crate::domain::ConnectorConfig::for_kind(kind))
+                    })
+                })
         })
         .await
     }
@@ -1511,52 +1538,52 @@ impl Database {
         .await
     }
 
-    pub async fn selected_boards(&self, connector_id: i64) -> AppResult<Vec<String>> {
+    pub async fn selected_resource_keys(&self, connector_id: i64, resource_type: &'static str) -> AppResult<Vec<String>> {
         self.call(move |connection| {
             let mut statement = connection
-                .prepare("SELECT resource_key FROM connector_resources WHERE connector_id=?1 AND resource_type='trello_board' AND selected=1 ORDER BY resource_key")
+                .prepare("SELECT resource_key FROM connector_resources WHERE connector_id=?1 AND resource_type=?2 AND selected=1 ORDER BY resource_key")
                 .map_err(db_error)?;
-            let rows = statement.query_map([connector_id], |row| row.get(0)).map_err(db_error)?;
+            let rows = statement.query_map(params![connector_id, resource_type], |row| row.get(0)).map_err(db_error)?;
             rows.collect::<Result<Vec<String>, _>>().map_err(db_error)
         })
         .await
     }
 
-    /// Replace the board selection atomically. New rows are placeholders; the
-    /// snapshot writer intentionally only UPDATEs existing selected rows so a
-    /// board deselected while a fetch is in flight cannot be resurrected.
-    pub async fn set_trello_board_selection(&self, connector_id: i64, boards: Vec<(String, String, String)>) -> AppResult<()> {
+    /// Replace the resource selection atomically. New rows are placeholders;
+    /// the snapshot writer intentionally only UPDATEs existing selected rows
+    /// so a resource deselected while a fetch is in flight cannot be resurrected.
+    pub async fn set_resource_selection(&self, connector_id: i64, resource_type: &'static str, resources: Vec<(String, String, String)>) -> AppResult<()> {
         self.call(move |connection| {
             let transaction = connection.transaction().map_err(db_error)?;
             let existing: Vec<String> = {
                 let mut statement = transaction
-                    .prepare("SELECT resource_key FROM connector_resources WHERE connector_id=?1 AND resource_type='trello_board'")
+                    .prepare("SELECT resource_key FROM connector_resources WHERE connector_id=?1 AND resource_type=?2")
                     .map_err(db_error)?;
                 let rows = statement
-                    .query_map([connector_id], |row| row.get(0))
+                    .query_map(params![connector_id, resource_type], |row| row.get(0))
                     .map_err(db_error)?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(db_error)?;
                 rows
             };
             for existing_id in existing {
-                if !boards.iter().any(|(id, _, _)| id == &existing_id) {
+                if !resources.iter().any(|(id, _, _)| id == &existing_id) {
                     transaction
                         .execute(
-                            "DELETE FROM connector_resources WHERE connector_id=?1 AND resource_type='trello_board' AND resource_key=?2",
-                            params![connector_id, existing_id],
+                            "DELETE FROM connector_resources WHERE connector_id=?1 AND resource_type=?2 AND resource_key=?3",
+                            params![connector_id, resource_type, existing_id],
                         )
                         .map_err(db_error)?;
                 }
             }
-            for (id, name, url) in boards {
+            for (id, name, url) in resources {
                 transaction
                     .execute(
                         "INSERT INTO connector_resources(connector_id,resource_type,resource_key,name,url,selected)
-                         VALUES (?1,'trello_board',?2,?3,?4,1)
+                         VALUES (?1,?2,?3,?4,?5,1)
                          ON CONFLICT(connector_id,resource_type,resource_key)
                          DO UPDATE SET name=excluded.name,url=excluded.url,selected=1",
-                        params![connector_id, id, name, url],
+                        params![connector_id, resource_type, id, name, url],
                     )
                     .map_err(db_error)?;
             }
@@ -1565,22 +1592,26 @@ impl Database {
         .await
     }
 
-    pub async fn save_trello_snapshot(&self, connector_id: i64, snapshot: TrelloBoardSnapshot, cursor: Option<String>) -> AppResult<bool> {
+    /// Write a resource snapshot payload. The payload is opaque JSON to the
+    /// database; serialization and hashing happen in the kernel so this stays
+    /// kind-agnostic.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_resource_snapshot(&self, connector_id: i64, resource_type: &'static str, resource_key: String, name: String, url: String, payload: String, cursor: Option<String>, partial: bool) -> AppResult<bool> {
         self.call(move |connection| {
-            let payload = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
             connection
                 .execute(
-                    "UPDATE connector_resources SET name=?3, url=?4, data_json=?5, action_cursor=?6,
-                       synced_at=unixepoch(), partial=?7, error=NULL
-                     WHERE connector_id=?1 AND resource_type='trello_board' AND resource_key=?2 AND selected=1",
+                    "UPDATE connector_resources SET name=?4, url=?5, data_json=?6, action_cursor=?7,
+                       synced_at=unixepoch(), partial=?8, error=NULL
+                     WHERE connector_id=?1 AND resource_type=?2 AND resource_key=?3 AND selected=1",
                     params![
                         connector_id,
-                        snapshot.board_id,
-                        snapshot.name,
-                        snapshot.url,
+                        resource_type,
+                        resource_key,
+                        name,
+                        url,
                         payload,
                         cursor,
-                        snapshot.partial as i64,
+                        partial as i64,
                     ],
                 )
                 .map_err(db_error)
@@ -1589,43 +1620,43 @@ impl Database {
         .await
     }
 
-    pub async fn trello_snapshot(&self, connector_id: i64, board_id: String) -> AppResult<Option<TrelloBoardSnapshot>> {
+    /// Raw snapshot payload. Deserialization is the caller's job because the
+    /// shape depends on the connector kind.
+    pub async fn resource_data_json(&self, connector_id: i64, resource_type: &'static str, resource_key: String) -> AppResult<Option<String>> {
         self.call(move |connection| {
             connection
                 .query_row(
-                    "SELECT data_json FROM connector_resources WHERE connector_id=?1 AND resource_type='trello_board' AND resource_key=?2 AND selected=1",
-                    params![connector_id, board_id],
+                    "SELECT data_json FROM connector_resources WHERE connector_id=?1 AND resource_type=?2 AND resource_key=?3 AND selected=1",
+                    params![connector_id, resource_type, resource_key],
                     |row| row.get::<_, Option<String>>(0),
                 )
                 .optional()
-                .map_err(db_error)?
-                .flatten()
-                .map(|json| serde_json::from_str::<TrelloBoardSnapshot>(&json).map_err(|error| error.to_string()))
-                .transpose()
+                .map_err(db_error)
+                .map(|value| value.flatten())
         })
         .await
     }
 
 
-    pub async fn trello_selected_board_rows(&self, connector_id: i64) -> AppResult<Vec<(String, String, String)>> {
+    pub async fn selected_resource_rows(&self, connector_id: i64, resource_type: &'static str) -> AppResult<Vec<(String, String, String)>> {
         self.call(move |connection| {
             let mut statement = connection
-                .prepare("SELECT resource_key, name, url FROM connector_resources WHERE connector_id=?1 AND resource_type='trello_board' AND selected=1 ORDER BY name")
+                .prepare("SELECT resource_key, name, url FROM connector_resources WHERE connector_id=?1 AND resource_type=?2 AND selected=1 ORDER BY name")
                 .map_err(db_error)?;
             let rows = statement
-                .query_map([connector_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .query_map(params![connector_id, resource_type], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                 .map_err(db_error)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
         })
         .await
     }
 
-    pub async fn trello_action_cursor(&self, connector_id: i64, board_id: String) -> AppResult<Option<String>> {
+    pub async fn resource_action_cursor(&self, connector_id: i64, resource_type: &'static str, resource_key: String) -> AppResult<Option<String>> {
         self.call(move |connection| {
             connection
                 .query_row(
-                    "SELECT action_cursor FROM connector_resources WHERE connector_id=?1 AND resource_type='trello_board' AND resource_key=?2",
-                    params![connector_id, board_id],
+                    "SELECT action_cursor FROM connector_resources WHERE connector_id=?1 AND resource_type=?2 AND resource_key=?3",
+                    params![connector_id, resource_type, resource_key],
                     |row| row.get::<_, Option<String>>(0),
                 )
                 .optional()
@@ -1898,9 +1929,9 @@ fn initialize(path: PathBuf) -> AppResult<Connection> {
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(db_error)?;
-    if version > 22 {
+    if version > 23 {
         return Err(format!(
-            "Database schema {version} is newer than supported version 22"
+            "Database schema {version} is newer than supported version 23"
         ));
     }
     connection
@@ -2292,6 +2323,35 @@ fn initialize(path: PathBuf) -> AppResult<Connection> {
             )
             .map_err(db_error)?;
     }
+    if version < 23 {
+        // v23: typed connectors. Widens the kind CHECK for jira/outline and adds
+        // config_json for non-secret per-kind configuration (secrets stay in the
+        // OS credential store). SQLite cannot alter a CHECK constraint, so the
+        // table is rebuilt; foreign keys are off during migration, and the new
+        // table is renamed back so connector_resources references stay valid.
+        transaction
+            .execute_batch(
+                "CREATE TABLE connectors_v23 (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   kind TEXT NOT NULL CHECK(kind IN ('trello','jira','outline')),
+                   name TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 1,
+                   status TEXT NOT NULL DEFAULT 'disconnected' CHECK(status IN ('disconnected','connected','error')),
+                   last_error TEXT,
+                   poll_seconds INTEGER NOT NULL DEFAULT 30,
+                   config_json TEXT,
+                   last_sync_at INTEGER,
+                   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+                 );
+                 INSERT INTO connectors_v23(id, kind, name, enabled, status, last_error, poll_seconds, last_sync_at, created_at, updated_at)
+                   SELECT id, kind, name, enabled, status, last_error, poll_seconds, last_sync_at, created_at, updated_at FROM connectors;
+                 DROP TABLE connectors;
+                 ALTER TABLE connectors_v23 RENAME TO connectors;
+                 PRAGMA user_version = 23;",
+            )
+            .map_err(db_error)?;
+    }
     transaction.execute("UPDATE plan_cards SET status = 'invalidated' WHERE status = 'pending' AND run_id IN (SELECT id FROM runs WHERE status = 'running')", []).map_err(db_error)?;
     transaction
         .execute(
@@ -2578,7 +2638,7 @@ mod tests {
         for column in ["reasoning_tokens", "first_token_ms", "elapsed_ms", "last_input_tokens"] {
             assert!(columns.iter().any(|name| name == column), "missing {column}");
         }
-        assert_eq!(version, 22);
+        assert_eq!(version, 23);
         reopened.shutdown().await.unwrap();
     }
 
@@ -2635,7 +2695,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(has_parts, 1, "run_parts must be created when upgrading from v12");
-        assert_eq!(version, 22);
+        assert_eq!(version, 23);
         reopened.shutdown().await.unwrap();
     }
 
@@ -2647,7 +2707,7 @@ mod tests {
         database
             .call(|connection| {
                 connection
-                    .pragma_update(None, "user_version", 23)
+                    .pragma_update(None, "user_version", 24)
                     .map_err(db_error)
             })
             .await
@@ -3358,43 +3418,39 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("connectors.sqlite3")).await.unwrap();
         let id = database
-            .create_connector(crate::domain::ConnectorKind::Trello, "Trello".into(), true, 30)
+            .create_connector(crate::domain::ConnectorKind::Trello, "Trello".into(), true, 30, None)
             .await
             .unwrap();
         assert_eq!(database.connector_count().await.unwrap(), 1);
         database
-            .set_trello_board_selection(id, vec![("b1".into(), "Board".into(), "https://trello.com/b/b1".into())])
+            .set_resource_selection(id, "trello_board", vec![("b1".into(), "Board".into(), "https://trello.com/b/b1".into())])
             .await
             .unwrap();
-        assert_eq!(database.selected_boards(id).await.unwrap(), vec!["b1"]);
+        assert_eq!(database.selected_resource_keys(id, "trello_board").await.unwrap(), vec!["b1"]);
 
-        let snapshot = crate::domain::TrelloBoardSnapshot {
-            format_version: 2,
-            board_id: "b1".into(),
-            name: "Board".into(),
-            url: "https://trello.com/b/b1".into(),
-            synced_at: 1,
-            partial: false,
-            lists: vec![],
-            labels: vec![],
-            members: vec![],
-        };
-        assert!(database.save_trello_snapshot(id, snapshot.clone(), Some("cursor-1".into())).await.unwrap());
-        assert_eq!(database.trello_action_cursor(id, "b1".into()).await.unwrap().as_deref(), Some("cursor-1"));
-        assert_eq!(database.trello_snapshot(id, "b1".into()).await.unwrap().unwrap().board_id, "b1");
+        let payload = serde_json::to_string(&serde_json::json!({
+            "formatVersion": 2, "boardId": "b1", "name": "Board", "url": "https://trello.com/b/b1",
+            "syncedAt": 1, "partial": false, "lists": [], "labels": [], "members": [],
+        })).unwrap();
+        let write = |payload: String, cursor: &str| database.save_resource_snapshot(
+            id, "trello_board", "b1".into(), "Board".into(), "https://trello.com/b/b1".into(), payload, Some(cursor.into()), false,
+        );
+        assert!(write(payload.clone(), "cursor-1").await.unwrap());
+        assert_eq!(database.resource_action_cursor(id, "trello_board", "b1".into()).await.unwrap().as_deref(), Some("cursor-1"));
+        assert!(database.resource_data_json(id, "trello_board", "b1".into()).await.unwrap().unwrap().contains("b1"));
 
         // 未变化的看板在保存选择时必须保留快照和 cursor，避免每次保存都全量重取。
         database
-            .set_trello_board_selection(id, vec![("b1".into(), "Board".into(), "https://trello.com/b/b1".into())])
+            .set_resource_selection(id, "trello_board", vec![("b1".into(), "Board".into(), "https://trello.com/b/b1".into())])
             .await
             .unwrap();
-        assert!(database.trello_snapshot(id, "b1".into()).await.unwrap().is_some());
-        assert_eq!(database.trello_action_cursor(id, "b1".into()).await.unwrap().as_deref(), Some("cursor-1"));
+        assert!(database.resource_data_json(id, "trello_board", "b1".into()).await.unwrap().is_some());
+        assert_eq!(database.resource_action_cursor(id, "trello_board", "b1".into()).await.unwrap().as_deref(), Some("cursor-1"));
 
         // 取消选择会删除占位行；迟到的快照写入必须命中 0 行，不能复活看板。
-        database.set_trello_board_selection(id, vec![]).await.unwrap();
-        assert!(!database.save_trello_snapshot(id, snapshot, Some("cursor-2".into())).await.unwrap());
-        assert!(database.trello_snapshot(id, "b1".into()).await.unwrap().is_none());
+        database.set_resource_selection(id, "trello_board", vec![]).await.unwrap();
+        assert!(!write(payload, "cursor-2").await.unwrap());
+        assert!(database.resource_data_json(id, "trello_board", "b1".into()).await.unwrap().is_none());
         assert!(database.delete_connector(id).await.unwrap());
         database.shutdown().await.unwrap();
     }
