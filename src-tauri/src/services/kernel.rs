@@ -209,6 +209,7 @@ pub struct Kernel {
     connector_syncing: StdMutex<HashSet<i64>>,
     /// Unix timestamp before which a connector must not be polled again.
     connector_backoff: StdMutex<HashMap<i64, i64>>,
+    outline_document_cache: StdMutex<HashMap<(i64, String), (i64, crate::domain::OutlineDocument)>>,
     connector_failures: StdMutex<HashMap<i64, u32>>,
 }
 
@@ -248,6 +249,7 @@ impl Kernel {
             connector_worker: StdMutex::new(None),
             connector_syncing: StdMutex::new(HashSet::new()),
             connector_backoff: StdMutex::new(HashMap::new()),
+            outline_document_cache: StdMutex::new(HashMap::new()),
             connector_failures: StdMutex::new(HashMap::new()),
         });
         let _ = kernel.self_ref.set(Arc::downgrade(&kernel));
@@ -3144,7 +3146,14 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     .map_err(|error| crate::adapters::jira::error_message(&error))?;
             }
             ConnectorKind::Outline => {
-                return Err("该类型即将支持，当前版本还不能创建".into());
+                let crate::domain::ConnectorConfig::Outline { base_url } = &config else {
+                    return Err("Outline 配置不完整".into());
+                };
+                let client = crate::adapters::outline::OutlineClient::new(base_url.clone(), secret.token.clone())?;
+                client
+                    .validate()
+                    .await
+                    .map_err(|error| crate::adapters::outline::error_message(&error))?;
             }
         }
 
@@ -3189,6 +3198,7 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             return Err("连接器不存在".into());
         }
         self.connector_backoff.lock().unwrap().remove(&id);
+        self.outline_document_cache.lock().unwrap().retain(|(connector, _), _| *connector != id);
         self.connector_failures.lock().unwrap().remove(&id);
         self.emit_connector_event(EventData::ConnectorsChanged);
         Ok(())
@@ -3231,6 +3241,19 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         };
         let secret = self.connector_secret(id).await?;
         crate::adapters::jira::JiraClient::new(base_url, email, secret.token)
+    }
+
+    async fn outline_client(&self, id: i64) -> AppResult<crate::adapters::outline::OutlineClient> {
+        let config = self
+            .database
+            .connector_config(id)
+            .await?
+            .ok_or_else(|| "连接器不存在".to_string())?;
+        let crate::domain::ConnectorConfig::Outline { base_url } = config else {
+            return Err("Outline 配置不完整".into());
+        };
+        let secret = self.connector_secret(id).await?;
+        crate::adapters::outline::OutlineClient::new(base_url, secret.token)
     }
 
     /// List the syncable resources of a connector, merged with the persisted
@@ -3295,7 +3318,27 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     Err(error) => Err(crate::adapters::jira::error_message(&error)),
                 }
             }
-            ConnectorKind::Outline => Err("该类型即将支持，当前版本还不能使用".into()),
+            ConnectorKind::Outline => {
+                let client = self.outline_client(connector_id).await?;
+                match client.list_collections().await {
+                    Ok(mut collections) => {
+                        for collection in &mut collections {
+                            collection.selected = selected.contains(&collection.id);
+                        }
+                        Ok(collections
+                            .into_iter()
+                            .map(|collection| crate::domain::ConnectorResource {
+                                id: collection.id,
+                                name: collection.name,
+                                url: collection.url,
+                                selected: collection.selected,
+                                archived: collection.archived,
+                            })
+                            .collect())
+                    }
+                    Err(error) => Err(crate::adapters::outline::error_message(&error)),
+                }
+            }
         }
     }
 
@@ -3478,7 +3521,7 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         match kind {
             ConnectorKind::Trello => self.sync_trello_connector(connector_id).await,
             ConnectorKind::Jira => self.sync_jira_connector(connector_id).await,
-            ConnectorKind::Outline => Err("该类型即将支持，当前版本还不能同步".into()),
+            ConnectorKind::Outline => self.sync_outline_connector(connector_id).await,
         }
     }
 
@@ -3534,6 +3577,83 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             }
         }
         Ok(())
+    }
+
+    /// Outline refresh path: same hash-compare full refresh as Jira. Document
+    /// bodies are not part of the snapshot; they are fetched lazily by the
+    /// reader view through `outline_document`.
+    async fn sync_outline_connector(&self, connector_id: i64) -> AppResult<()> {
+        let client = self.outline_client(connector_id).await?;
+        let rows = self.database.selected_resource_rows(connector_id, "outline_collection").await?;
+        for (collection_id, name, url) in rows {
+            let mut snapshot = client
+                .collection_snapshot(&collection_id)
+                .await
+                .map_err(|error| crate::adapters::outline::error_message(&error))?;
+            // The tree endpoint carries no collection metadata; the selection-time
+            // row is the naming source of truth.
+            snapshot.name = name;
+            snapshot.url = url;
+            let existing_json = self
+                .database
+                .resource_data_json(connector_id, "outline_collection", collection_id.clone())
+                .await?;
+            let canonical = |json: &str| -> Option<String> {
+                let mut value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+                value.as_object_mut()?.insert("syncedAt".into(), serde_json::Value::from(0));
+                serde_json::to_string(&value).ok()
+            };
+            let payload = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
+            if existing_json.as_deref().and_then(canonical) == canonical(&payload) {
+                continue;
+            }
+            let resource_key = snapshot.collection_id.clone();
+            let synced_at = crate::domain::unix_now();
+            if self
+                .database
+                .save_resource_snapshot(
+                    connector_id,
+                    "outline_collection",
+                    snapshot.collection_id.clone(),
+                    snapshot.name.clone(),
+                    snapshot.url.clone(),
+                    payload,
+                    None,
+                    snapshot.partial,
+                )
+                .await?
+            {
+                // Event ordering contract: SQLite commit first, invalidation second.
+                self.emit_connector_event(EventData::ConnectorResourceUpdated {
+                    connector_id,
+                    resource_type: "outline_collection".into(),
+                    resource_key,
+                    synced_at,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Document bodies are lazily fetched and cached in memory for five
+    /// minutes; a wiki page can be large and is only needed when read.
+    pub async fn outline_document(&self, connector_id: i64, document_id: String) -> AppResult<crate::domain::OutlineDocument> {
+        let cache_key = (connector_id, document_id.clone());
+        if let Some((fetched_at, document)) = self.outline_document_cache.lock().unwrap().get(&cache_key) {
+            if crate::domain::unix_now() - fetched_at < 300 {
+                return Ok(document.clone());
+            }
+        }
+        let client = self.outline_client(connector_id).await?;
+        let document = client
+            .document(&document_id)
+            .await
+            .map_err(|error| crate::adapters::outline::error_message(&error))?;
+        self.outline_document_cache
+            .lock()
+            .unwrap()
+            .insert(cache_key, (crate::domain::unix_now(), document.clone()));
+        Ok(document)
     }
 
     /// Trello incremental path: actions cursor invalidates snapshots, and a

@@ -21,6 +21,9 @@ const makeController = (overrides: Partial<ConnectorsController> = {}): Connecto
   listResources: vi.fn(async () => fixtureResources),
   setResourceSelection: vi.fn(async () => null),
   resourceSnapshot: vi.fn(async () => null),
+  outlineDocument: vi.fn(async () => ({
+    id: 'd1', title: '发布流程', text: '# 发布流程\n\n第一步：合并 PR。', url: 'https://wiki.example.com/doc/d1', updatedAt: '2025-01-02T10:00:00Z',
+  })),
   ...overrides,
 });
 
@@ -65,8 +68,8 @@ describe('AppsView', () => {
     const outline = screen.getByRole('radio', { name: /Outline/ });
     expect(trello).toHaveAttribute('aria-checked', 'true');
     expect(jira).toBeEnabled();
-    expect(outline).toBeDisabled();
-    expect(screen.getAllByText(/即将支持/)).toHaveLength(1);
+    expect(outline).toBeEnabled();
+    expect(screen.queryByText(/即将支持/)).not.toBeInTheDocument();
   });
 
   it('switches form fields when the jira type is chosen and submits typed config', async () => {
@@ -118,6 +121,37 @@ describe('AppsView', () => {
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('只读同步，不能在 Maestro 中修改');
     expect(dialog).toHaveTextContent('任务');
+  });
+
+  it('renders the outline document tree and loads document bodies lazily', async () => {
+    const outlineConnector = { ...fixtureConnector, kind: 'outline' as const };
+    const outlineDocument = vi.fn(async () => ({
+      id: 'd1', title: '发布流程', text: '# 发布流程\n\n第一步：合并 PR。', url: 'https://wiki.example.com/doc/d1', updatedAt: '2025-01-02T10:00:00Z',
+    }));
+    const controller = makeController({
+      connectors: [outlineConnector],
+      outlineDocument,
+      resourceSnapshot: vi.fn(async () => ({
+        type: 'outlineCollection' as const,
+        formatVersion: 1,
+        collectionId: 'c1',
+        name: '团队知识库',
+        url: 'https://wiki.example.com/collection/c1',
+        syncedAt: 1700000000,
+        partial: false,
+        documents: [
+          { id: 'd1', title: '发布流程', parentId: null, url: 'https://wiki.example.com/doc/d1', updatedAt: null },
+          { id: 'd2', title: '检查清单', parentId: 'd1', url: 'https://wiki.example.com/doc/d2', updatedAt: null },
+        ],
+      })),
+    });
+    render(<AppsView controller={controller} />);
+    expect(await screen.findByText('团队知识库')).toBeInTheDocument();
+    expect(screen.getByText('选择左侧文档开始阅读')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /发布流程/ }));
+    expect(await screen.findByText('第一步：合并 PR。')).toBeInTheDocument();
+    await waitFor(() => expect(outlineDocument).toHaveBeenCalledWith(outlineConnector.id, 'd1'));
+    expect(screen.getByText('检查清单')).toBeInTheDocument();
   });
 
   it('follows launcher focus for connector, tab and setup state', async () => {

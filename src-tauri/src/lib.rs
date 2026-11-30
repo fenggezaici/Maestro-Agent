@@ -240,6 +240,7 @@ pub fn run() {
             commands::connectors::set_connector_resource_selection,
             commands::connectors::sync_connector_now,
             commands::connectors::get_connector_resource_snapshot,
+            commands::connectors::get_outline_document,
             commands::architecture::get_architecture_graph,
             commands::architecture::save_architecture_graph,
             commands::kernel::stream_chat,

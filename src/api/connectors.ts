@@ -62,6 +62,10 @@ export interface JiraBoardSnapshot {
   columns: JiraColumn[];
 }
 
+export interface OutlineDocument {
+  id: string; title: string; text: string; url: string; updatedAt: string | null;
+}
+
 export interface OutlineDocNode {
   id: string; title: string; parentId: string | null; url: string; updatedAt: string | null;
 }
@@ -109,4 +113,6 @@ export const connectorsApi = {
   syncNow: (connectorId: number) => invoke<void>('sync_connector_now', { connectorId }),
   resourceSnapshot: (connectorId: number, resourceKey: string) =>
     invoke<ConnectorSnapshot | null>('get_connector_resource_snapshot', { connectorId, resourceKey }),
+  outlineDocument: (connectorId: number, documentId: string) =>
+    invoke<OutlineDocument>('get_outline_document', { connectorId, documentId }),
 };

@@ -5,7 +5,7 @@ use tauri::{State, WebviewWindow};
 
 use crate::{
     commands::require_main,
-    domain::{AppResult, ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot, ConnectorView},
+    domain::{AppResult, ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot, ConnectorView, OutlineDocument},
     services::kernel::Kernel,
 };
 
@@ -101,4 +101,17 @@ pub async fn get_connector_resource_snapshot(
 ) -> AppResult<Option<ConnectorSnapshot>> {
     require_main(&window)?;
     kernel.connector_resource_snapshot(connector_id, resource_key).await
+}
+
+/// Lazy document body fetch for the Outline reader. Bodies are cached in the
+/// kernel for five minutes; the command stays thin on purpose.
+#[tauri::command]
+pub async fn get_outline_document(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    connector_id: i64,
+    document_id: String,
+) -> AppResult<OutlineDocument> {
+    require_main(&window)?;
+    kernel.outline_document(connector_id, document_id).await
 }

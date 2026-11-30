@@ -59,6 +59,7 @@ export function useConnectors(active: boolean) {
     setResourceSelection: (id: number, resources: ConnectorResource[]) =>
       run(`boards-${id}`, () => connectorsApi.setResourceSelection(id, resources)),
     resourceSnapshot: connectorsApi.resourceSnapshot,
+    outlineDocument: connectorsApi.outlineDocument,
   };
 }
 

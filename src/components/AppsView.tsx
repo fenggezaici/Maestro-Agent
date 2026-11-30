@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
-import { AlignLeft, CheckSquare, Eye, ExternalLink, MessageSquare, Paperclip, RefreshCw, Square, Trash2, Kanban, X } from 'lucide-react';
+import { AlignLeft, CheckSquare, Eye, ExternalLink, FileText, MessageSquare, Paperclip, RefreshCw, Square, Trash2, Kanban, X } from 'lucide-react';
 
-import type { ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot, ConnectorView, JiraBoardSnapshot, JiraCard, TrelloBoardSnapshot, TrelloCard } from '../api/connectors';
+import type { ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot, ConnectorView, JiraBoardSnapshot, JiraCard, OutlineCollectionSnapshot, OutlineDocNode, OutlineDocument, TrelloBoardSnapshot, TrelloCard } from '../api/connectors';
+import MarkdownMessage from './MarkdownMessage';
 import { useConnectors, type ConnectorsController } from '../hooks/useConnectors';
 import { fixtureResources, fixtureConnector, fixtureSnapshot } from './appsFixture';
 
@@ -68,7 +69,7 @@ const CONNECTOR_TYPES: ConnectorTypeSpec[] = [
     kind: 'outline',
     label: 'Outline',
     description: '只读浏览知识库文档',
-    available: false,
+    available: true,
     defaultName: 'Outline',
     secretFields: [{ key: 'token', label: 'API Key', placeholder: 'ol_api_ 开头的密钥' }],
     configFields: [{ key: 'baseUrl', label: '实例地址', placeholder: 'https://app.getoutline.com 或自建地址' }],
@@ -300,15 +301,104 @@ function JiraBoard({ snapshot, loading }: { snapshot: JiraBoardSnapshot | null; 
   </div>;
 }
 
-// 快照视图按标记联合的 type 分派：不看形状猜类型。Outline 视图随其适配器补全。
-function SnapshotView({ snapshot, loading }: { snapshot: ConnectorSnapshot | null; loading: boolean }) {
+// 代码高亮需要精确的亮/暗标志；主题存在 documentElement 的 data-theme 上，
+// 用 MutationObserver 订阅切换而不是定时轮询。
+function useLightTheme() {
+  return useSyncExternalStore(
+    (onStoreChange) => {
+      const observer = new MutationObserver(onStoreChange);
+      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+      return () => observer.disconnect();
+    },
+    () => document.documentElement.dataset.theme === 'light',
+  );
+}
+
+function OutlineBrowser({ snapshot, loading, loadDocument }: {
+  snapshot: OutlineCollectionSnapshot | null;
+  loading: boolean;
+  loadDocument: (documentId: string) => Promise<OutlineDocument>;
+}) {
+  const light = useLightTheme();
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [document, setDocument] = useState<OutlineDocument | null>(null);
+  const [documentError, setDocumentError] = useState<string | null>(null);
+  const [documentLoading, setDocumentLoading] = useState(false);
+  const childrenOf = useMemo(() => {
+    const map = new Map<string | null, OutlineDocNode[]>();
+    for (const node of snapshot?.documents ?? []) {
+      const key = node.parentId && snapshot?.documents.some((candidate) => candidate.id === node.parentId) ? node.parentId : null;
+      const list = map.get(key) ?? [];
+      list.push(node);
+      map.set(key, list);
+    }
+    return map;
+  }, [snapshot]);
+  // 切换集合/连接器后旧选中态可能指向另一棵树的文档，必须重置而不是脏读。
+  useEffect(() => {
+    setSelectedId(null);
+    setDocument(null);
+    setDocumentError(null);
+  }, [snapshot?.collectionId]);
+  useEffect(() => {
+    if (!selectedId) return;
+    let cancelled = false;
+    setDocumentLoading(true);
+    setDocumentError(null);
+    loadDocument(selectedId)
+      .then((item) => { if (!cancelled) setDocument(item); })
+      .catch((reason) => { if (!cancelled) { setDocument(null); setDocumentError(reason instanceof Error ? reason.message : String(reason)); } })
+      .finally(() => { if (!cancelled) setDocumentLoading(false); });
+    return () => { cancelled = true; };
+  }, [selectedId]);
+
+  if (loading && !snapshot) return <div className="connector-loading">正在读取文档树快照…</div>;
+  if (!snapshot) return <div className="connector-empty"><Kanban size={30} /><h3>尚未同步文档库</h3><p>在“连接设置”中选择集合后，后端会在下一次同步时缓存文档树。</p></div>;
+  const renderNodes = (parentId: string | null, depth: number): ReactNode => {
+    const nodes = childrenOf.get(parentId) ?? [];
+    return nodes.map((node) => <div key={node.id}>
+      <button type="button" className={`outline-tree-node${selectedId === node.id ? ' selected' : ''}`} style={{ paddingLeft: 10 + depth * 16 }} onClick={() => setSelectedId(node.id)}>
+        <FileText size={12} /><span>{node.title || '无标题文档'}</span>
+      </button>
+      {renderNodes(node.id, depth + 1)}
+    </div>);
+  };
+  return <div className="trello-board-view">
+    <div className="trello-board-toolbar">
+      <div><h3>{snapshot.name}</h3><p>只读快照 · {fmtTime(snapshot.syncedAt)} · {snapshot.documents.length} 篇文档{snapshot.partial ? ' · 部分数据（超过文档上限）' : ''}</p></div>
+      {snapshot.url.startsWith('http') && <a className="button-ghost" href={snapshot.url} target="_blank" rel="noreferrer">打开 Outline<ExternalLink size={13} /></a>}
+    </div>
+    <div className="outline-browser">
+      <div className="outline-tree" role="tree" aria-label={`${snapshot.name} 文档树`}>
+        {snapshot.documents.length === 0 && <p className="kanban-empty">无文档</p>}
+        {renderNodes(null, 0)}
+      </div>
+      <div className="outline-reader">
+        {!selectedId && <div className="connector-empty"><FileText size={26} /><p>选择左侧文档开始阅读</p></div>}
+        {selectedId && documentLoading && <div className="connector-loading">正在加载文档…</div>}
+        {selectedId && documentError && <p role="alert" className="settings-form-error">{documentError}</p>}
+        {selectedId && !documentLoading && document && <article className="outline-article">
+          <header><h3>{document.title || '无标题文档'}</h3><p>{document.updatedAt ? `更新于 ${new Date(document.updatedAt).toLocaleString('zh-CN')}` : ''} · 只读</p></header>
+          <MarkdownMessage content={document.text || '（空文档）'} light={light} />
+        </article>}
+      </div>
+    </div>
+  </div>;
+}
+
+// 快照视图按标记联合的 type 分派：不看形状猜类型。
+function SnapshotView({ snapshot, loading, loadDocument }: {
+  snapshot: ConnectorSnapshot | null;
+  loading: boolean;
+  loadDocument: (documentId: string) => Promise<OutlineDocument>;
+}) {
   if (snapshot === null || snapshot.type === 'trelloBoard') {
     return <TrelloBoard snapshot={snapshot} loading={loading} />;
   }
   if (snapshot.type === 'jiraBoard') {
     return <JiraBoard snapshot={snapshot} loading={loading} />;
   }
-  return <div className="connector-empty"><Kanban size={30} /><h3>该类型即将支持</h3><p>Outline 文档浏览会随对应适配器一起提供。</p></div>;
+  return <OutlineBrowser snapshot={snapshot} loading={loading} loadDocument={loadDocument} />;
 }
 
 export interface AppsFocus {
@@ -415,7 +505,10 @@ export default function AppsView({ preview = false, controller, focus }: { previ
           <button type="button" className="button-ghost" disabled={preview} onClick={() => setSetup('edit')}>编辑凭据与同步频率</button>
         </div> : <div className="connector-boards-page">
           {selectedResources.length > 1 && <div className="board-selector">{selectedResources.map((resource) => <button type="button" key={resource.id} className={resource.id === resourceKey ? 'active' : ''} onClick={() => setResourceKey(resource.id)}>{resource.name}</button>)}</div>}
-          {selectedResources.length === 0 ? <div className="connector-empty"><CheckSquare size={30} /><h3>尚未选择资源</h3><p>先在连接设置中选择最多 10 个要同步的资源。</p><button type="button" className="button-approve" onClick={() => setTab('settings')}>选择资源</button></div> : <SnapshotView snapshot={snapshot} loading={snapshotLoading} />}
+          {selectedResources.length === 0 ? <div className="connector-empty"><CheckSquare size={30} /><h3>尚未选择资源</h3><p>先在连接设置中选择最多 10 个要同步的资源。</p><button type="button" className="button-approve" onClick={() => setTab('settings')}>选择资源</button></div> : <SnapshotView snapshot={snapshot} loading={snapshotLoading} loadDocument={(documentId) => {
+            if (preview || !connector) return Promise.reject(new Error('预览模式使用示例数据，不能加载文档'));
+            return c.outlineDocument(connector.id, documentId);
+          }} />}
         </div>}
       </>}
     </section>
