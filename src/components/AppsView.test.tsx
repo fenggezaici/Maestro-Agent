@@ -34,7 +34,6 @@ describe('AppsView', () => {
     expect(screen.getAllByTitle('评论数')[0]).toHaveTextContent('3');
     expect(screen.getAllByTitle('附件数')[0]).toHaveTextContent('2');
     expect(screen.getByRole('button', { name: /立即同步/ })).toBeDisabled();
-    expect(screen.getByLabelText('新增连接')).toBeDisabled();
   });
 
   it('opens read-only card details without rendering description as html', async () => {
@@ -72,5 +71,16 @@ describe('AppsView', () => {
       apiKey: 'key',
       token: 'token',
     })));
+  });
+
+  it('follows launcher focus for connector, tab and setup state', async () => {
+    const controller = makeController();
+    const { rerender } = render(<AppsView controller={controller} focus={null} />);
+    expect(await screen.findByRole('button', { name: '看板' })).toHaveClass('active');
+    rerender(<AppsView controller={controller} focus={{ id: fixtureConnector.id, tab: 'settings', tick: 1 }} />);
+    expect(await screen.findByRole('button', { name: '连接设置' })).toHaveClass('active');
+    expect(await screen.findByText('同步看板')).toBeInTheDocument();
+    rerender(<AppsView controller={controller} focus={{ id: fixtureConnector.id, tab: 'boards', tick: 2 }} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: '看板' })).toHaveClass('active'));
   });
 });

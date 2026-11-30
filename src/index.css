@@ -1284,16 +1284,8 @@ body[data-scroll-locked] { padding-right: 0 !important; }
 /* Apps / connector view */
 .apps-view { flex: 1; min-height: 0; display: flex; overflow: hidden; background: #0b0b0d; position: relative; }
 .preview-fixture-banner { position: absolute; top: 10px; right: 14px; z-index: 2; padding: 4px 8px; border: 1px solid #75510f; border-radius: 999px; background: #2b1e08; color: #e8b85c; font-size: 10px; }
-.apps-sidebar { width: 224px; flex: 0 0 224px; border-right: 1px solid #242428; padding: 18px 12px; overflow: auto; }
-.apps-sidebar-heading { display: flex; align-items: center; justify-content: space-between; margin: 0 4px 12px; }
-.apps-sidebar-heading h3 { margin: 0; font-size: 12px; color: #ddd; }
-.connector-row { width: 100%; display: flex; align-items: center; gap: 9px; padding: 9px; border: 0; border-radius: 8px; color: #c7c7cc; background: transparent; text-align: left; cursor: pointer; }
-.connector-row:hover, .connector-row.active { background: #17171b; color: #f2f2f4; }
-.connector-row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
-.connector-row-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
-.connector-row-main em { font-style: normal; color: #7f7f86; font-size: 9px; }
 .connector-icon { width: 30px; height: 30px; flex: 0 0 30px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; color: #8bb7f0; background: #102033; border: 1px solid #1b3b5f; }
-.connector-state-dot { width: 7px; height: 7px; border-radius: 50%; background: #777; }
+.connector-state-dot { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; background: #777; }
 .connector-state-dot.connected { background: #48bb78; }
 .connector-state-dot.error { background: #e53e3e; }
 .connector-state-dot.disconnected, .connector-state-dot.disabled { background: #777; }
@@ -1365,3 +1357,24 @@ body[data-scroll-locked] { padding-right: 0 !important; }
 .kanban-badge{display:inline-flex;align-items:center;gap:3px;min-height:18px;padding:1px 5px;border-radius:5px;background:#26262c;color:#9a9aa2;font-size:10px;line-height:1.4}
 .kanban-badge.complete{background:color-mix(in srgb,#3fbf5a 24%,transparent);color:#8ee6a4}
 .kanban-badge-vote{font-size:9px;line-height:1}
+
+/* Apps launcher popover: small connected-apps list anchored to the nav button. */
+.apps-launcher-popover { z-index: 60; }
+.apps-launcher { width: 264px; background: #1c1a21; border: 1px solid #ffffff14; border-radius: 12px; padding: 8px; box-shadow: 0 12px 32px #000000aa; }
+[data-theme="light"] .apps-launcher { background: #f4f2f6; border-color: #00000012; box-shadow: 0 12px 32px #00000022; }
+.apps-launcher-heading { padding: 4px 8px 8px; color: #8f8a9c; font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+.apps-launcher-empty { margin: 2px 8px 10px; color: #777; font-size: 11px; }
+.apps-launcher-list { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow-y: auto; }
+.apps-launcher-row { display: flex; align-items: center; gap: 2px; }
+.apps-launcher-item { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; padding: 8px; border: 0; border-radius: 8px; color: #ddd; background: transparent; text-align: left; cursor: pointer; }
+.apps-launcher-item:hover { background: #ffffff10; }
+[data-theme="light"] .apps-launcher-item:hover { background: #00000008; }
+.apps-launcher-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.apps-launcher-main strong { overflow: hidden; color: #e8e8ec; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+[data-theme="light"] .apps-launcher-main strong { color: #2a2732; }
+.apps-launcher-main em { overflow: hidden; color: #84818f; font-size: 10px; font-style: normal; text-overflow: ellipsis; white-space: nowrap; }
+.apps-launcher-manage { flex-shrink: 0; opacity: 0.55; }
+.apps-launcher-manage:hover { opacity: 1; }
+.apps-launcher-connect { display: flex; align-items: center; gap: 7px; width: 100%; margin-top: 6px; padding: 8px; border: 0; border-top: 1px solid #ffffff10; border-radius: 0 0 8px 8px; color: #a89fd0; background: transparent; font-size: 11px; cursor: pointer; }
+.apps-launcher-connect:hover { background: #ffffff0a; color: #c9c2e8; }
+[data-theme="light"] .apps-launcher-connect { border-top-color: #00000010; color: #5b5470; }

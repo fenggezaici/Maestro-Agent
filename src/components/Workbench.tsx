@@ -28,7 +28,10 @@ import ComposerControls from './ComposerControls';
 import RightPanel from './RightPanel';
 import type { ExplorerViewState } from './ExplorerPanel';
 import ExtensionsView from './ExtensionsView';
-import AppsView from './AppsView';
+import AppsView, { type AppsFocus } from './AppsView';
+import AppsLauncher from './AppsLauncher';
+import { fixtureConnector } from './appsFixture';
+import { useConnectors } from '../hooks/useConnectors';
 import useExtensions, { type ExtensionsController } from '../hooks/useExtensions';
 import useSlashSources from '../hooks/useSlashSources';
 import { extensionsApi } from '../api/extensions';
@@ -248,6 +251,16 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const [explorerView, setExplorerView] = useState<ExplorerViewState>({ selected: null, closedFolders: [] });
   const liveExtensions = useExtensions(!preview && (navigation === 'extensions' || navigation === 'sandbox'));
   const extensions = suppliedExtensions ?? liveExtensions;
+  const [appsOpen, setAppsOpen] = useState(false);
+  const [appFocus, setAppFocus] = useState<AppsFocus | null>(null);
+  // 应用连接：导航弹层与 Apps 视图共享同一数据源；懒激活——只在弹层打开或
+  // 处于 Apps 视图时拉取，preview 不发 IPC，挂载期也不抢占内核订阅顺序。
+  const connectors = useConnectors(!preview && (appsOpen || navigation === 'apps'));
+  const focusApp = useCallback((id: number | null, tab: 'boards' | 'settings', setup: 'new' | 'edit' | null = null) => {
+    setAppFocus({ id, tab, setup, tick: Date.now() });
+    setNavigation('apps');
+    setAppsOpen(false);
+  }, []);
   const [toastError, setToastError] = useState<string | null>(null);
   const dismissToast = useCallback(() => setToastError(null), []);
   const [activeFile, setActiveFile] = useState<ActiveFile | null>(() => restoredPanel?.activeFile ?? null);
@@ -695,7 +708,22 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
         <nav className="primary-navigation" aria-label="核心导航">
           <button className="navigation-item" aria-current={navigation === 'agents' ? 'page' : undefined} onClick={() => setNavigation('agents')}><Bot size={17} strokeWidth={1.5} /><span>{text.agents}</span><span className="navigation-count">{c.sessions.length}</span></button>
           <button className="navigation-item" aria-current={navigation === 'automations' ? 'page' : undefined} onClick={() => setNavigation('automations')}><Zap size={17} strokeWidth={1.5} /><span>{text.automations}</span><span className="soon-label">待接入</span></button>
-          <button className="navigation-item" aria-current={navigation === 'apps' ? 'page' : undefined} onClick={() => setNavigation('apps')}><LayoutGrid size={17} strokeWidth={1.5} /><span>{text.apps}</span>{preview && <span className="soon-label">示例</span>}</button>
+          <Popover.Root open={appsOpen} onOpenChange={setAppsOpen}>
+            <Popover.Trigger asChild>
+              <button className="navigation-item" aria-current={navigation === 'apps' ? 'page' : undefined}><LayoutGrid size={17} strokeWidth={1.5} /><span>{text.apps}</span>{preview && <span className="soon-label">示例</span>}</button>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Content className="apps-launcher-popover" side="right" align="start" sideOffset={8} collisionPadding={8}>
+                <AppsLauncher
+                  connectors={preview ? [fixtureConnector] : connectors.connectors}
+                  loading={!preview && connectors.loading}
+                  onSelect={(id) => focusApp(id, 'boards')}
+                  onManage={(id) => focusApp(id, 'settings')}
+                  onConnect={() => focusApp(null, 'settings', 'new')}
+                />
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
           <button className="navigation-item" aria-current={navigation === 'extensions' ? 'page' : undefined} onClick={() => setNavigation('extensions')}><Puzzle size={17} strokeWidth={1.5} /><span>{text.extensions}</span>{preview && <span className="soon-label">模拟</span>}</button>
           <button className="navigation-item" aria-current={navigation === 'sandbox' ? 'page' : undefined} onClick={() => setNavigation('sandbox')}><GitBranchPlus size={17} strokeWidth={1.5} /><span>{text.sandbox}</span></button>
         </nav>
@@ -759,7 +787,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
         {navigation === 'agents' && planSteps.length > 0 && <TaskPlanPanel steps={planSteps} running={planRunning} variant="card" />}
         {navigation === 'activity' ? <Suspense fallback={<div role="status" className="dashboard-loading">Loading dashboard…</div>}>
           <ActivityDashboard data={dashboardData} projectName={activityScopes.find((scope) => scope.id === activityScope)?.name ?? '全部项目'} scopes={activityScopes} scope={activityScope} onScopeChange={setActivityScope} onBack={() => setNavigation('agents')} loading={!preview && !liveDashboard && !activityError} error={activityError} />
-        </Suspense> : navigation === 'apps' ? <AppsView preview={preview} />
+        </Suspense> : navigation === 'apps' ? <AppsView preview={preview} controller={preview ? undefined : connectors} focus={appFocus} />
           : navigation === 'extensions' ? <ExtensionsView controller={extensions} onConfigureAgent={(name) => { setAgentFocus({ name, tick: Date.now() }); setSettingsOpen(true); }} />
           : navigation === 'sandbox' ? <Suspense fallback={<div role="status" className="dashboard-loading">Loading sandbox…</div>}><ArchitectureSandbox preview={preview} extensions={extensions} trace={c.architectureTrace ?? null} /></Suspense> : navigation === 'automations' ? <div className="automation-page"><span className="welcome-icon"><Zap size={27} strokeWidth={1.25} /></span><h3>Your agents, on autopilot.</h3><p>定时执行重复性任务，让专注留给更重要的工作。</p><div className="automation-placeholder"><Clock3 size={19} /><div><strong>Scheduled agents</strong><p>自动任务尚未接入后端，本次重构仅展示入口。</p></div><span className="soon-label">Coming soon</span></div><button className="button-ghost" onClick={() => setNavigation('agents')}>返回 Agents<ArrowUpRight size={14} /></button></div>
           : <>

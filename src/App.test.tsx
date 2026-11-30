@@ -46,6 +46,7 @@ beforeEach(() => {
       ];
       case 'get_workspace_info': return { name: 'Actual Project', path: 'E:/actual-project' };
       case 'scan_skills': return [];
+      case 'list_connectors': return [];
       case 'scan_commands': return [];
       case 'read_command': return '命令正文';
       case 'list_agents': return [

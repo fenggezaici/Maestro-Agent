@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
-import { AlignLeft, CheckSquare, Eye, ExternalLink, MessageSquare, Paperclip, PlugZap, RefreshCw, Square, Trash2, Kanban, X } from 'lucide-react';
+import { AlignLeft, CheckSquare, Eye, ExternalLink, MessageSquare, Paperclip, RefreshCw, Square, Trash2, Kanban, X } from 'lucide-react';
 
 import type { ConnectorView, TrelloBoardSnapshot, TrelloBoardSummary, TrelloCard } from '../api/connectors';
 import { useConnectors, type ConnectorsController } from '../hooks/useConnectors';
@@ -159,7 +159,14 @@ function TrelloBoard({ snapshot, loading, partialNote }: { snapshot: TrelloBoard
   </div>;
 }
 
-export default function AppsView({ preview = false, controller }: { preview?: boolean; controller?: ConnectorsController }) {
+export interface AppsFocus {
+  id: number | null;
+  tab: 'boards' | 'settings';
+  setup?: 'new' | 'edit' | null;
+  tick: number;
+}
+
+export default function AppsView({ preview = false, controller, focus }: { preview?: boolean; controller?: ConnectorsController; focus?: AppsFocus | null }) {
   const live = useConnectors(!preview && !controller);
   const c = controller ?? live;
   const connectors = preview ? [fixtureConnector] : c.connectors;
@@ -178,6 +185,14 @@ export default function AppsView({ preview = false, controller }: { preview?: bo
   useEffect(() => {
     if (!selectedId && connector) setSelectedId(connector.id);
   }, [selectedId, connector]);
+  // 导航弹层是应用切换的唯一入口：每次选择生成新 tick，即使同一连接器
+  // 也能从设置页切回看板或强制进入新建流程。
+  useEffect(() => {
+    if (!focus) return;
+    if (focus.id !== null) setSelectedId(focus.id);
+    setTab(focus.tab);
+    setSetup(focus.setup ?? null);
+  }, [focus?.tick]);
   useEffect(() => {
     if (preview) { setBoards(fixtureBoards); return; }
     if (!connector) { setBoards([]); return; }
@@ -227,17 +242,8 @@ export default function AppsView({ preview = false, controller }: { preview?: bo
   const showSetup = setup !== null || (!preview && connectors.length === 0);
   return <div className="apps-view">
     {preview && <div className="preview-fixture-banner">示例数据 · 未连接 Trello</div>}
-    <aside className="apps-sidebar" aria-label="应用连接列表">
-      <div className="apps-sidebar-heading"><h3>应用连接</h3><button type="button" className="icon-button" aria-label="新增连接" disabled={preview} onClick={() => setSetup('new')}><PlugZap size={15} /></button></div>
-      {connectors.map((item) => <button type="button" key={item.id} className={`connector-row${connector?.id === item.id ? ' active' : ''}`} onClick={() => { setSelectedId(item.id); setSetup(null); }}>
-        <span className="connector-icon"><Kanban size={16} /></span>
-        <span className="connector-row-main"><strong>{item.name}</strong><em>{statusText(item)} · {item.resourceCount} 个看板</em></span>
-        <i className={`connector-state-dot ${item.enabled ? item.status : 'disabled'}`} />
-      </button>)}
-      {!preview && c.loading && <p className="sidebar-empty">正在读取连接…</p>}
-      {!preview && c.error && <p role="alert" className="settings-form-error">{c.error}</p>}
-    </aside>
     <section className="apps-content">
+      {!preview && c.error && <p role="alert" className="settings-form-error">{c.error}</p>}
       {!connector && !showSetup && <div className="connector-empty"><Kanban size={34} /><h3>连接你的第一个应用</h3><p>从 Trello 开始，把看板只读同步到 Maestro。</p><button type="button" className="button-approve" disabled={preview} onClick={() => setSetup('new')}>连接 Trello</button></div>}
       {showSetup && <ConnectorSetup connector={setup === 'edit' ? connector : null} pending={c.pending === 'save'} disabled={preview} onCancel={connectors.length > 0 ? () => setSetup(null) : null} onSubmit={saveConnector} />}
       {!showSetup && connector && <>
