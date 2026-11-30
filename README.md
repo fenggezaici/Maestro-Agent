@@ -31,7 +31,7 @@
 | **Activity 仪表盘** | 本地时区日切用量热力图 + 模型维度用量/趋势（Anthropic cache token 计入），项目作用域切换（含「无项目」视图），7/30 天窗口 |
 | **会话与项目** | SQLite 持久化（专用 OS 线程 + 有界 mpsc，audit 已建索引）；多项目分组、归档/删除级联、异常中断恢复 |
 | **变更卡 / 撤销** | 轮级变更卡（summary 先行、明细含多次写入的累计净差），preview(safe/unsafe) → apply 只回退安全文件 |
-| **IDE 工作台** | 三栏可拖拽（rAF + CSS 变量），左侧会话面板可折叠——brand 行按钮/`Ctrl/Cmd+B`/命令面板三通道，折叠为 44px 窄轨道常驻展开按钮（ZCode 同构），显隐跨重启记忆、拖宽记忆互不影响；右侧 文件/变更/任务/子智能体/浏览器/Git 可开合 Tab；`Ctrl/Cmd+K` 命令面板；Explorer Shiki 预览（只读限界 + in-flight 去重）。浏览器 Tab 整幅 iframe 预览 dev server（URL 按项目持久化；元素选取/截图回灌属 P2） |
+| **IDE 工作台** | 三栏可拖拽（rAF + CSS 变量），左侧会话面板可折叠——brand 行按钮/`Ctrl/Cmd+B`/命令面板三通道，折叠为 44px 图标轨道——六个核心导航项（会话/自动任务/应用/扩展/架构沙盘/活动）+ 设置常驻可点，会话图标点击连带展开、应用保留弹层启动器，显隐跨重启记忆、拖宽记忆互不影响；右侧 文件/变更/任务/子智能体/浏览器/Git 可开合 Tab；`Ctrl/Cmd+K` 命令面板；Explorer Shiki 预览（只读限界 + in-flight 去重）。浏览器 Tab 整幅 iframe 预览 dev server（URL 按项目持久化；元素选取/截图回灌属 P2） |
 | **Git 只读感知** | git CLI porcelain v2 机器解析（非 repo 结构化占位、git 缺失可区分；cwd 后端解析无注入面）；面板四来源——未暂存/已暂存/与上游分支对比/commit 历史（refs 徽章+详情+逐文件 diff+分页），diff 懒加载展开、512KB 截断与二进制检测；分支徽章（ahead/behind）进文件面板头部、点击直达；与文件树共用 workspaceTick 节拍自动刷新。写操作（commit/push）明确不做——变更管理走快照制变更卡双轨 |
 | **应用连接器（Trello）** | 「应用」工作区连接外部 SaaS 只读同步：Trello API Key/Token 先在后端验证再以 DPAPI 保护存储（明文不入库/日志/前端）；看板多选（≤10）按 15–300s（默认 30s）轮询增量拉取列表/卡片/评论/附件/徽标入本地 SQLite，连接可停用/删除、支持手动立即同步；卡片只读浏览含描述/标签/到期/评论/附件/清单徽标——不会在 Trello 创建或修改任何内容 |
 

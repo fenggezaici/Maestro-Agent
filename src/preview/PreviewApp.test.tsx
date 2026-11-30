@@ -173,3 +173,39 @@ it('switches Review/Explorer, folds folders and preserves virtual extension stat
   expect(ipc.invoke).not.toHaveBeenCalled();
 });
 
+
+it('collapsed rail lists every navigation icon and keeps direct navigation working', async () => {
+  render(<PreviewApp />);
+  fireEvent.click(screen.getByRole('button', { name: '收起左侧面板' }));
+  const rail = screen.getByLabelText('侧栏轨道');
+  // 六个导航项 + 展开 + 设置全部可达。
+  expect(within(rail).getByRole('button', { name: '展开左侧面板' })).toBeInTheDocument();
+  expect(within(rail).getByRole('button', { name: '会话' })).toBeInTheDocument();
+  expect(within(rail).getByRole('button', { name: '自动任务' })).toBeInTheDocument();
+  expect(within(rail).getByRole('button', { name: '应用' })).toBeInTheDocument();
+  expect(within(rail).getByRole('button', { name: '扩展' })).toBeInTheDocument();
+  expect(within(rail).getByRole('button', { name: '架构沙盘' })).toBeInTheDocument();
+  expect(within(rail).getByRole('button', { name: '活动' })).toBeInTheDocument();
+  expect(within(rail).getByRole('button', { name: '设置' })).toBeInTheDocument();
+});
+
+it('rail navigation switches the main view without expanding the sidebar', async () => {
+  render(<PreviewApp />);
+  fireEvent.click(screen.getByRole('button', { name: '收起左侧面板' }));
+  fireEvent.click(screen.getByRole('button', { name: '架构沙盘' }));
+  // 主区切到沙盘，侧栏保持折叠（轨道仍在、会话列表未回来）。
+  await waitFor(() => expect(screen.getByRole('heading', { name: '架构沙盘' })).toBeInTheDocument());
+  expect(screen.getByLabelText('侧栏轨道')).toBeInTheDocument();
+  expect(screen.queryByLabelText('会话列表')).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '架构沙盘' })).toHaveAttribute('aria-current', 'page');
+});
+
+it('rail agents icon expands the sidebar while navigating to agents', () => {
+  render(<PreviewApp />);
+  fireEvent.click(screen.getByRole('button', { name: '收起左侧面板' }));
+  fireEvent.click(screen.getByRole('button', { name: '自动任务' }));
+  fireEvent.click(screen.getByRole('button', { name: '会话' }));
+  // 会话列表在侧栏内——点击「会话」连带展开，且导航回 agents。
+  expect(screen.getByLabelText('会话列表')).toBeInTheDocument();
+  expect(screen.queryByLabelText('侧栏轨道')).not.toBeInTheDocument();
+});

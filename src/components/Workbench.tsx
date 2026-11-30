@@ -778,6 +778,39 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
         </div>
       </aside> : <aside aria-label="侧栏轨道" className="sessions-pane is-rail">
         <IconButton label="展开左侧面板" onClick={() => setSidebarOpen(true)}><PanelLeftOpen size={16} /></IconButton>
+        <nav className="rail-navigation" aria-label="核心导航">
+          {/* 会话列表在侧栏内——「会话」点击连带展开；其余仅切换主区视图，保持折叠。 */}
+          <IconButton label={text.agents} aria-current={navigation === 'agents' ? 'page' : undefined} onClick={() => { setNavigation('agents'); setSidebarOpen(true); }}><Bot size={17} strokeWidth={1.5} /></IconButton>
+          <IconButton label={text.automations} aria-current={navigation === 'automations' ? 'page' : undefined} onClick={() => setNavigation('automations')}><Zap size={17} strokeWidth={1.5} /></IconButton>
+          <Popover.Root open={appsOpen} onOpenChange={setAppsOpen}>
+            <div className="apps-nav-wrap">
+              <Tooltip.Root>
+                <Tooltip.Trigger asChild>
+                  <Popover.Trigger asChild>
+                    <button type="button" className="icon-button" aria-label={text.apps} aria-current={navigation === 'apps' ? 'page' : undefined}><LayoutGrid size={17} strokeWidth={1.5} /></button>
+                  </Popover.Trigger>
+                </Tooltip.Trigger>
+                <Tooltip.Portal><Tooltip.Content className="tooltip-content" sideOffset={8}>{text.apps}<Tooltip.Arrow className="fill-[#333]" /></Tooltip.Content></Tooltip.Portal>
+              </Tooltip.Root>
+              <Popover.Anchor className="apps-popover-anchor" aria-hidden />
+            </div>
+            <Popover.Portal>
+              <Popover.Content className="apps-launcher-popover" side="right" align="start" sideOffset={6} collisionPadding={8}>
+                <AppsLauncher
+                  connectors={preview ? [fixtureConnector] : connectors.connectors}
+                  loading={!preview && connectors.loading}
+                  onSelect={(id) => focusApp(id, 'boards')}
+                  onManage={(id) => focusApp(id, 'settings')}
+                  onConnect={() => focusApp(null, 'settings', 'new')}
+                />
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+          <IconButton label={text.extensions} aria-current={navigation === 'extensions' ? 'page' : undefined} onClick={() => setNavigation('extensions')}><Puzzle size={17} strokeWidth={1.5} /></IconButton>
+          <IconButton label={text.sandbox} aria-current={navigation === 'sandbox' ? 'page' : undefined} onClick={() => setNavigation('sandbox')}><GitBranchPlus size={17} strokeWidth={1.5} /></IconButton>
+          <IconButton label="活动" aria-current={navigation === 'activity' ? 'page' : undefined} onClick={() => setNavigation('activity')}><ChartNoAxesColumnIncreasing size={16} strokeWidth={1.5} /></IconButton>
+        </nav>
+        <IconButton label={text.settings} className="rail-settings" onClick={() => setSettingsOpen(true)}><Settings2 size={16} strokeWidth={1.5} /></IconButton>
       </aside>} conversation={
       <main aria-label={navigation === 'activity' ? 'Activity 工作区' : navigation === 'apps' ? '应用连接工作区' : 'Agent 对话'} className={`conversation-pane${c.pendingQuestion ? ' has-question' : ''}`}>
         <header className="conversation-header">

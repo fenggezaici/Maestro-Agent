@@ -1168,7 +1168,17 @@ body[data-scroll-locked] { padding-right: 0 !important; }
 .sidebar-panel { width: var(--sidebar-width, 280px); flex: 0 0 auto; }
 /* 折叠态：窄轨道覆盖用户宽度记忆（双类选择器优先级高于上单类规则）；展开后恢复原宽。 */
 .sidebar-panel.is-collapsed { width: 44px; overflow: hidden; }
-.sessions-pane.is-rail { padding: 14px 0 12px; align-items: center; overflow: hidden; }
+.sessions-pane.is-rail { padding: 14px 0 12px; align-items: center; overflow: hidden; gap: 4px; }
+.rail-navigation { display: flex; flex-direction: column; align-items: center; gap: 4px; margin-top: 8px; }
+.is-rail .icon-button { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border-radius: 7px; color: #9b9b9b; }
+.is-rail .icon-button:hover { background: #ffffff05; color: #ddd; }
+.is-rail .icon-button[aria-current="page"] { background: #ffffff08; color: #e8e8e8; }
+.is-rail .icon-button[aria-current="page"] > svg { color: #b8a6df; }
+[data-theme="light"] .is-rail .icon-button { color: #64616b; }
+[data-theme="light"] .is-rail .icon-button[aria-current="page"] { background: #e7e1ef; color: #53435f; }
+.is-rail .rail-settings { margin-top: auto; }
+/* 轨道内应用弹层锚点移到行右缘垂直中点——side="right" 时弹层从轨道右缘水平弹出。 */
+.is-rail .apps-popover-anchor { left: auto; right: 0; top: 50%; bottom: auto; }
 .main-panel { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .review-panel { width: var(--review-width, 520px); flex: 0 0 auto; }
 .resize-handle { flex: 0 0 4px; background: #191919; cursor: col-resize; touch-action: none; }
