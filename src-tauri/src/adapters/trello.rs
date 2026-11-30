@@ -182,6 +182,24 @@ impl TrelloClient {
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
+        struct ApiBadges {
+            #[serde(default, rename = "checkItems")]
+            check_items: u32,
+            #[serde(default, rename = "checkItemsChecked")]
+            check_items_checked: u32,
+            #[serde(default)]
+            comments: u32,
+            #[serde(default)]
+            attachments: u32,
+            #[serde(default)]
+            description: bool,
+            #[serde(default)]
+            subscribed: bool,
+            #[serde(default)]
+            votes: u32,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct ApiCard {
             id: String,
             name: String,
@@ -197,6 +215,8 @@ impl TrelloClient {
             id_list: String,
             #[serde(default)]
             id_labels: Vec<String>,
+            #[serde(default)]
+            badges: Option<ApiBadges>,
             #[serde(default)]
             id_members: Vec<String>,
             #[serde(default)]
@@ -237,7 +257,7 @@ impl TrelloClient {
                 &[
                     ("cards", "open"),
                     ("fields", "name,closed,pos"),
-                    ("card_fields", "id,name,desc,url,closed,pos,idList,idLabels,idMembers,due,dueComplete,dateLastActivity"),
+                    ("card_fields", "id,name,desc,url,closed,pos,idList,idLabels,idMembers,due,dueComplete,dateLastActivity,badges"),
                     ("filter", "all"),
                 ],
             )
@@ -291,6 +311,13 @@ impl TrelloClient {
                             due: card.due,
                             due_complete: card.due_complete,
                             last_activity: card.date_last_activity,
+                            check_items: card.badges.as_ref().map_or(0, |badge| badge.check_items),
+                            check_items_checked: card.badges.as_ref().map_or(0, |badge| badge.check_items_checked),
+                            comments: card.badges.as_ref().map_or(0, |badge| badge.comments),
+                            attachments: card.badges.as_ref().map_or(0, |badge| badge.attachments),
+                            has_description: card.badges.as_ref().is_some_and(|badge| badge.description),
+                            subscribed: card.badges.as_ref().is_some_and(|badge| badge.subscribed),
+                            votes: card.badges.as_ref().map_or(0, |badge| badge.votes),
                         })
                         .collect(),
                 }
@@ -298,6 +325,7 @@ impl TrelloClient {
             .collect();
 
         Ok(TrelloBoardSnapshot {
+            format_version: 2,
             board_id: board.id,
             name: board.name,
             url: board.url,

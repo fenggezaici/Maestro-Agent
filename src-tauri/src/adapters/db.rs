@@ -3369,6 +3369,7 @@ mod tests {
         assert_eq!(database.selected_boards(id).await.unwrap(), vec!["b1"]);
 
         let snapshot = crate::domain::TrelloBoardSnapshot {
+            format_version: 2,
             board_id: "b1".into(),
             name: "Board".into(),
             url: "https://trello.com/b/b1".into(),

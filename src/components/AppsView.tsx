@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
-import { CheckSquare, ExternalLink, PlugZap, RefreshCw, Square, Trash2, Kanban, X } from 'lucide-react';
+import { AlignLeft, CheckSquare, Eye, ExternalLink, MessageSquare, Paperclip, PlugZap, RefreshCw, Square, Trash2, Kanban, X } from 'lucide-react';
 
 import type { ConnectorView, TrelloBoardSnapshot, TrelloBoardSummary, TrelloCard } from '../api/connectors';
 import { useConnectors, type ConnectorsController } from '../hooks/useConnectors';
@@ -92,6 +92,21 @@ function BoardSelection({ boards, disabled, pending, onSave }: {
   </section>;
 }
 
+
+function CardBadges({ card }: { card: TrelloCard }) {
+  const complete = card.checkItems > 0 && card.checkItemsChecked === card.checkItems;
+  const badges = [
+    card.checkItems > 0 ? { key: 'check', icon: <CheckSquare size={12} />, text: `${card.checkItemsChecked}/${card.checkItems}`, title: '清单进度', complete } : null,
+    card.comments > 0 ? { key: 'comments', icon: <MessageSquare size={12} />, text: String(card.comments), title: '评论数', complete: false } : null,
+    card.attachments > 0 ? { key: 'attachments', icon: <Paperclip size={12} />, text: String(card.attachments), title: '附件数', complete: false } : null,
+    card.hasDescription ? { key: 'description', icon: <AlignLeft size={12} />, text: '', title: '包含描述', complete: false } : null,
+    card.subscribed ? { key: 'subscribed', icon: <Eye size={12} />, text: '', title: '已订阅', complete: false } : null,
+    card.votes > 0 ? { key: 'votes', icon: <span className="kanban-badge-vote">▲</span>, text: String(card.votes), title: '投票数', complete: false } : null,
+  ].filter(Boolean);
+  if (badges.length === 0) return null;
+  return <span className="kanban-card-badges">{badges.map((badge) => <span key={badge!.key} className={`kanban-badge${badge!.complete ? ' complete' : ''}`} title={badge!.title}>{badge!.icon}{badge!.text}</span>)}</span>;
+}
+
 function CardDetail({ card, snapshot, onClose }: { card: TrelloCard | null; snapshot: TrelloBoardSnapshot | null; onClose: () => void }) {
   const labels = useMemo(() => new Map(snapshot?.labels.map((label) => [label.id, label]) ?? []), [snapshot]);
   const members = useMemo(() => new Map(snapshot?.members.map((member) => [member.id, member]) ?? []), [snapshot]);
@@ -99,6 +114,7 @@ function CardDetail({ card, snapshot, onClose }: { card: TrelloCard | null; snap
     <Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content className="dialog-content connector-card-dialog">
       {card && <>
         <div className="dialog-heading"><Dialog.Title>{card.name}</Dialog.Title><Dialog.Close asChild><button type="button" className="icon-button" aria-label="关闭卡片详情"><X size={14} /></button></Dialog.Close></div>
+        <CardBadges card={card} />
         <div className="connector-card-meta">
           {card.labelIds.map((id) => labels.get(id)).filter(Boolean).map((label) => <span key={label!.id} className={`trello-label color-${label!.color ?? 'none'}`}>{label!.name || '标签'}</span>)}
           {card.memberIds.map((id) => members.get(id)).filter(Boolean).map((member) => <span key={member!.id} className="trello-member">{member!.fullName || member!.username}</span>)}
@@ -129,6 +145,7 @@ function TrelloBoard({ snapshot, loading, partialNote }: { snapshot: TrelloBoard
         <div className="kanban-cards">
           {list.cards.map((item) => <button type="button" className="kanban-card" key={item.id} onClick={() => setCard(item)}>
             <span className="kanban-card-title">{item.name}</span>
+            <CardBadges card={item} />
             {(item.labelIds.length > 0 || item.due) && <span className="kanban-card-meta">
               {item.labelIds.slice(0, 4).map((id) => labels.get(id)).filter(Boolean).map((label) => <i key={label!.id} className={`trello-dot color-${label!.color ?? 'none'}`} title={label!.name} />)}
               {item.due && <em>{new Date(item.due).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })}</em>}

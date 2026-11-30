@@ -30,6 +30,9 @@ describe('AppsView', () => {
     expect(await screen.findByText('示例数据 · 未连接 Trello')).toBeInTheDocument();
     expect(screen.getByText('产品迭代看板')).toBeInTheDocument();
     expect(screen.getByText('实现 Trello 只读同步')).toBeInTheDocument();
+    expect(screen.getAllByTitle('清单进度')[0]).toHaveTextContent('2/4');
+    expect(screen.getAllByTitle('评论数')[0]).toHaveTextContent('3');
+    expect(screen.getAllByTitle('附件数')[0]).toHaveTextContent('2');
     expect(screen.getByRole('button', { name: /立即同步/ })).toBeDisabled();
     expect(screen.getByLabelText('新增连接')).toBeDisabled();
   });

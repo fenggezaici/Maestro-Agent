@@ -30,9 +30,12 @@ export interface TrelloMember { id: string; fullName: string; username: string; 
 export interface TrelloCard {
   id: string; name: string; desc: string; url: string; closed: boolean; pos: number;
   listId: string; labelIds: string[]; memberIds: string[]; due: string | null; dueComplete: boolean; lastActivity: string | null;
+  checkItems: number; checkItemsChecked: number; comments: number; attachments: number;
+  hasDescription: boolean; subscribed: boolean; votes: number;
 }
 export interface TrelloList { id: string; name: string; closed: boolean; pos: number; cards: TrelloCard[] }
 export interface TrelloBoardSnapshot {
+  formatVersion: number;
   boardId: string; name: string; url: string; syncedAt: number; partial: boolean;
   lists: TrelloList[]; labels: TrelloLabel[]; members: TrelloMember[];
 }

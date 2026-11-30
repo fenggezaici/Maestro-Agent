@@ -21,6 +21,7 @@ export const fixtureBoards: TrelloBoardSummary[] = [
 ];
 
 export const fixtureSnapshot: TrelloBoardSnapshot = {
+  formatVersion: 2,
   boardId: 'board-demo',
   name: '产品迭代看板',
   url: 'https://trello.com/b/demo',
@@ -33,10 +34,10 @@ export const fixtureSnapshot: TrelloBoardSnapshot = {
   members: [{ id: 'member-1', fullName: '示例成员', username: 'demo', avatarUrl: null }],
   lists: [
     { id: 'list-todo', name: '待办', closed: false, pos: 1, cards: [
-      { id: 'card-1', name: '设计连接器设置页', desc: '示例数据：梳理 API Key、Token 与看板选择流程。', url: 'https://trello.com/c/demo1', closed: false, pos: 1, listId: 'list-todo', labelIds: ['label-1'], memberIds: ['member-1'], due: null, dueComplete: false, lastActivity: null },
+      { id: 'card-1', name: '设计连接器设置页', desc: '示例数据：梳理 API Key、Token 与看板选择流程。', url: 'https://trello.com/c/demo1', closed: false, pos: 1, listId: 'list-todo', labelIds: ['label-1'], memberIds: ['member-1'], due: null, dueComplete: false, lastActivity: null, checkItems: 4, checkItemsChecked: 2, comments: 3, attachments: 2, hasDescription: true, subscribed: false, votes: 0 },
     ] },
     { id: 'list-doing', name: '进行中', closed: false, pos: 2, cards: [
-      { id: 'card-2', name: '实现 Trello 只读同步', desc: '示例数据：轮询 actions，变化后刷新快照。', url: 'https://trello.com/c/demo2', closed: false, pos: 1, listId: 'list-doing', labelIds: ['label-1', 'label-2'], memberIds: [], due: null, dueComplete: false, lastActivity: null },
+      { id: 'card-2', name: '实现 Trello 只读同步', desc: '示例数据：轮询 actions，变化后刷新快照。', url: 'https://trello.com/c/demo2', closed: false, pos: 1, listId: 'list-doing', labelIds: ['label-1', 'label-2'], memberIds: [], due: null, dueComplete: false, lastActivity: null, checkItems: 4, checkItemsChecked: 2, comments: 3, attachments: 2, hasDescription: true, subscribed: false, votes: 0 },
     ] },
     { id: 'list-done', name: '已完成', closed: false, pos: 3, cards: [] },
   ],

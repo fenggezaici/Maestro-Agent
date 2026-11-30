@@ -118,6 +118,20 @@ pub struct TrelloCard {
     pub due: Option<String>,
     pub due_complete: bool,
     pub last_activity: Option<String>,
+    #[serde(default)]
+    pub check_items: u32,
+    #[serde(default)]
+    pub check_items_checked: u32,
+    #[serde(default)]
+    pub comments: u32,
+    #[serde(default)]
+    pub attachments: u32,
+    #[serde(default)]
+    pub has_description: bool,
+    #[serde(default)]
+    pub subscribed: bool,
+    #[serde(default)]
+    pub votes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +147,8 @@ pub struct TrelloList {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloBoardSnapshot {
+    #[serde(default)]
+    pub format_version: u32,
     pub board_id: String,
     pub name: String,
     pub url: String,
@@ -169,4 +185,23 @@ pub fn truncate_card_text(value: &str) -> String {
         return value.to_string();
     }
     value.chars().take(MAX_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TrelloCard;
+
+    #[test]
+    fn snapshots_from_format_v1_default_missing_badge_fields() {
+        let card: TrelloCard = serde_json::from_str(r#"{
+            "id":"c1","name":"card","desc":"","url":"https://trello.com/c/c1",
+            "closed":false,"pos":1.0,"listId":"l1","labelIds":[],"memberIds":[],
+            "due":null,"dueComplete":false,"lastActivity":null
+        }"#).unwrap();
+        assert_eq!(card.check_items, 0);
+        assert_eq!(card.check_items_checked, 0);
+        assert_eq!(card.comments, 0);
+        assert_eq!(card.attachments, 0);
+        assert!(!card.has_description);
+    }
 }

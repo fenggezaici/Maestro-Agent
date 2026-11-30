@@ -3335,7 +3335,10 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             let reconciliation_due = existing
                 .as_ref()
                 .is_none_or(|snapshot| crate::domain::unix_now() - snapshot.synced_at >= 900);
-            let should_refresh = if existing.is_none() || cursor.is_none() || reconciliation_due {
+            let format_upgrade_needed = existing
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.format_version < 2);
+            let should_refresh = if existing.is_none() || cursor.is_none() || reconciliation_due || format_upgrade_needed {
                 true
             } else {
                 client
