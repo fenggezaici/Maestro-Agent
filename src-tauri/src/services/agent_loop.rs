@@ -6,7 +6,7 @@
 /// 复刻别名而非导出，保持 kernel 内部类型私密）。
 type ToolPayload = (String, Vec<String>);
 
-use std::{collections::HashMap, sync::{atomic::{AtomicU64, Ordering}, Arc}, time::{Duration, Instant}};
+use std::{collections::HashMap, path::Path, sync::{atomic::{AtomicU64, Ordering}, Arc}, time::{Duration, Instant}};
 
 use futures_util::future::join_all;
 
@@ -89,13 +89,32 @@ const STREAM_CHUNK_BYTES: usize = 512;
 /// it explains the boundary instead of burning turns probing outside paths.
 const SANDBOX_HINT: &str = "如果任务需要工作区之外的文件（例如用户提到的其他仓库路径），不要尝试绕过沙盒读取；请明确告知用户该路径不在工作区，并请用户将其复制或移动到工作区内后再继续。";
 
+/// 身份 + 安全条款：对齐 Claude Code/ZCode 的身份与 IMPORTANT 段——Maestro 模型
+/// 供应商无关（GLM 等未内化 Claude 式行为规范），运行时约束必须显式给出。
+const IDENTITY: &str = "你是 Maestro，运行在用户电脑上的桌面 AI 编程助手，帮助用户完成软件工程任务。\n\
+重要：协助经授权的安全测试、防御性安全任务、CTF 与教学场景；拒绝破坏性攻击、拒绝服务、大规模目标打击、供应链投毒与规避检测等恶意用途。";
+
+/// 行为规范：如何做事——对齐 Claude Code「Doing tasks / Executing actions with care」
+/// 与 ZCode「Dynamic Behavior」。核心一条：不凭印象作答——不确定先查证，查证不了就如实承认。
+const BEHAVIOR_HINT: &str = "# 行为规范\n\
+- 写出的代码要像周围的代码：跟随其注释密度、命名与惯用法，不引入任务未要求的抽象与改动。\n\
+- 优先编辑现有文件而非新建；不防御不可能发生的场景；默认不写注释，除非原因不明显。\n\
+- 涉及具体路径、命令、参数、版本等事实先查证（读文件、跑命令、联网搜索），查证不了就如实说明，不凭印象编造。\n\
+- 删除、覆盖、强推、对外可见的动作，先确认再执行——用户在别的事上的同意不外延到当前操作。\n\
+- 如实汇报：测试没过就说没过并附输出，步骤被跳过就明说，完成且验证过才说完成。\n\
+- 有专用工具就不用 shell：读文件用 read_file、搜索用 grep_files/glob_files、列目录用 list_dir；多个无依赖的调用放同一轮并行执行。";
+
+/// 语气与输出：对齐 Claude Code「Tone and style」+ ZCode Harness 的可点击引用。
+const TONE_HINT: &str = "# 语气与输出\n\
+默认用中文回复（用户用其他语言时跟随用户）。简洁直接：动手前一句话说明要做什么，收尾一两句说清改了什么、验证结果。引用代码用 `path:line` 格式，可直接点击跳转。";
+
 /// Task-tracker discipline: the model must publish a plan before multi-step
 /// work and refresh it after every finished step, otherwise the UI panel has
 /// nothing to render.
 const SUBAGENT_HINT: &str = "当任务需要同时分析多个独立文件/目录，或需要并行只读调研时，优先在同一轮调用多个 spawn_subagent（最多 3 个），并选择合适的 subagent_type：explore 用于代码调研，general 用于分析总结。单文件读取或简单顺序任务不要使用。子智能体只读，不能写文件或执行命令；把返回摘要作为证据。";
 
 /// Fallback instruction when a user-defined agent has an empty prompt body.
-const DEFAULT_SUBAGENT_PROMPT: &str = "你是只读研究子智能体。只使用提供的只读工具分析，不写文件、不执行命令；完成后用简洁中文给出结论、证据路径和风险。";
+const DEFAULT_SUBAGENT_PROMPT: &str = "你是只读研究子智能体。只使用提供的只读工具分析，不写文件、不执行命令；完成后用简洁中文给出结论、证据路径和风险。涉及具体路径、符号、数值先查证，查证不了就如实说明，不凭印象编造。";
 
 /// Efficiency budget: broad research otherwise reads every file until timeout.
 /// 如实告知双约束——模型无法管理它看不见的限制；一轮可并行多调用是
@@ -143,6 +162,18 @@ const HISTORY_HINT: &str = "历史中被中断的轮次只包含部分输出；�
 
 const TASK_PLAN_HINT: &str = "在执行涉及多个文件或步骤的复杂任务前，必须先调用 update_plan 列出计划（每个步骤包含 id、description、status；初始为 pending，当前要做的步骤为 in_progress）。在后续执行中，每完成一步，必须重新调用 update_plan 提交完整步骤列表并更新各步状态；全部完成时所有步骤都应为 completed。简单的单步任务可以跳过。";
 
+/// 项目记忆说明段（对齐 ZCode `# Memory`）：仅在记忆启用且有工作区时注入。
+/// 索引正文作为独立 system 消息跟随其后——模型看索引行自行决定 read_memory，
+/// 没有独立的召回器（与 ZCode 一致：召回判断交给主模型）。
+const MEMORY_HINT: &str = "# Memory\n\
+你拥有当前项目的跨会话持久记忆。下方注入了记忆索引 MEMORY.md——每行一条记忆指针（名称 + 一行描述）。\n\
+- 当某条索引与当前任务相关时，先用 read_memory 读取正文再应用；引用记忆提到的文件路径/设置/命令前，先核实其仍然存在（记忆可能已过时）。\n\
+- 记忆类型：user（用户身份/偏好）、feedback（用户对工作方式的纠正或确认，附原因）、project（代码与 git 历史看不出的项目目标/约束/进展，相对日期改写为绝对日期）、reference（外部资源指针）。\n\
+- 用户明确说\"记住\"时立即 save_memory；发现值得跨会话保留的偏好、纠正或项目约束时主动 save_memory。用户说\"忘掉\"时立即 forget_memory。\n\
+- 相似记忆用同名 save_memory 覆盖更新，不要换名重复建档；确认错误的记忆用 forget_memory 删除。\n\
+- 不要记录：可从代码、git 历史或项目说明文件推导的内容；已对当前对话无意义的临时信息。\n\
+- 索引由系统自动维护，不要尝试直接读写记忆目录的文件。";
+
 /// How many bytes of prior turns may be replayed, derived from the model's
 /// context window instead of a fixed 128 KiB: a 1M-token model should not be
 /// handed the same history as a 128k one (that silently truncated the
@@ -167,7 +198,7 @@ pub fn conversation(detail: &SessionDetail, run: &RunView, context_window: Optio
     };
     let mut messages = vec![ChatMessage::text(
         "system",
-        format!("{policy}\n{SANDBOX_HINT}\n{SUBAGENT_HINT}\n{TASK_PLAN_HINT}\n{HISTORY_HINT}"),
+        format!("{IDENTITY}\n{policy}\n{SANDBOX_HINT}\n{SUBAGENT_HINT}\n{TASK_PLAN_HINT}\n{BEHAVIOR_HINT}\n{TONE_HINT}\n{HISTORY_HINT}"),
     )];
     let latest = detail
         .compactions
@@ -349,6 +380,7 @@ pub fn conversation_with_reports(
     reports: &str,
     context_window: Option<u64>,
     architecture_brief: &str,
+    extra_context: &[String],
 ) -> Vec<ChatMessage> {
     let mut messages = conversation(detail, run, context_window);
     if !reports.trim().is_empty() {
@@ -357,7 +389,82 @@ pub fn conversation_with_reports(
     if !architecture_brief.trim().is_empty() {
         messages.insert(1, ChatMessage::text("system", architecture_brief.to_string()));
     }
+    // 动态上下文块（项目指令/环境快照）：插在架构契约之前，保持声明顺序。
+    for block in extra_context.iter().rev() {
+        if !block.trim().is_empty() {
+            messages.insert(1, ChatMessage::text("system", block.clone()));
+        }
+    }
     messages
+}
+
+/// 每轮动态环境快照：cwd/平台/shell/日期/模型/git 状态——对齐三家通用做法
+/// （Claude env_info、ZCode # Environment、Codex dirty-worktree 规则）。模型
+/// 没有这些事实时会在 Windows shell 语法、日期敏感判断上出错。git 快照
+/// 失败静默省略，不阻塞主路径。
+async fn env_snapshot(run_root: Option<&Path>, config: &ChatConfig) -> String {
+    let mut lines = vec![
+        "# 环境".to_string(),
+        format!("- 工作区：{}", run_root.map(|path| path.display().to_string()).unwrap_or_else(|| "（未选择工作区）".into())),
+        format!("- 平台：{}（{}）", std::env::consts::OS, std::env::consts::ARCH),
+        format!("- Shell：{}", detect_shell()),
+        format!("- 模型：{}", config.model),
+        format!("- 今日日期：{}", today_utc()),
+    ];
+    if let Some(root) = run_root {
+        if let Ok(summary) = crate::adapters::git::summary(root).await {
+            if summary.repo {
+                let dirty = summary.staged + summary.unstaged + summary.untracked + summary.conflicted;
+                lines.push(format!(
+                    "- Git：分支 {}（{}{dirty} 个未提交变更）",
+                    summary.branch.as_deref().unwrap_or("(detached)"),
+                    if summary.conflicted > 0 { format!("冲突 {} 个，", summary.conflicted) } else { String::new() },
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// exec.rs 的执行器固定是 cmd（Windows）/ sh（POSIX）——快照写真实 shell，
+/// 模型才能造对命令语法。
+fn detect_shell() -> &'static str {
+    if cfg!(windows) {
+        "cmd.exe"
+    } else {
+        "sh"
+    }
+}
+
+/// 无 chrono 依赖的今日日期（UTC），复用 memory 适配器的 civil-from-days。
+fn today_utc() -> String {
+    let days = crate::domain::unix_now().div_euclid(86_400);
+    let (year, month, day) = crate::adapters::memory::civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// 用户项目指令文件：按序命中首个非空文件（对齐 Codex AGENTS.md / ZCode
+/// # agentsMd 的 OVERRIDE 声明）。优先级高于默认行为，超上限截断。
+const AGENT_INSTRUCTION_FILES: &[&str] = &["AGENT.md", "AGENTS.md", "CLAUDE.md"];
+const AGENT_INSTRUCTION_CAP: usize = 32 * 1024;
+
+async fn load_agent_instructions(run_root: Option<&Path>) -> String {
+    let Some(root) = run_root else { return String::new() };
+    for name in AGENT_INSTRUCTION_FILES {
+        let Ok(text) = tokio::fs::read_to_string(root.join(name)).await else { continue };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let body = if text.len() > AGENT_INSTRUCTION_CAP {
+            truncate_middle(&text, AGENT_INSTRUCTION_CAP)
+        } else {
+            text
+        };
+        return format!(
+            "# 项目指令（{name}）\n以下是用户为本项目维护的指令文件，优先级高于默认行为，必须遵守：\n\n{body}"
+        );
+    }
+    String::new()
 }
 
 async fn flush_reasoning(kernel: &Kernel, run_id: i64, buffer: &mut String) {
@@ -1116,6 +1223,7 @@ pub(crate) async fn run_subagent(
         // 继承父 run 视觉门控：子智能体模型覆盖若为非视觉模型，图像可能
         // 抵达不支持的上游（v1 已文档化限制——建议视觉链路模型保持一致）。
         vision_capable: config.vision_capable,
+        memory_enabled: false,
     };
     let provider = kernel.llm_provider(&child_config);
     // 沙盘装配：Extension → Subagent 绑定给该类型子智能体授权扩展能力
@@ -1794,19 +1902,50 @@ pub(crate) async fn run(
     config: ChatConfig,
     mut cancel: watch::Receiver<bool>,
 ) {
+    // 提升在 async 块外：run 收尾调度记忆抽取时 active_run 已清空，
+    // 再查 run_workspace_root 只能得到 None——抽取键控必须沿用开跑时的根。
+    let run_root = kernel.run_workspace_root(run.id).await;
     let result: AppResult<bool> = async {
         if kernel.is_cancelled(run.id).await {
             return Ok(false);
         }
         let detail = kernel.session_detail(run.session_id).await?;
         let reports = kernel.recent_subagent_reports(run.session_id).await.unwrap_or_default();
-        let run_root = kernel.run_workspace_root(run.id).await;
         // 架构契约在拼装会话时注入：必选 Skill 正文预读 + 硬性调用要求。
         let architecture_brief = kernel.architecture_brief(run_root.as_deref()).await;
-        let mut messages = conversation_with_reports(&detail, &run, &reports, config.context_window, &architecture_brief);
+        // 动态上下文：用户项目指令（AGENT.md 等）优先于环境快照，均在契约之前。
+        let extra_context = vec![
+            load_agent_instructions(run_root.as_deref()).await,
+            env_snapshot(run_root.as_deref(), &config).await,
+        ];
+        let mut messages = conversation_with_reports(&detail, &run, &reports, config.context_window, &architecture_brief, &extra_context);
+        // 项目记忆：启用且有工作区时注入说明段与索引（每轮重读磁盘——本会话
+        // 新写的记忆下一轮即可见，优于 ZCode 的会话级缓存语义）。
+        let memory_dir = if config.memory_enabled {
+            run_root
+                .as_deref()
+                .map(|root| crate::adapters::memory::project_memory_dir(&kernel.maestro_dir(), root))
+        } else {
+            None
+        };
+        if let Some(dir) = memory_dir.as_deref() {
+            messages.insert(1, ChatMessage::text("system", MEMORY_HINT));
+            if let Some(index) = crate::adapters::memory::load_index(dir) {
+                messages.insert(
+                    2,
+                    ChatMessage::text(
+                        "system",
+                        format!("Contents of MEMORY.md (user's auto-memory index, persists across conversations):\n{index}"),
+                    ),
+                );
+            }
+        }
         let mut saved_upto = messages.len();
         let mut next_seq = 0i64;
-        let tools = kernel.agent_tools(run.mode, run_root.as_deref()).await;
+        let mut tools = kernel.agent_tools(run.mode, run_root.as_deref()).await;
+        if memory_dir.is_some() {
+            tools.extend(kernel.memory_tools(run.mode).await);
+        }
         let provider = kernel.llm_provider(&config);
         let max_rounds = max_tool_rounds();
         let mut last_input_tokens: Option<u64> = None;
@@ -2179,6 +2318,23 @@ pub(crate) async fn run(
     };
     // All terminal events follow database completion; transport never marks the UI done early.
     kernel.finish(run.id, status, error).await;
+    // 后台记忆抽取：仅真实成功收尾（finish 内会把取消的 Completed 改写为
+    // Cancelled——这里同步排除取消态）的非 Plan 轮次；detached 调度，
+    // 不阻塞下一run，失败熔断与用户无感语义在调度器内部。
+    if status == RunStatus::Completed
+        && !*cancel.borrow()
+        && config.memory_enabled
+        && run.mode != Mode::Plan
+    {
+        if let Some(root) = run_root {
+            kernel.schedule_memory_extraction(crate::services::memory_extraction::ExtractionJob {
+                run_id: run.id,
+                session_id: run.session_id,
+                workspace_root: root,
+                config: config.clone(),
+            });
+        }
+    }
 }
 
 
@@ -2670,5 +2826,66 @@ mod tests {
         definition.steps = Some(8);
         assert_eq!(resolve_steps(&definition, &defaults), Some(8));
         definition.steps = None;
+    }
+
+    #[test]
+    fn system_prompt_opens_with_identity_and_behavior_sections() {
+        let (detail, current) = fixture(RunStatus::Completed, "done");
+        let messages = conversation(&detail, &current, None);
+        let head = &messages[0].content;
+        assert!(head.starts_with("你是 Maestro"));
+        assert!(head.contains("# 行为规范") && head.contains("# 语气与输出"));
+        assert!(head.contains("你处于 Code 模式"));
+    }
+
+    #[tokio::test]
+    async fn env_snapshot_lists_workspace_platform_shell_and_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::adapters::llm::ChatConfig {
+            api_key: String::new(),
+            base_url: "http://localhost".into(),
+            model: "glm-test".into(),
+            provider: crate::adapters::llm::Provider::Openai,
+            reasoning: None,
+            max_output: None,
+            context_window: None,
+            session: None,
+            vision_capable: false,
+            memory_enabled: false,
+        };
+        let text = env_snapshot(Some(dir.path()), &config).await;
+        assert!(text.contains("# 环境"));
+        assert!(text.contains(&format!("工作区：{}", dir.path().display())));
+        assert!(text.contains("平台：") && text.contains("Shell：") && text.contains("模型：glm-test"));
+        assert!(text.contains("今日日期："));
+        // 非 git 目录：git 行省略（静默失败语义）。
+        assert!(!text.contains("Git：分支"));
+    }
+
+    #[tokio::test]
+    async fn agent_instructions_load_first_matching_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_agent_instructions(Some(dir.path())).await.is_empty());
+        std::fs::write(dir.path().join("AGENT.md"), "一律使用中文回复").unwrap();
+        std::fs::write(dir.path().join("CLAUDE.md"), "claude rules").unwrap();
+        let text = load_agent_instructions(Some(dir.path())).await;
+        // 首个命中文件胜出（AGENT.md 先于 CLAUDE.md），带 OVERRIDE 声明。
+        assert!(text.contains("（AGENT.md）") && text.contains("一律使用中文回复"));
+        assert!(text.contains("优先级高于默认行为"));
+        assert!(!text.contains("claude rules"));
+    }
+
+    #[test]
+    fn extra_context_blocks_insert_before_brief_and_reports() {
+        let (detail, current) = fixture(RunStatus::Completed, "done");
+        let extra = vec!["INSTRUCTIONS".to_string(), "ENV".to_string()];
+        let messages = conversation_with_reports(&detail, &current, "REPORTS", None, "BRIEF", &extra);
+        let roles: Vec<&str> = messages.iter().take(5).map(|m| m.content.as_str()).collect();
+        // [0]=静态政策块；其后依次 指令 → 环境 → 契约 → 报告。
+        assert!(roles[0].starts_with("你是 Maestro"));
+        assert_eq!(roles[1], "INSTRUCTIONS");
+        assert_eq!(roles[2], "ENV");
+        assert_eq!(roles[3], "BRIEF");
+        assert_eq!(roles[4], "REPORTS");
     }
 }

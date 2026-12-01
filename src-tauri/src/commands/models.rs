@@ -41,6 +41,7 @@ pub async fn fetch_models(
         context_window: None,
         session: None,
         vision_capable: false,
+        memory_enabled: false,
     })
     .await
 }

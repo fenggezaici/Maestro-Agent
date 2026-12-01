@@ -1,5 +1,6 @@
 //! Domain layer: pure data structures and side-effect-free rules.
 pub mod architecture;
+pub mod memory;
 pub mod error;
 pub mod event;
 pub mod extension;
@@ -58,6 +59,12 @@ pub use approval::{
     MAX_RULE_PATTERN_CHARS,
 };
 pub use compaction::ContextCompaction;
+pub use memory::{
+    index_line, memory_body, parse_memory_file, render_memory_file, truncate_index,
+    validate_memory_entry, validate_memory_name, MemoryEntry, MemoryType,
+    ProjectMemoryFileView, ProjectMemoryWorkspaceView, INDEX_FILE_NAME,
+    MAX_MEMORIES_PER_PROJECT, WORKSPACE_META_NAME,
+};
 pub use connector::{
     truncate_card_text, validate_base_url, validate_connector_name, validate_email, validate_poll_seconds,
     ConnectorConfig, ConnectorResource, ConnectorSecrets, ConnectorSnapshot, JiraBoardSnapshot, JiraCard, JiraColumn, OutlineCollectionSnapshot, OutlineDocNode, OutlineDocument, ConnectorKind,

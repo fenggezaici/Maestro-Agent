@@ -9,6 +9,7 @@ pub mod debug;
 pub mod extensions;
 pub mod git;
 pub mod kernel;
+pub mod memory;
 pub mod models;
 pub mod sessions;
 pub mod workspace;

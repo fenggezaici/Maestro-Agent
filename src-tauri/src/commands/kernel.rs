@@ -48,6 +48,7 @@ pub async fn stream_chat(
     max_output: Option<u64>,
     context_window: Option<u64>,
     vision_capable: Option<bool>,
+    memory_enabled: Option<bool>,
 ) -> AppResult<i64> {
     if window.label() != "main" || app.get_webview_window("main").is_none() {
         return Err("Only the main window may start a chat".into());
@@ -70,6 +71,8 @@ pub async fn stream_chat(
         session: None,
         // 前端模型能力表解析（后端无模型目录）；缺省保守按无视觉处理。
         vision_capable: vision_capable.unwrap_or(false),
+        // 设置页「工作区记忆」开关随 run 下发；缺省按关闭处理（不注入不抽取）。
+        memory_enabled: memory_enabled.unwrap_or(false),
     };
     kernel
         .set_workspace_root(workspace.current_root())
@@ -240,6 +243,7 @@ pub async fn compact_session(
         context_window: None,
         session: None,
         vision_capable: false,
+        memory_enabled: false,
     };
     kernel.compact_session(session_id, config).await
 }

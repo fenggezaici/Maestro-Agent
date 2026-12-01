@@ -29,8 +29,10 @@ pub fn classify(tool: &str) -> AppResult<ToolEffect> {
         // task_stop 只能终止本进程拉起的后台任务，归为只读类（Plan 下也无可停任务）。
         "read_session" | "list_sessions" | "load_skill" | "list_dir" | "read_file"
         | "glob_files" | "grep_files" | "repo_map" | "task_output" | "task_stop"
-        | "update_plan" | "spawn_subagent" | "ask_user" => ToolEffect::ReadOnly,
-        "apply_patch" | "write_file" => ToolEffect::WorkspaceWrite,
+        | "update_plan" | "spawn_subagent" | "ask_user" | "list_memory" | "read_memory" => ToolEffect::ReadOnly,
+        // 记忆写入落在工作区外的用户数据目录，但门控矩阵与工作区写入同语义：
+        // Plan 物理剥离、Code/Auto 直放、Confirm 逐项审批。
+        "apply_patch" | "write_file" | "save_memory" | "forget_memory" => ToolEffect::WorkspaceWrite,
         "run_command" => ToolEffect::ProcessExecution,
         "web_fetch" | "web_search" => ToolEffect::NetworkEgress,
         _ if tool.starts_with("mcp__") => ToolEffect::ProcessExecution,

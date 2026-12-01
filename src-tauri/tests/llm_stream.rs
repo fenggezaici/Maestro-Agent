@@ -272,6 +272,7 @@ fn config(base_url: String) -> ChatConfig {
         context_window: None,
         session: None,
         vision_capable: false,
+        memory_enabled: false,
     }
 }
 

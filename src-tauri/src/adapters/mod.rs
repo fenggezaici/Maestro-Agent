@@ -12,6 +12,7 @@ pub mod llm;
 pub mod mcp;
 pub mod outline;
 pub mod media;
+pub mod memory;
 pub mod plugins;
 pub mod repo_map;
 pub mod search;

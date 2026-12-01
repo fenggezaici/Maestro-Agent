@@ -42,6 +42,9 @@ impl Provider {
     }
 }
 
+// Clone 供后台记忆抽取复制 run 配置（key 只在内存中传递，不落日志/事件/数据库——
+// 与 Debug/Serialize 的刻意缺失不冲突）。
+#[derive(Clone)]
 pub struct ChatConfig {
     pub api_key: String,
     pub base_url: String,
@@ -57,6 +60,9 @@ pub struct ChatConfig {
     /// 前端模型能力表解析出的视觉支持——后端无模型目录，图像注入
     /// （read_file 工具结果）依此门控；非视觉模型走元数据降级。
     pub vision_capable: bool,
+    /// 项目记忆开关（设置页「工作区记忆」，随 run 下发）：启用且有工作区时
+    /// 注入 MEMORY.md 索引、追加记忆工具，并在成功轮次后调度后台抽取。
+    pub memory_enabled: bool,
 }
 
 /// Loopback hosts may keep plaintext HTTP (local Ollama and proxies).
@@ -621,6 +627,7 @@ mod tests {
             context_window: None,
             session: None,
         vision_capable: false,
+        memory_enabled: false,
         };
         assert_eq!(
             config.validate().unwrap().as_str(),
@@ -654,6 +661,7 @@ mod tests {
             context_window: None,
             session: session.map(str::to_string),
             vision_capable: false,
+            memory_enabled: false,
         }
     }
 

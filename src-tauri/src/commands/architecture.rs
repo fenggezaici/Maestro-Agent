@@ -33,7 +33,23 @@ pub async fn get_architecture_graph(
             .unwrap_or(GraphScope::Project),
         raw => GraphScope::parse(raw)?,
     };
-    crate::services::architecture::view_for(resolved, &maestro, trusted.as_deref())
+    let mut view = crate::services::architecture::view_for(resolved, &maestro, trusted.as_deref())?;
+    view.paused = kernel.architecture_paused();
+    Ok(view)
+}
+
+/// 规则暂停开关（运行态、不持久化——重启自动恢复 fail-safe）。暂停后
+/// 批内 gate、`ask_user`/`spawn_subagent` 特殊通道与欠账追问全部短路，
+/// 契约 brief 也不再注入。沙盘工具栏的「暂停规则」走这里。
+#[tauri::command]
+pub async fn set_architecture_paused(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    paused: bool,
+) -> AppResult<()> {
+    require_main(&window)?;
+    kernel.set_architecture_paused(paused);
+    Ok(())
 }
 
 /// 保存规则图：先过结构+DAG 校验再落盘；空画布删除该作用域规则并回退。

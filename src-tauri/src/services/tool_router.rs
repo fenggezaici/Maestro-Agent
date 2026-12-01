@@ -144,6 +144,10 @@ pub struct ToolRouter {
     vision: Mutex<bool>,
     database: Arc<Database>,
     architecture: Mutex<ArchitectureState>,
+    /// 规则暂停（运行态、不持久化——重启自动恢复 fail-safe）：true 时
+    /// `has_architecture_rules` 一律 false，gate/特殊通道/欠账追问全链路
+    /// 短路，契约 brief 也不注入。
+    architecture_paused: std::sync::atomic::AtomicBool,
     /// Canonical path → fingerprint the agent last observed via `read_file`
     /// (or produced via a successful write). Write tools refuse a file that
     /// was never read or changed since — the ZCode read-before-write rule.
@@ -172,6 +176,7 @@ impl ToolRouter {
             vision: Mutex::new(false),
             database,
             architecture: Mutex::new(ArchitectureState::default()),
+            architecture_paused: std::sync::atomic::AtomicBool::new(false),
             file_stamps: Mutex::new(HashMap::new()),
             background: Mutex::new(HashMap::new()),
             bg_seq: std::sync::atomic::AtomicU64::new(0),
@@ -350,9 +355,23 @@ impl ToolRouter {
     }
 
     /// 存在生效规则或规则文件损坏（损坏也要拦副作用工具）。
+    /// 暂停态下一律 false——三条求值入口（批内 gate/特殊通道/欠账追问）
+    /// 都经此早退，无需逐点旁路。
     pub async fn has_architecture_rules(&self) -> bool {
+        if self.architecture_paused.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
         let state = self.architecture.lock().await;
         state.graph.is_some() || state.error.is_some()
+    }
+
+    pub fn set_architecture_paused(&self, paused: bool) {
+        self.architecture_paused
+            .store(paused, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn architecture_paused(&self) -> bool {
+        self.architecture_paused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 扩展世界快照：求值时刻的已安装 Skill、已配置/运行中 MCP、插件清单。
@@ -725,6 +744,11 @@ impl ToolRouter {
     }
 
     /// Whether a namespaced MCP tool declared `readOnlyHint`.
+    /// 全局 `~/.maestro` 根（skills/plugins/memory 等用户数据目录的公共父级）。
+    pub fn maestro_dir(&self) -> &Path {
+        self.extensions.maestro_dir()
+    }
+
     pub async fn mcp_tool_is_read_only(&self, tool: &str) -> bool {
         self.extensions.mcp.tool_is_read_only(tool).await
     }
@@ -1058,6 +1082,66 @@ impl ToolRouter {
         visible
     }
 
+    /// 项目记忆工具（save/forget/read/list_memory）——独立于内建工具表，
+    /// 仅主循环在记忆启用且有工作区时追加；子智能体永不获得（跨会话记忆
+    /// 是主会话专属能力）。模式可见性复用同一 gate：写工具在 Plan 下剥离。
+    pub async fn memory_tool_specs(&self, mode: Mode) -> Vec<ToolSpec> {
+        let specs = vec![
+            ToolSpec {
+                name: "list_memory".into(),
+                description: "列出当前项目的全部持久记忆条目（只读）：名称、类型、一行描述与更新时间。记忆是跨会话保留的项目级事实，索引已注入系统上下文；需要完整清单时调用。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+            },
+            ToolSpec {
+                name: "read_memory".into(),
+                description: "读取一条持久记忆的正文（只读）。name 为索引行中的记忆名（kebab-case，不含 .md）。当索引中某条记忆与当前任务相关时，先读详情再应用。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "记忆名（kebab-case）" }
+                    },
+                    "required": ["name"]
+                }),
+            },
+            ToolSpec {
+                name: "save_memory".into(),
+                description: "保存或更新一条项目记忆（同名覆盖即更新；写入用户数据目录，不影响工作区）。name 为 1-64 位 kebab-case；type 为 user（用户身份/偏好）、feedback（对工作方式的纠正或确认）、project（代码与 git 看不出的项目目标/约束/进展）、reference（外部资源指针）之一；description 为单行一句话（200 字符内，将出现在索引中）；body 为正文（8KB 内，feedback/project 类建议含 **Why:** 与 **How to apply:**）。不要记录可从代码、git 历史或项目说明文件推导的内容，以及只对当前对话有意义的临时信息。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "1-64 位 kebab-case" },
+                        "type": { "type": "string", "enum": ["user", "feedback", "project", "reference"] },
+                        "description": { "type": "string", "description": "单行索引描述，200 字符内" },
+                        "body": { "type": "string", "description": "记忆正文，8KB 内" }
+                    },
+                    "required": ["name", "type", "description", "body"]
+                }),
+            },
+            ToolSpec {
+                name: "forget_memory".into(),
+                description: "删除一条项目记忆（写入用户数据目录，不影响工作区）。name 为记忆名。用户明确要求忘掉、或确认某条记忆已错误/过时时使用。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "记忆名（kebab-case）" }
+                    },
+                    "required": ["name"]
+                }),
+            },
+        ];
+        let mut visible = Vec::with_capacity(specs.len());
+        for spec in specs {
+            match self.classify(&spec.name).await {
+                Ok(effect) if policy::spec_visible(mode, &spec.name, effect) => visible.push(spec),
+                _ => {}
+            }
+        }
+        visible
+    }
+
     /// 与 `call_target` 相同的目标提取，但不截断——Session 工具历史与架构
     /// 规则匹配需要完整路径/命令文本（120 字符截断会让长路径永远失配）。
     pub fn history_target(tool: &str, arguments_json: &str) -> String {
@@ -1078,6 +1162,8 @@ impl ToolRouter {
                 .map(|url| url.origin().ascii_serialization())
                 .unwrap_or_else(|_| arg("url").unwrap_or("").to_string()),
             "load_skill" => arg("name").unwrap_or("").to_string(),
+            "save_memory" | "forget_memory" | "read_memory" => arg("name").unwrap_or("").to_string(),
+            "list_memory" => String::new(),
             // `type/description`：Requirement 用 path_matches 按类型前缀命中
             // （targetFile=explore 命中 explore/…），描述仅作可读尾注。
             "spawn_subagent" => format!(
@@ -1440,6 +1526,46 @@ impl ToolRouter {
                 plan = Some(steps);
                 (format!("计划已更新：{summary}"), None)
             }
+            "list_memory" => {
+                let root = workspace_root.ok_or_else(|| NO_WORKSPACE.to_string())?;
+                let dir = crate::adapters::memory::project_memory_dir(self.extensions.maestro_dir(), root);
+                let files = crate::adapters::memory::list_entries(&dir);
+                if files.is_empty() {
+                    ("当前项目还没有任何记忆。".to_string(), None)
+                } else {
+                    (files, None)
+                }
+            }
+            "read_memory" => {
+                let root = workspace_root.ok_or_else(|| NO_WORKSPACE.to_string())?;
+                let dir = crate::adapters::memory::project_memory_dir(self.extensions.maestro_dir(), root);
+                (crate::adapters::memory::read(&dir, arg("name", tool)?)?, None)
+            }
+            "save_memory" => {
+                let root = workspace_root.ok_or_else(|| NO_WORKSPACE.to_string())?;
+                let dir = crate::adapters::memory::ensure_project_dir(self.extensions.maestro_dir(), root)?;
+                let memory_type = crate::domain::MemoryType::parse(arg("type", tool)?)
+                    .ok_or("type 必须为 user/feedback/project/reference 之一")?;
+                let entry = crate::domain::MemoryEntry {
+                    name: arg("name", tool)?.to_string(),
+                    memory_type,
+                    description: arg("description", tool)?.to_string(),
+                    body: arg("body", tool)?.to_string(),
+                };
+                let name = entry.name.clone();
+                crate::adapters::memory::save(&dir, &entry)?;
+                (format!("记忆已保存：{name}（索引已更新，新会话生效；本会话下一轮起可见）"), None)
+            }
+            "forget_memory" => {
+                let root = workspace_root.ok_or_else(|| NO_WORKSPACE.to_string())?;
+                let dir = crate::adapters::memory::project_memory_dir(self.extensions.maestro_dir(), root);
+                let name = arg("name", tool)?;
+                if crate::adapters::memory::forget(&dir, name)? {
+                    (format!("记忆已删除：{name}"), None)
+                } else {
+                    (format!("记忆 {name} 本就不存在（索引已重建）"), None)
+                }
+            }
             "read_session" => (
                 serde_json::to_string(&self.database.session_detail(session_id).await?)
                     .map_err(|error| error.to_string())?,
@@ -1464,6 +1590,10 @@ impl ToolRouter {
     pub async fn architecture_brief(&self, workspace_root: Option<&Path>) -> String {
         const MAX_INJECTED_SKILLS: usize = 8;
         const MAX_BRIEF_BYTES: usize = 32 * 1024;
+        // 暂停态契约不注入——模型不知道规则存在，与求值旁路一致。
+        if self.architecture_paused() {
+            return String::new();
+        }
         let (graph, error) = {
             let state = self.architecture.lock().await;
             (state.graph.clone(), state.error.clone())
@@ -1711,8 +1841,15 @@ impl ToolRouter {
             if ctx.is_empty() {
                 continue;
             }
+            // 义务窗口随节点 data.scope：session=本会话派过一次即可，
+            // run/缺省=每个 run 都要重新派发。
+            let window = if node.data.scope == Some(crate::domain::SatisfyScope::Session) {
+                "本会话"
+            } else {
+                "本 run"
+            };
             lines.push(format!(
-                "- 派发义务：{ctx}前，本对话必须已真实 spawn_subagent(type={name}) 派发{label}，否则调用会被拦截。"
+                "- 派发义务：{ctx}前，{window}必须已真实 spawn_subagent(type={name}) 派发{label}，否则调用会被拦截。"
             ));
         }
         if required_extensions(&graph).is_empty() {

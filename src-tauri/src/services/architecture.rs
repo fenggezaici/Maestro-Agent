@@ -48,6 +48,8 @@ pub struct ArchitectureGraphView {
     /// 与当前查看作用域**合并生效**的另一作用域（其规则文件存在时为其名）。
     /// 运行时两图合并求值——本字段仅用于 UI 提示「此图会与另一份规则合并」。
     pub merged_with: Option<String>,
+    /// 规则暂停开关的运行态（命令层填）——暂停时全部求值入口短路。
+    pub paused: bool,
     pub path: Option<String>,
     pub graph: Option<ArchitectureGraph>,
     /// 文件存在但解析/校验失败；保存端不会出现，运行端按「解析失败」处理。
@@ -131,6 +133,7 @@ pub fn view_for(
                 },
                 effective_scope,
                 merged_with,
+                paused: false,
                 path: Some(path.to_string_lossy().into_owned()),
                 graph,
                 error,
@@ -141,6 +144,7 @@ pub fn view_for(
             resolved_scope: None,
             effective_scope,
             merged_with,
+            paused: false,
             path: None,
             graph: None,
             error: Some(reason),

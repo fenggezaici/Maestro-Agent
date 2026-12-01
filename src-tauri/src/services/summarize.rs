@@ -39,6 +39,7 @@ pub async fn summarize_with_model(
         context_window: None,
         session: config.session.clone(),
         vision_capable: false,
+        memory_enabled: false,
     };
     let messages = vec![
         ChatMessage::text(

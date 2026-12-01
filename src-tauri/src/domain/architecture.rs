@@ -1332,10 +1332,13 @@ impl<'a> Eval<'a> {
                     // 纯 extension 入边 = 纯授权：求值透明，不拦截、不产生 trace 步骤。
                     None => (false, false, None, trace),
                     Some((name, label)) => {
-                        // 义务窗口 = run 级；本调用本身就是满足义务的派发时
-                        // 视为已满足（any/prompt 触发链不自锁 spawn 调用本身）。
+                        // 义务窗口默认 run 级；节点显式 scope=session 时本
+                        // 会话派过一次即放行（重型调研义务不被轻量任务反复触发）。
+                        // 本调用本身就是满足义务的派发时视为已满足（any/prompt
+                        // 触发链不自锁 spawn 调用本身）。
+                        let run_window = node.data.scope != Some(SatisfyScope::Session);
                         let spawned = self.history_has(
-                            (0, true),
+                            (0, run_window),
                             |tool| tool == "spawn_subagent",
                             |target| path_matches(&name, target),
                         ) || (self.call.tool == "spawn_subagent"
@@ -3462,6 +3465,30 @@ mod tests {
         assert!(evaluate(&g, &write_call("src/a.ts", "x"), &stale, 1, &snap, "").blocked);
         // 不命中触发链的调用不受影响
         assert!(!evaluate(&g, &write_call("docs/a.md", "x"), &[], 1, &snap, "").blocked);
+    }
+
+    #[test]
+    fn dispatch_obligation_session_scope_reuses_prior_run_spawn() {
+        // 节点显式 scope=session：本 session 派过一次即放行——重型调研义务
+        // 不被后续轻量任务 run 反复触发。
+        let g = graph_with_squads(
+            vec![
+                node("t", "trigger", json!({"action":"plan"})),
+                { let mut v = squad_node("sq", "team"); v["data"]["scope"] = json!("session"); v },
+            ],
+            vec![edge("e1", "t", "sq", Some("out"))],
+            json!({ "team": squad_json(vec![member_node("m", "explore", true)], vec![]) }),
+        );
+        validate_graph(&g).unwrap();
+        let snap = snapshot();
+        let ask = PendingCall { tool: "ask_user".into(), target: String::new(), content: None };
+        // 本会话从未派发 → 拦。
+        assert!(evaluate(&g, &ask, &[], 1, &snap, "").blocked);
+        // 旧 run 的派发记录在 session 窗口下仍算数 → 放行。
+        let spawned = [history("spawn_subagent", "team/调研", 9)];
+        let ok = evaluate(&g, &ask, &spawned, 1, &snap, "");
+        assert!(ok.matched && !ok.blocked);
+        // 缺省 run 窗口的对偶已在上例断言（stale 拦截）。
     }
 
     #[test]

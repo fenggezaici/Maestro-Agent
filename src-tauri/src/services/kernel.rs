@@ -211,6 +211,8 @@ pub struct Kernel {
     connector_backoff: StdMutex<HashMap<i64, i64>>,
     outline_document_cache: StdMutex<HashMap<(i64, String), (i64, crate::domain::OutlineDocument)>>,
     connector_failures: StdMutex<HashMap<i64, u32>>,
+    /// 后台记忆抽取调度器：一次一个 + 最新合并 + 连续失败熔断（进程级）。
+    memory_extraction: Arc<crate::services::memory_extraction::SharedExtractionState>,
 }
 
 impl Kernel {
@@ -251,6 +253,7 @@ impl Kernel {
             connector_backoff: StdMutex::new(HashMap::new()),
             outline_document_cache: StdMutex::new(HashMap::new()),
             connector_failures: StdMutex::new(HashMap::new()),
+            memory_extraction: Arc::new(StdMutex::new(crate::services::memory_extraction::ExtractionState::default())),
         });
         let _ = kernel.self_ref.set(Arc::downgrade(&kernel));
         // 全局架构规则不依赖工作区，启动即装载（项目规则随 set_workspace_root 生效）。
@@ -1160,6 +1163,16 @@ impl Kernel {
         self.router.tool_specs(mode, root).await
     }
 
+    /// 项目记忆工具表（仅主循环在记忆启用且有工作区时追加；子智能体不加）。
+    pub(crate) async fn memory_tools(&self, mode: Mode) -> Vec<ToolSpec> {
+        self.router.memory_tool_specs(mode).await
+    }
+
+    /// 全局 `~/.maestro` 根——记忆目录解析（`memory/projects/<slug>-<hash>`）用。
+    pub(crate) fn maestro_dir(&self) -> std::path::PathBuf {
+        self.router.maestro_dir().to_path_buf()
+    }
+
     /// The tool's resolved effect (MCP tools consult the server readOnlyHint).
     /// Subagent tool lists filter to `ReadOnly` so children never see
     /// approvable side-effect tools like Plan-mode `run_command`.
@@ -2042,6 +2055,16 @@ impl Kernel {
         self.router.architecture_brief(run_root).await
     }
 
+    /// 规则暂停（运行态、不持久化——重启自动恢复）：暂停后
+    /// `has_architecture_rules` 恒 false，三条求值入口与契约注入全短路。
+    pub fn set_architecture_paused(&self, paused: bool) {
+        self.router.set_architecture_paused(paused);
+    }
+
+    pub fn architecture_paused(&self) -> bool {
+        self.router.architecture_paused()
+    }
+
     /// 沙盘装配：该类型子智能体经 Extension → Subagent 绑定获得的扩展授权。
     pub async fn subagent_grants(
         &self,
@@ -2617,7 +2640,24 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 return Err("Application is shutting down or storage is unavailable".into());
             }
         }
+        // 记忆归属项目生命周期：先取路径（删除后即不可查），DB 删除成功后
+        // 连带清理记忆目录——清理失败不回滚项目删除（best effort）。
+        let project_path = self
+            .database
+            .list_projects()
+            .await
+            .ok()
+            .and_then(|projects| projects.into_iter().find(|project| project.id == project_id))
+            .and_then(|project| project.path);
         self.database.delete_project(project_id).await?;
+        if let Some(path) = project_path {
+            if !path.trim().is_empty() {
+                let _ = crate::adapters::memory::remove_project(
+                    &self.maestro_dir(),
+                    std::path::Path::new(&path),
+                );
+            }
+        }
         self.emit_locked(&mut *self.state.lock().await, EventData::SessionsChanged);
         Ok(())
     }
@@ -2728,6 +2768,23 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             .database
             .record_anomaly(run_id, "turn_empty".into(), detail)
             .await;
+    }
+
+    /// 后台记忆抽取审计（action=memory_extraction）：失败与写入都只对
+    /// 事后排查可见，绝不打断用户。
+    pub(crate) async fn audit_memory_extraction(&self, run_id: i64, detail: String) {
+        let _ = self
+            .database
+            .record_anomaly(run_id, "memory_extraction".into(), detail)
+            .await;
+    }
+
+    /// 调度一次后台记忆抽取（成功收尾的非 Plan 轮次）；调度器自持合并与熔断。
+    pub(crate) fn schedule_memory_extraction(
+        self: &Arc<Self>,
+        job: crate::services::memory_extraction::ExtractionJob,
+    ) {
+        crate::services::memory_extraction::schedule(self, &self.memory_extraction, job);
     }
 
     pub(crate) async fn token(&self, run_id: i64, token: String) {
@@ -3820,6 +3877,7 @@ mod tests {
             context_window: None,
             session: None,
             vision_capable: true,
+            memory_enabled: false,
         }
     }
 
@@ -3911,6 +3969,24 @@ mod tests {
             kernel.list_runs().await.unwrap()[0].status,
             RunStatus::Cancelled
         );
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_tools_strip_writes_in_plan_and_expose_all_in_code() {
+        let (kernel, _) = test_kernel().await;
+        let plan_specs = kernel.memory_tools(Mode::Plan).await;
+        let plan: Vec<_> = plan_specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert!(plan.contains(&"list_memory"));
+        assert!(plan.contains(&"read_memory"));
+        // 写工具在 Plan 下物理剥离——不是审批拦截，而是模型根本看不到。
+        assert!(!plan.contains(&"save_memory"));
+        assert!(!plan.contains(&"forget_memory"));
+        let code_specs = kernel.memory_tools(Mode::Code).await;
+        let code: Vec<_> = code_specs.iter().map(|spec| spec.name.as_str()).collect();
+        for name in ["list_memory", "read_memory", "save_memory", "forget_memory"] {
+            assert!(code.contains(&name), "Code 模式缺少 {name}");
+        }
         kernel.shutdown().await.unwrap();
     }
 
