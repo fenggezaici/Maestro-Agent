@@ -368,6 +368,11 @@
   transition: color var(--duration-fast), border-color var(--duration-fast);
 }
 .toolbar-btn:hover { color: var(--color-foreground); border-color: var(--color-foreground-subtlest); }
+/* 规则暂停态——琥珀色描边/文字提示「全部规则已旁路」。 */
+.toolbar-btn-warn {
+  color: var(--color-warning, #d97706);
+  border-color: var(--color-warning, #d97706);
+}
 .toolbar-btn.primary {
   color: var(--color-primary-foreground);
   background: var(--color-primary);

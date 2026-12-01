@@ -5,6 +5,7 @@ export interface UiPreferences {
   theme: 'dark' | 'light' | 'system'; editorFont: string; editorFontSize: number;
   fontScale: '100' | '125' | '150';
   reasoningDisplay: 'collapsed' | 'summary' | 'hidden';
+  memoryEnabled: boolean;
   contextWindow: 8192 | 32768 | 128000; temperature: number;
   provider: 'openai' | 'deepseek' | 'anthropic' | 'ollama'; previewModel: string;
   shortcuts: Record<ShortcutAction, string>;
@@ -17,7 +18,7 @@ export const shortcutLabels: Record<ShortcutAction, string> = {
   settings: '打开设置', activity: '打开活动', extensions: '打开扩展', review: '切换右侧面板', search: '命令面板', sidebar: '切换左侧面板',
 };
 export const defaultUiPreferences: UiPreferences = {
-  language: 'zh-CN', startupView: 'agents', theme: 'dark', editorFont: 'Cascadia Code', editorFontSize: 12, fontScale: '100', reasoningDisplay: 'collapsed',
+  language: 'zh-CN', startupView: 'agents', theme: 'dark', editorFont: 'Cascadia Code', editorFontSize: 12, fontScale: '100', reasoningDisplay: 'collapsed', memoryEnabled: true,
   contextWindow: 8192, temperature: 0.7, provider: 'openai', previewModel: 'deepseek-chat', shortcuts: defaultShortcuts,
 };
 
@@ -48,6 +49,7 @@ export function readUiPreferences(source: 'live' | 'preview'): UiPreferences {
     if (Number.isInteger(value.editorFontSize) && value.editorFontSize >= 10 && value.editorFontSize <= 20) result.editorFontSize = value.editorFontSize;
     if (['100', '125', '150'].includes(value.fontScale)) result.fontScale = value.fontScale;
     if (['collapsed', 'summary', 'hidden'].includes(value.reasoningDisplay)) result.reasoningDisplay = value.reasoningDisplay;
+    if (typeof value.memoryEnabled === 'boolean') result.memoryEnabled = value.memoryEnabled;
     if ([8192, 32768, 128000].includes(value.contextWindow)) result.contextWindow = value.contextWindow;
     if (Number.isFinite(value.temperature) && value.temperature >= 0 && value.temperature <= 2) result.temperature = value.temperature;
     if (['openai', 'deepseek', 'anthropic', 'ollama'].includes(value.provider)) result.provider = value.provider;
@@ -163,6 +165,6 @@ const enDashboard: typeof zhDashboard = {
 
 export function labels(language: UiPreferences['language']) {
   return language === 'zh-CN'
-    ? { agents: '会话', automations: '自动任务', apps: '应用', extensions: '扩展', sandbox: '架构沙盘', settings: '设置', general: '常规', appearance: '外观', models: '模型', shortcuts: '快捷键', subagents: '子智能体', agentSession: '智能体会话', workspace: '工作区', newAgent: '新会话', workspaceOverview: '工作区概览', backToChat: '返回对话', activityDashboard: '活动面板', workspaceInsights: '工作区洞察', proposedPlan: '建议计划', workspaceFiles: '工作区文件', localReadOnly: '本地 / 只读', noWorkspace: '未选择工作区', contextUsed: '上下文已用', workspaceCapabilities: '工作区能力', virtual: '虚拟', ...zhDashboard }
-    : { agents: 'Agents', automations: 'Automations', apps: 'Apps', extensions: 'Extensions', sandbox: 'Architecture Sandbox', settings: 'Settings', general: 'General', appearance: 'Appearance', models: 'Models', shortcuts: 'Shortcuts', subagents: 'Subagents', agentSession: 'AGENT SESSION', workspace: 'WORKSPACE', newAgent: 'New agent', workspaceOverview: 'Workspace overview', backToChat: 'Back to Chat', activityDashboard: 'Activity Dashboard', workspaceInsights: 'WORKSPACE INSIGHTS', proposedPlan: 'PROPOSED PLAN', workspaceFiles: 'WORKSPACE FILES', localReadOnly: 'local / read only', noWorkspace: 'no workspace', contextUsed: 'context used', workspaceCapabilities: 'WORKSPACE CAPABILITIES', virtual: 'Virtual', ...enDashboard };
+    ? { agents: '会话', automations: '自动任务', apps: '应用', extensions: '扩展', sandbox: '架构沙盘', settings: '设置', general: '常规', appearance: '外观', models: '模型', shortcuts: '快捷键', subagents: '子智能体', memory: '记忆', agentSession: '智能体会话', workspace: '工作区', newAgent: '新会话', workspaceOverview: '工作区概览', backToChat: '返回对话', activityDashboard: '活动面板', workspaceInsights: '工作区洞察', proposedPlan: '建议计划', workspaceFiles: '工作区文件', localReadOnly: '本地 / 只读', noWorkspace: '未选择工作区', contextUsed: '上下文已用', workspaceCapabilities: '工作区能力', virtual: '虚拟', ...zhDashboard }
+    : { agents: 'Agents', automations: 'Automations', apps: 'Apps', extensions: 'Extensions', sandbox: 'Architecture Sandbox', settings: 'Settings', general: 'General', appearance: 'Appearance', models: 'Models', shortcuts: 'Shortcuts', subagents: 'Subagents', memory: 'Memory', agentSession: 'AGENT SESSION', workspace: 'WORKSPACE', newAgent: 'New agent', workspaceOverview: 'Workspace overview', backToChat: 'Back to Chat', activityDashboard: 'Activity Dashboard', workspaceInsights: 'WORKSPACE INSIGHTS', proposedPlan: 'PROPOSED PLAN', workspaceFiles: 'WORKSPACE FILES', localReadOnly: 'local / read only', noWorkspace: 'no workspace', contextUsed: 'context used', workspaceCapabilities: 'WORKSPACE CAPABILITIES', virtual: 'Virtual', ...enDashboard };
 }

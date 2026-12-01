@@ -125,7 +125,7 @@ describe('desktop IPC interface', () => {
     await ready();
     fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'a request' } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
-    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('stream_chat', { session_id: 1, messages: [{ role: 'user', content: 'a request' }], base_url: 'http://localhost:1234/v1', model: 'test-model', vision_capable: false }));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('stream_chat', { session_id: 1, messages: [{ role: 'user', content: 'a request' }], base_url: 'http://localhost:1234/v1', model: 'test-model', vision_capable: false, memory_enabled: true }));
     await waitFor(() => expect(screen.getByRole('button', { name: '停止生成' })).toBeEnabled());
     expect(screen.getByLabelText('发送消息')).not.toBeDisabled();
     fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'queued draft' } });
@@ -354,7 +354,7 @@ describe('desktop IPC interface', () => {
     localStorage.setItem('maestro.llm.models.openai', JSON.stringify([{ id: 'configured-model', enabled: true }]));
     fireEvent.click(screen.getByRole('button', { name: '设置' }));
     const nav = screen.getByRole('navigation', { name: '设置分类' });
-    expect(within(nav).getAllByRole('button').map((button) => button.textContent)).toEqual(['常规', '外观', '模型', '子智能体', '快捷键']);
+    expect(within(nav).getAllByRole('button').map((button) => button.textContent)).toEqual(['常规', '外观', '模型', '子智能体', '记忆', '快捷键']);
     fireEvent.click(screen.getByRole('button', { name: '外观' }));
     expect(screen.queryByText('Temperature')).not.toBeInTheDocument();
     expect(screen.getByText(/默认 100%/)).toBeInTheDocument();

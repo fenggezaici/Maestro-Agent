@@ -1426,3 +1426,17 @@ body[data-scroll-locked] { padding-right: 0 !important; }
 .apps-launcher-connect:hover { background: #ffffff12; }
 [data-theme="light"] .apps-launcher-connect { border-top-color: #00000010; color: #444; }
 [data-theme="light"] .apps-launcher-connect:hover { background: #ece9f2; }
+
+/* 记忆查看器（设置-记忆分区）：工具条 + 文件列表 + 行内只读预览 */
+.memory-viewer { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; }
+.memory-toolbar { display: flex; align-items: center; gap: 10px; }
+.memory-toolbar > :first-child { max-width: 220px; }
+.memory-search { flex: 1; padding: 8px 10px; }
+.memory-file-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow-y: auto; }
+.memory-file-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border-radius: 6px; color: #bdbdbd; font-size: 11px; text-align: left; }
+.memory-file-item:hover { background: #232323; }
+.memory-file-item[aria-current="true"] { background: #2d2d2d; color: #e5e5e5; }
+.memory-file-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory-file-type { font-size: 9px; color: #737373; border: 1px solid #3a3a3a; border-radius: 4px; padding: 1px 5px; }
+.memory-empty-hint { color: #737373; font-size: 11px; }
+.memory-file-content { background: #1a1a1a; border-radius: 8px; padding: 12px; max-height: 260px; overflow: auto; font-size: 11px; line-height: 1.6; color: #bfbfbf; white-space: pre-wrap; word-break: break-word; }

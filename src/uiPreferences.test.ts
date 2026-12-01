@@ -37,3 +37,11 @@ it('only simulates allowed extension transitions and keeps unavailable entries d
   expect(enabled.find((item) => item.id === 'tests')?.enabled).toBe(true);
   expect(changeMockExtension(enabled, 'tests', 'remove').find((item) => item.id === 'tests')).toMatchObject({ status: 'available', enabled: false });
 });
+
+it('validates memoryEnabled strictly and defaults it on', () => {
+  expect(readUiPreferences('live').memoryEnabled).toBe(true);
+  saveUiPreferences('live', { ...structuredClone(defaultUiPreferences), memoryEnabled: false });
+  expect(readUiPreferences('live').memoryEnabled).toBe(false);
+  localStorage.setItem('maestro.ui.v1.live', JSON.stringify({ memoryEnabled: 'yes' }));
+  expect(readUiPreferences('live').memoryEnabled).toBe(true);
+});

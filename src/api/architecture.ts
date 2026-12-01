@@ -96,6 +96,8 @@ export interface ArchitectureGraphView {
   effectiveScope: 'project' | 'global' | null;
   /** 与当前作用域合并生效的另一作用域（其规则文件存在时为其名）。 */
   mergedWith: 'project' | 'global' | null;
+  /** 规则暂停运行态——暂停时求值全短路（重启自动恢复）。 */
+  paused: boolean;
   path: string | null;
   graph: ArchitectureGraph | null;
   error: string | null;
@@ -114,4 +116,5 @@ export const architectureApi = {
     invoke<ArchitectureGraphView>('get_architecture_graph', { scope }),
   save: (graph: ArchitectureGraph, scope: 'project' | 'global') =>
     invoke<GraphSaveResult>('save_architecture_graph', { scope, graph }),
+  setPaused: (paused: boolean) => invoke<void>('set_architecture_paused', { paused }),
 };

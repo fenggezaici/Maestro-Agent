@@ -18,7 +18,7 @@
 
 | 能力 | 要点 |
 | --- | --- |
-| **架构沙盘（规则编排）** | React Flow 节点图取代 YAML/静态门禁：Trigger（modify/read/command/plan/any）→ Requirement/Restriction/扩展节点（Skill·MCP·插件，必选项要求真实调用）→ Action（Block/Warn/Remind + 自定义拦截语）。事前拦截、事后验收欠账（还清前其他实质操作被拦、Run 结束被追问）、多路 fail 汇入同一 Action 时逐条列出全部未满足项（merge 语义）。DAG 校验、项目+全局规则**双图合并生效**（同 id/同名军团项目覆盖全局，非整文件遮蔽）、`architecture_trace` 实时节点高亮；提示语留空自动按上游关卡派生、支持 `{call}`/`{target}` 占位符。`trigger/requirement|restriction --out/pass--> 子智能体/军团` 声明**派发义务**——命中触发链时本 run 必须已真实 `spawn_subagent(type=名)`（spawn 自身满足不互锁）；`ask_user`/`spawn_subagent` 特殊通道同样过求值 |
+| **架构沙盘（规则编排）** | React Flow 节点图取代 YAML/静态门禁：Trigger（modify/read/command/plan/any）→ Requirement/Restriction/扩展节点（Skill·MCP·插件，必选项要求真实调用）→ Action（Block/Warn/Remind + 自定义拦截语）。事前拦截、事后验收欠账（还清前其他实质操作被拦、Run 结束被追问）、多路 fail 汇入同一 Action 时逐条列出全部未满足项（merge 语义）。DAG 校验、项目+全局规则**双图合并生效**（同 id/同名军团项目覆盖全局，非整文件遮蔽）、`architecture_trace` 实时节点高亮；提示语留空自动按上游关卡派生、支持 `{call}`/`{target}` 占位符。`trigger/requirement|restriction --out/pass--> 子智能体/军团` 声明**派发义务**——命中触发链时须已真实 `spawn_subagent(type=名)`（spawn 自身满足不互锁），义务满足窗口可选 `run`（每 run 重派）/`session`（本会话一次即可）；`ask_user`/`spawn_subagent` 特殊通道同样过求值。工具栏 ⏸ **规则暂停**：运行态旁路全部求值与契约注入（不持久化、重启自动恢复），meta 行显示「⏸ 规则已暂停」徽标 |
 | **子智能体装配** | 扩展节点 →「通过」出口 → 🤖 子智能体节点：声明 `spawn_subagent(type=…)` 时子循环获得的能力。必选绑定在子循环内强制真实调用（Skill 正文预注入 ≠ 已调用），未调完不能收尾，耗尽标注「装配违例」回父模型；可选只注入建议 |
 | **智能体军团（子沙盘）** | 🏰 军团节点双击进入内部子沙盘（Houdini subnet）：成员「派发」出口连成「指挥→成员」树，扩展「装配」出口给单个成员授权。`spawn_subagent(type=军团名)` 两态展开——有指挥=指挥嵌套派发（必选成员未派被追问，耗尽标注「编排违例」），无指挥=全员并行合并结果；主图扩展连军团=全员共享授权，扩展「装配」连指挥则仅指挥生效。**新拖入军团自带骨架**（general 指挥→必选 explore 成员），预置「示例：调研军团」模板可一键生成可跑子图；成员不可再派军团 |
 | **Provider 聊天** | OpenAI 兼容/Anthropic SSE 统一适配；reasoning/content Rust 侧分类，经单一 `kernel-event` 通道下发（32ms 窗口合并同 key token，前端再按 40ms tick 合并调度——流式高峰期不饿死 invoke 与懒加载） |
@@ -31,6 +31,8 @@
 | **Activity 仪表盘** | 本地时区日切用量热力图 + 模型维度用量/趋势（Anthropic cache token 计入），项目作用域切换（含「无项目」视图），7/30 天窗口 |
 | **会话与项目** | SQLite 持久化（专用 OS 线程 + 有界 mpsc，audit 已建索引）；多项目分组、归档/删除级联、异常中断恢复 |
 | **变更卡 / 撤销** | 轮级变更卡（summary 先行、明细含多次写入的累计净差），preview(safe/unsafe) → apply 只回退安全文件 |
+| **项目记忆** | 跨会话持久记忆（设置 → 记忆开启）：`~/.maestro/memory/projects/<slug>-<hash>/` 一文件一事实（user/feedback/project/reference 四类）+ `MEMORY.md` 索引由 Rust 重建自愈；`list_memory`/`read_memory` 只读 Plan 合法，`save_memory`/`forget_memory` 在 Plan 物理剥离；kebab-case 名参数化杜绝目录逃逸。成功非 Plan 轮次后后台**自动抽取**（本轮已自行写记忆则跳过；单并发+合并+三连失败熔断）；设置页含开关、工作区选择器、可搜索文件列表与行内只读预览，删除项目连带清理记忆目录 |
+| **上下文装配** | 系统提示词分 stable/dynamic 两层：stable 段 = 身份+安全条款、模式政策、行为规范（查证不臆造/危险动作先确认/如实汇报/专用工具优先）、语气（默认中文、`path:line` 引用）；dynamic 段每轮重建——`# 项目指令`读工作区 `AGENT.md`→`AGENTS.md`→`CLAUDE.md` 首个命中（OVERRIDE 声明），`# 环境`快照工作区/平台/真实 shell/模型/日期/git 分支+未提交数（失败静默省略） |
 | **IDE 工作台** | 三栏可拖拽（rAF + CSS 变量），左侧会话面板可折叠——brand 行按钮/`Ctrl/Cmd+B`/命令面板三通道，折叠为 44px 图标轨道——六个核心导航项（会话/自动任务/应用/扩展/架构沙盘/活动）+ 设置常驻可点，会话图标点击连带展开、应用保留弹层启动器，显隐跨重启记忆、拖宽记忆互不影响；右侧 文件/变更/任务/子智能体/浏览器/Git 可开合 Tab；`Ctrl/Cmd+K` 命令面板；Explorer Shiki 预览（只读限界 + in-flight 去重）。浏览器 Tab 整幅 iframe 预览 dev server（URL 按项目持久化；元素选取/截图回灌属 P2） |
 | **Git 只读感知** | git CLI porcelain v2 机器解析（非 repo 结构化占位、git 缺失可区分；cwd 后端解析无注入面）；面板四来源——未暂存/已暂存/与上游分支对比/commit 历史（refs 徽章+详情+逐文件 diff+分页），diff 懒加载展开、512KB 截断与二进制检测；分支徽章（ahead/behind）进文件面板头部、点击直达；与文件树共用 workspaceTick 节拍自动刷新。写操作（commit/push）明确不做——变更管理走快照制变更卡双轨 |
 | **应用连接器（Trello）** | 「应用」工作区连接外部 SaaS 只读同步：Trello API Key/Token 先在后端验证再以 DPAPI 保护存储（明文不入库/日志/前端）；看板多选（≤10）按 15–300s（默认 30s）轮询增量拉取列表/卡片/评论/附件/徽标入本地 SQLite，连接可停用/删除、支持手动立即同步；卡片只读浏览含描述/标签/到期/评论/附件/清单徽标——不会在 Trello 创建或修改任何内容 |

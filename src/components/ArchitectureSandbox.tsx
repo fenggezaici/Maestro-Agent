@@ -12,7 +12,7 @@ import {
 import '@xyflow/react/dist/style.css';
 import {
   ArrowLeft, BookOpenCheck, Bot, ChevronDown, CircleAlert, FileCode2, Flag,
-  Layers, ListChecks, ListTree, Network, Plus, Puzzle, Save, ShieldAlert, Sparkles, WandSparkles,
+  Layers, ListChecks, ListTree, Network, Pause, Play, Plus, Puzzle, Save, ShieldAlert, Sparkles, WandSparkles,
 } from 'lucide-react';
 import { architectureApi, type ArchitectureGraph, type ExtensionData, type ExtensionKind, type GateMode, type GateTiming, type GraphNodeData, type SatisfyScope, type TriggerAction } from '../api/architecture';
 import { listAgentsApi, type AgentDefinition } from '../api/agents';
@@ -568,6 +568,13 @@ const PropertyPanel = memo(function PropertyPanel({ node, known, effectiveAfter,
                 placeholder={`先派生子智能体 ${String(data.agent ?? '') || '…'} 完成调研，再继续当前操作`}
                 onChange={(e) => set({ message: e.target.value || undefined })} />
             </Field>
+            <Field label="义务满足窗口">
+              <Choice label="义务满足窗口" value={String(data.scope ?? 'run')} onChange={(v) => set({ scope: v as SatisfyScope })}
+                options={[
+                  { value: 'run', label: '每 run（每个新任务都需重新派发）' },
+                  { value: 'session', label: '每会话（本会话派发一次即可）' },
+                ]} />
+            </Field>
           </div>
         )}
       </>}
@@ -615,6 +622,13 @@ const PropertyPanel = memo(function PropertyPanel({ node, known, effectiveAfter,
               <input className="prop-input" value={String(data.message ?? '')}
                 placeholder={`先派发军团 ${String(data.squad ?? '') || '…'} 完成调研，再继续当前操作`}
                 onChange={(e) => set({ message: e.target.value || undefined })} />
+            </Field>
+            <Field label="义务满足窗口">
+              <Choice label="义务满足窗口" value={String(data.scope ?? 'run')} onChange={(v) => set({ scope: v as SatisfyScope })}
+                options={[
+                  { value: 'run', label: '每 run（每个新任务都需重新派发）' },
+                  { value: 'session', label: '每会话（本会话派发一次即可）' },
+                ]} />
             </Field>
           </div>
         )}
@@ -668,6 +682,8 @@ function SandboxInner({ preview, extensions, trace }: SandboxProps) {
   const [issues, setIssues] = useState<{ errors: string[]; warnings: string[] } | null>(null);
   const [loaded, setLoaded] = useState<{ path: string | null; source: string; mergedWith?: string | null } | null>(null);
   const [dirty, setDirty] = useState(false);
+  // 规则暂停运行态（kernel 全局短路求值；随 load 结果回填，重启自动恢复）。
+  const [paused, setPaused] = useState(false);
   // 脏标下的作用域切换先经共享确认框暂存目标——替代原生 window.confirm。
   const [pendingScope, setPendingScope] = useState<'project' | 'global' | null>(null);
   const [showJson, setShowJson] = useState(false);
@@ -800,6 +816,7 @@ function SandboxInner({ preview, extensions, trace }: SandboxProps) {
         }
         setOpenSquad(null);
         setLoaded({ path: result.path, source: result.resolvedScope ?? scope, mergedWith: result.mergedWith });
+        setPaused(result.paused);
         setDirty(false); dirtyRef.current = false;
         if (!result.error) setStatus(result.resolvedScope && result.resolvedScope !== scope
           ? { kind: 'info', text: `当前作用域无规则，已回退加载${result.resolvedScope === 'global' ? '全局' : '项目'}规则` }
@@ -1247,6 +1264,13 @@ function SandboxInner({ preview, extensions, trace }: SandboxProps) {
                     { value: 'project', label: `项目规则${extensions.hasWorkspace || preview ? '' : '（需工作区）'}` },
                     { value: 'global', label: '全局规则' },
                   ]} />
+                {!preview && (
+                  <button type="button" className={`toolbar-btn ${paused ? 'toolbar-btn-warn' : ''}`}
+                    title={paused ? '恢复规则求值（当前全部规则被旁路）' : '暂停全部规则求值——临时轻量任务不被重型规则拖住（运行态，重启自动恢复）'}
+                    onClick={() => { const next = !paused; setPaused(next); void architectureApi.setPaused(next); }}>
+                    {paused ? <Play size={13} /> : <Pause size={13} />} {paused ? '恢复规则' : '暂停规则'}
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -1297,6 +1321,7 @@ function SandboxInner({ preview, extensions, trace }: SandboxProps) {
               const meta = `${loaded.source === 'project' ? '项目' : loaded.source === 'global' ? '全局' : '示例'}${loaded.mergedWith ? ` · 与${loaded.mergedWith === 'project' ? '项目' : '全局'}规则合并生效` : ''}${dirty ? ' · 未保存' : ''}`;
               return <span className="toolbar-meta" title={meta}>{meta}</span>;
             })()}
+            {paused && <span className="toolbar-meta" title="全部规则求值已旁路（运行态，重启自动恢复）">⏸ 规则已暂停</span>}
             <button type="button" className="toolbar-btn primary" onClick={() => void save()} disabled={preview}>
               <Save size={13} /> 保存沙盘
             </button>
