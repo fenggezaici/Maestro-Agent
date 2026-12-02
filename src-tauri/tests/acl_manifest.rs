@@ -15,7 +15,9 @@ fn manifest_dir() -> &'static str {
 fn registered_commands() -> Vec<String> {
     let lib = std::fs::read_to_string(Path::new(manifest_dir()).join("src/lib.rs"))
         .expect("read src/lib.rs");
-    let start = lib.find("generate_handler![").expect("generate_handler! block");
+    let start = lib
+        .find("generate_handler![")
+        .expect("generate_handler! block");
     let end = start + lib[start..].find(']').expect("handler list terminator");
     let commands = lib[start..end]
         .lines()

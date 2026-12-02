@@ -21,7 +21,9 @@ fn repo_root() -> PathBuf {
 /// Command names registered in `lib.rs`'s `generate_handler![ … ]` block.
 fn registered_commands() -> Vec<String> {
     let lib = std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("read src/lib.rs");
-    let start = lib.find("generate_handler![").expect("generate_handler! block");
+    let start = lib
+        .find("generate_handler![")
+        .expect("generate_handler! block");
     let end = start + lib[start..].find(']').expect("handler list terminator");
     let commands = lib[start..end]
         .lines()
@@ -74,8 +76,13 @@ fn invoked_commands() -> Vec<String> {
     let mut files = 0;
     for entry in std::fs::read_dir(&dir).expect("src/api directory") {
         let path = entry.unwrap().path();
-        let name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default();
-        if path.extension().and_then(|value| value.to_str()) != Some("ts") || name.ends_with(".test.ts") {
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        if path.extension().and_then(|value| value.to_str()) != Some("ts")
+            || name.ends_with(".test.ts")
+        {
             continue;
         }
         files += 1;
@@ -99,9 +106,10 @@ fn command_names_after(text: &str, needle: &str) -> Vec<String> {
         let start = index + found;
         // Only a bare `invoke(...)` call counts: `mocks.invoke.mockReset()` and
         // prose mentioning invoke must not produce a command name.
-        let preceded_by_member = text[..start].chars().next_back().is_some_and(|value| {
-            value.is_alphanumeric() || matches!(value, '.' | '_' | '$')
-        });
+        let preceded_by_member = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|value| value.is_alphanumeric() || matches!(value, '.' | '_' | '$'));
         let mut cursor = start + needle.len();
         if preceded_by_member {
             index = cursor;
@@ -140,7 +148,11 @@ fn command_names_after(text: &str, needle: &str) -> Vec<String> {
         }
         let rest = rest[1..].trim_start();
         cursor += 1 + (text[cursor + 1..].len() - text[cursor + 1..].trim_start().len());
-        let Some(quote) = rest.chars().next().filter(|value| matches!(value, '\'' | '"')) else {
+        let Some(quote) = rest
+            .chars()
+            .next()
+            .filter(|value| matches!(value, '\'' | '"'))
+        else {
             index = cursor;
             continue;
         };
