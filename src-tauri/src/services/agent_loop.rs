@@ -6,7 +6,15 @@
 /// 复刻别名而非导出，保持 kernel 内部类型私密）。
 type ToolPayload = (String, Vec<String>);
 
-use std::{collections::HashMap, path::Path, sync::{atomic::{AtomicU64, Ordering}, Arc}, time::{Duration, Instant}};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use futures_util::future::join_all;
 
@@ -19,12 +27,20 @@ use crate::{
         RunStatus, RunView, SessionDetail, SubagentStatus, SubagentTokenKind, SubagentView,
         ToolCallSpec, ToolCallView, ToolPhase, ToolSpec,
     },
-    services::{kernel::Kernel, summarize::{heuristic_summary, summarize_with_model}, tool_router::{ResolvedSquad, SubagentGrant}},
+    services::{
+        kernel::Kernel,
+        summarize::{heuristic_summary, summarize_with_model},
+        tool_router::{ResolvedSquad, SubagentGrant},
+    },
 };
 
 /// Safety cap for one run; can be raised with MAESTRO_MAX_TOOL_ROUNDS.
 fn max_tool_rounds() -> usize {
-    std::env::var("MAESTRO_MAX_TOOL_ROUNDS").ok().and_then(|value| value.parse::<usize>().ok()).filter(|value| *value >= 8).unwrap_or(64)
+    std::env::var("MAESTRO_MAX_TOOL_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value >= 8)
+        .unwrap_or(64)
 }
 const MAX_TOOL_RESULT_BYTES: usize = 65536;
 
@@ -102,7 +118,8 @@ const BEHAVIOR_HINT: &str = "# 行为规范\n\
 - 涉及具体路径、命令、参数、版本等事实先查证（读文件、跑命令、联网搜索），查证不了就如实说明，不凭印象编造。\n\
 - 删除、覆盖、强推、对外可见的动作，先确认再执行——用户在别的事上的同意不外延到当前操作。\n\
 - 如实汇报：测试没过就说没过并附输出，步骤被跳过就明说，完成且验证过才说完成。\n\
-- 有专用工具就不用 shell：读文件用 read_file、搜索用 grep_files/glob_files、列目录用 list_dir；多个无依赖的调用放同一轮并行执行。";
+- 汇报命令失败时必须区分「未执行」与「已执行但失败」；不得把 shell stderr 解释为权限拦截，不得仅凭权限拒绝推断 PATH/程序缺失。PATH 结论必须有 where/which 或等价直接证据；证据链只列真实调用过的命令并保留原始错误关键原文。
+\n- 有专用工具就不用 shell：读文件用 read_file、搜索用 grep_files/glob_files、列目录用 list_dir；多个无依赖的调用放同一轮并行执行。";
 
 /// 语气与输出：对齐 Claude Code「Tone and style」+ ZCode Harness 的可点击引用。
 const TONE_HINT: &str = "# 语气与输出\n\
@@ -130,10 +147,16 @@ fn subagent_budget_hint(steps: Option<u32>, tool_budget: Option<usize>) -> Strin
 
 /// None = 无硬顶：终止权在模型不在计数器（上下文由压缩续命）；显式设置
 /// （definition > 全局默认）是用户自留的安全阀，触顶触发收尾轮。
-fn subagent_tool_budget(definition: &crate::domain::AgentDefinition, defaults: &crate::domain::SubagentDefaults) -> Option<usize> {
+fn subagent_tool_budget(
+    definition: &crate::domain::AgentDefinition,
+    defaults: &crate::domain::SubagentDefaults,
+) -> Option<usize> {
     // None = 无硬顶（ZCode 哲学：终止权在模型不在计数器）；显式设置是用户
     // 自留的安全阀，仍按上限 clamp。
-    definition.tool_budget.or(defaults.tool_budget).map(|value| value.clamp(1, crate::domain::MAX_SUBAGENT_TOOL_BUDGET) as usize)
+    definition
+        .tool_budget
+        .or(defaults.tool_budget)
+        .map(|value| value.clamp(1, crate::domain::MAX_SUBAGENT_TOOL_BUDGET) as usize)
 }
 
 fn subagent_timeout() -> Duration {
@@ -158,7 +181,116 @@ fn subagent_idle_timeout() -> Duration {
 /// Partial findings kept when a child times out or exhausts its step budget.
 const SUBAGENT_PARTIAL_BYTES: usize = 16384;
 
-const HISTORY_HINT: &str = "历史中被中断的轮次只包含部分输出；它们是已完成的工作记录，不要重复执行，除非用户要求。";
+/// 总超时前的无工具收尾窗口：默认按总时长 10% 伸缩，避免长调研到硬墙时
+/// 连一次综合证据的机会都没有。隐藏 env 仅供测试/诊断，不进设置页。
+fn subagent_synthesis_reserve(total: Duration) -> Duration {
+    let fallback = (total.as_secs() / 10).clamp(15, 180);
+    let configured = std::env::var("MAESTRO_SUBAGENT_SYNTHESIS_RESERVE")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| (5..=600).contains(value))
+        .unwrap_or(fallback);
+    Duration::from_secs(configured.min(total.as_secs().saturating_sub(1)).max(1))
+}
+
+fn take_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn compact_excerpt(text: &str, max: usize) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    take_chars(compact.trim(), max)
+}
+
+/// 零成本回收子智能体已付费但尚未综合的工具证据。只用本地消息历史配对
+/// tool_call_id，不把完整工具输出 dump 回父模型，也不泄露 system prompt。
+fn salvage_subagent_evidence(messages: &[ChatMessage], max_bytes: usize) -> String {
+    let mut calls: HashMap<String, (String, String)> = HashMap::new();
+    let mut entries: Vec<(String, String, String, bool)> = Vec::new();
+    for message in messages {
+        if message.role == "assistant" {
+            if let Some(tool_calls) = &message.tool_calls {
+                for call in tool_calls {
+                    calls.insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
+                }
+            }
+        } else if message.role == "tool" {
+            let Some(id) = message.tool_call_id.as_deref() else {
+                continue;
+            };
+            let Some((name, arguments)) = calls.get(id) else {
+                continue;
+            };
+            let target = crate::services::tool_router::ToolRouter::call_target(name, arguments);
+            entries.push((
+                name.clone(),
+                target,
+                message.content.clone(),
+                message.is_error,
+            ));
+        }
+    }
+    if entries.is_empty() {
+        return String::new();
+    }
+    let header = format!(
+        "【证据回收】子智能体终止前已完成 {} 次工具调用。以下不是最终结论，而是已收集证据索引/摘录；请按需重新核验：",
+        entries.len()
+    );
+    let mut report = header.clone();
+    let count = entries.len();
+    let per_entry = (max_bytes.saturating_sub(header.len() + 96) / count.max(1)).clamp(120, 700);
+    for (index, (name, target, content, is_error)) in entries.iter().enumerate() {
+        let status = if *is_error { "失败" } else { "成功" };
+        let target_label = if target.trim().is_empty() {
+            "（无目标）".into()
+        } else {
+            format!(" `{target}`")
+        };
+        let excerpt = compact_excerpt(content, per_entry);
+        let line = format!(
+            "
+{}. {}{}（{}）：{}",
+            index + 1,
+            name,
+            target_label,
+            status,
+            excerpt
+        );
+        if report.len() + line.len() > max_bytes {
+            report.push_str(&format!(
+                "
+…（其余 {} 条证据因长度限制省略）",
+                count - index
+            ));
+            break;
+        }
+        report.push_str(&line);
+    }
+    report
+}
+
+/// partial conclusion 优先，证据摘录兜底；二者总额仍受 partial 上限约束。
+fn compose_subagent_partial(notes: &str, messages: &[ChatMessage]) -> String {
+    let evidence = salvage_subagent_evidence(messages, SUBAGENT_PARTIAL_BYTES / 2);
+    if evidence.is_empty() {
+        return take_chars(notes.trim(), SUBAGENT_PARTIAL_BYTES);
+    }
+    let visible = take_chars(notes.trim(), SUBAGENT_PARTIAL_BYTES / 2);
+    let combined = if visible.is_empty() {
+        evidence
+    } else {
+        format!(
+            "{visible}
+
+{evidence}"
+        )
+    };
+    take_chars(&combined, SUBAGENT_PARTIAL_BYTES)
+}
+
+const HISTORY_HINT: &str =
+    "历史中被中断的轮次只包含部分输出；它们是已完成的工作记录，不要重复执行，除非用户要求。";
 
 const TASK_PLAN_HINT: &str = "在执行涉及多个文件或步骤的复杂任务前，必须先调用 update_plan 列出计划（每个步骤包含 id、description、status；初始为 pending，当前要做的步骤为 in_progress）。在后续执行中，每完成一步，必须重新调用 update_plan 提交完整步骤列表并更新各步状态；全部完成时所有步骤都应为 completed。简单的单步任务可以跳过。";
 
@@ -181,14 +313,20 @@ const MEMORY_HINT: &str = "# Memory\n\
 pub fn replay_budget_bytes(context_window: Option<u64>) -> usize {
     const DEFAULT_WINDOW_TOKENS: u64 = 128_000;
     // ~4 bytes per token, 60% of the window reserved for replayed history.
-    let window = context_window.filter(|value| *value > 0).unwrap_or(DEFAULT_WINDOW_TOKENS);
+    let window = context_window
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_WINDOW_TOKENS);
     let bytes = (window as f64 * 0.6 * 4.0) as u64;
     bytes.clamp(65_536, 8 * 1024 * 1024) as usize
 }
 
 /// Conversation assembly: system policy for the run's mode plus prior
 /// completed turns of the same session within a window-derived byte budget.
-pub fn conversation(detail: &SessionDetail, run: &RunView, context_window: Option<u64>) -> Vec<ChatMessage> {
+pub fn conversation(
+    detail: &SessionDetail,
+    run: &RunView,
+    context_window: Option<u64>,
+) -> Vec<ChatMessage> {
     let policy = match run.mode {
         Mode::Plan => "你处于计划模式。只读工具直接执行；白名单只读命令（git/rg/cat/ls 等）可经 run_command 调用，但每次调用都会挂起等待用户逐项批准，批准后才会真实执行。写文件、补丁、非白名单命令与非只读扩展工具不可用，也不得声称已应用变更或已执行。",
         Mode::Code => "你处于 Code 模式。读操作和写文件/补丁直接执行；只有危险命令会挂起等待批准，安全命令直接执行——以工具结果为准，不得声称已应用未成功的修改。",
@@ -205,12 +343,17 @@ pub fn conversation(detail: &SessionDetail, run: &RunView, context_window: Optio
         .iter()
         .rev()
         .find(|compaction| compaction.status == "completed");
-    let boundary = latest.map(|compaction| compaction.through_run_id).unwrap_or(0);
+    let boundary = latest
+        .map(|compaction| compaction.through_run_id)
+        .unwrap_or(0);
     if let Some(compaction) = latest {
         messages.push(ChatMessage::text(
             "system",
-            format!("[上下文压缩摘要]
-{}", compaction.summary),
+            format!(
+                "[上下文压缩摘要]
+{}",
+                compaction.summary
+            ),
         ));
     }
     let prior: Vec<_> = detail
@@ -234,7 +377,10 @@ pub fn conversation(detail: &SessionDetail, run: &RunView, context_window: Optio
             .filter(|message| message.run_id == item.id)
             .cloned()
             .collect();
-        let mut message_bytes: usize = run_messages.iter().map(|message| message.content.len()).sum();
+        let mut message_bytes: usize = run_messages
+            .iter()
+            .map(|message| message.content.len())
+            .sum();
         let mut size = item.prompt.len() + output.len() + summary.len() + message_bytes;
         if size > budget {
             output = truncate_middle(&output, 4096);
@@ -248,7 +394,10 @@ pub fn conversation(detail: &SessionDetail, run: &RunView, context_window: Optio
                     message.content = truncate_middle(&message.content, 4096);
                 }
             }
-            message_bytes = run_messages.iter().map(|message| message.content.len()).sum();
+            message_bytes = run_messages
+                .iter()
+                .map(|message| message.content.len())
+                .sum();
             size = item.prompt.len() + output.len() + summary.len() + message_bytes;
         }
         if size > budget {
@@ -270,7 +419,11 @@ pub fn conversation(detail: &SessionDetail, run: &RunView, context_window: Optio
     // 模型由此知道"曾经有图"而不是静默丢失。（included[0] 为最新一轮。）
     let mut image_replay: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for (item, _, _, _) in included.iter() {
-        if detail.run_images.get(&item.id).is_some_and(|images| !images.is_empty()) {
+        if detail
+            .run_images
+            .get(&item.id)
+            .is_some_and(|images| !images.is_empty())
+        {
             image_replay.insert(item.id);
             if image_replay.len() >= 2 {
                 break;
@@ -280,7 +433,11 @@ pub fn conversation(detail: &SessionDetail, run: &RunView, context_window: Optio
     for (item, output, summary, run_messages) in included.into_iter().rev() {
         let mut prompt_text = item.prompt.clone();
         let mut user_images: Option<Vec<String>> = None;
-        if let Some(images) = detail.run_images.get(&item.id).filter(|images| !images.is_empty()) {
+        if let Some(images) = detail
+            .run_images
+            .get(&item.id)
+            .filter(|images| !images.is_empty())
+        {
             if image_replay.contains(&item.id) {
                 user_images = Some(images.iter().take(4).cloned().collect());
             } else {
@@ -310,19 +467,35 @@ pub fn conversation(detail: &SessionDetail, run: &RunView, context_window: Optio
         }
         let mut body = match item.status {
             RunStatus::Completed => {
-                if output.trim().is_empty() { "[上一轮没有最终文字输出]".to_string() } else { output }
+                if output.trim().is_empty() {
+                    "[上一轮没有最终文字输出]".to_string()
+                } else {
+                    output
+                }
             }
             RunStatus::Cancelled => format!(
                 "[上一轮被用户中断（cancelled），以下为已产生的部分输出，不是最终答案]\n{}",
-                if output.trim().is_empty() { "（没有已产生的输出）" } else { output.as_str() }
+                if output.trim().is_empty() {
+                    "（没有已产生的输出）"
+                } else {
+                    output.as_str()
+                }
             ),
             RunStatus::Failed => format!(
                 "[上一轮执行失败（failed），以下为已产生的部分输出，不是最终答案]\n{}",
-                if output.trim().is_empty() { "（没有已产生的输出）" } else { output.as_str() }
+                if output.trim().is_empty() {
+                    "（没有已产生的输出）"
+                } else {
+                    output.as_str()
+                }
             ),
             RunStatus::Running => continue,
         };
-        if let Some(error) = item.error.as_deref().filter(|value| !value.trim().is_empty()) {
+        if let Some(error) = item
+            .error
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             body.push_str(&format!("\n[错误：{error}]"));
         }
         messages.push(ChatMessage::text("assistant", body));
@@ -346,13 +519,21 @@ pub fn conversation(detail: &SessionDetail, run: &RunView, context_window: Optio
 }
 
 fn tool_summary(detail: &SessionDetail, run_id: i64) -> String {
-    let calls: Vec<&ToolCallView> = detail.tools.iter().filter(|call| call.run_id == run_id).collect();
+    let calls: Vec<&ToolCallView> = detail
+        .tools
+        .iter()
+        .filter(|call| call.run_id == run_id)
+        .collect();
     let start = calls.len().saturating_sub(12);
     calls[start..]
         .iter()
         .map(|call| {
             let text = call.detail.replace(['\n', '\r'], " ");
-            format!("- {} · {}", call.tool, text.chars().take(120).collect::<String>())
+            format!(
+                "- {} · {}",
+                call.tool,
+                text.chars().take(120).collect::<String>()
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -387,7 +568,10 @@ pub fn conversation_with_reports(
         messages.insert(1, ChatMessage::text("system", reports));
     }
     if !architecture_brief.trim().is_empty() {
-        messages.insert(1, ChatMessage::text("system", architecture_brief.to_string()));
+        messages.insert(
+            1,
+            ChatMessage::text("system", architecture_brief.to_string()),
+        );
     }
     // 动态上下文块（项目指令/环境快照）：插在架构契约之前，保持声明顺序。
     for block in extra_context.iter().rev() {
@@ -405,8 +589,17 @@ pub fn conversation_with_reports(
 async fn env_snapshot(run_root: Option<&Path>, config: &ChatConfig) -> String {
     let mut lines = vec![
         "# 环境".to_string(),
-        format!("- 工作区：{}", run_root.map(|path| path.display().to_string()).unwrap_or_else(|| "（未选择工作区）".into())),
-        format!("- 平台：{}（{}）", std::env::consts::OS, std::env::consts::ARCH),
+        format!(
+            "- 工作区：{}",
+            run_root
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "（未选择工作区）".into())
+        ),
+        format!(
+            "- 平台：{}（{}）",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
         format!("- Shell：{}", detect_shell()),
         format!("- 模型：{}", config.model),
         format!("- 今日日期：{}", today_utc()),
@@ -414,11 +607,16 @@ async fn env_snapshot(run_root: Option<&Path>, config: &ChatConfig) -> String {
     if let Some(root) = run_root {
         if let Ok(summary) = crate::adapters::git::summary(root).await {
             if summary.repo {
-                let dirty = summary.staged + summary.unstaged + summary.untracked + summary.conflicted;
+                let dirty =
+                    summary.staged + summary.unstaged + summary.untracked + summary.conflicted;
                 lines.push(format!(
                     "- Git：分支 {}（{}{dirty} 个未提交变更）",
                     summary.branch.as_deref().unwrap_or("(detached)"),
-                    if summary.conflicted > 0 { format!("冲突 {} 个，", summary.conflicted) } else { String::new() },
+                    if summary.conflicted > 0 {
+                        format!("冲突 {} 个，", summary.conflicted)
+                    } else {
+                        String::new()
+                    },
                 ));
             }
         }
@@ -449,9 +647,13 @@ const AGENT_INSTRUCTION_FILES: &[&str] = &["AGENT.md", "AGENTS.md", "CLAUDE.md"]
 const AGENT_INSTRUCTION_CAP: usize = 32 * 1024;
 
 async fn load_agent_instructions(run_root: Option<&Path>) -> String {
-    let Some(root) = run_root else { return String::new() };
+    let Some(root) = run_root else {
+        return String::new();
+    };
     for name in AGENT_INSTRUCTION_FILES {
-        let Ok(text) = tokio::fs::read_to_string(root.join(name)).await else { continue };
+        let Ok(text) = tokio::fs::read_to_string(root.join(name)).await else {
+            continue;
+        };
         if text.trim().is_empty() {
             continue;
         }
@@ -587,13 +789,17 @@ async fn stream_turn(
                 // tool-call delta 即首 token，三种 delta 共用同一打点与 tick。
                 let is_delta = matches!(
                     event,
-                    StreamEvent::Token(_) | StreamEvent::Reasoning(_) | StreamEvent::ToolCallDelta(_)
+                    StreamEvent::Token(_)
+                        | StreamEvent::Reasoning(_)
+                        | StreamEvent::ToolCallDelta(_)
                 );
                 match event {
                     StreamEvent::Reasoning(token) => {
                         count_surface(&token, &mut surface_cjk, &mut surface_other);
                         reasoning_buf.push_str(&token);
-                        if reasoning_buf.len() >= STREAM_CHUNK_BYTES || last_chunk.elapsed() >= STREAM_CHUNK_INTERVAL {
+                        if reasoning_buf.len() >= STREAM_CHUNK_BYTES
+                            || last_chunk.elapsed() >= STREAM_CHUNK_INTERVAL
+                        {
                             flush_reasoning(&kernel, run_id, &mut reasoning_buf).await;
                             last_chunk = Instant::now();
                         }
@@ -609,22 +815,40 @@ async fn stream_turn(
                         // A content delta always ends the current thought burst.
                         flush_reasoning(&kernel, run_id, &mut reasoning_buf).await;
                         content_buf.push_str(&token);
-                        if content_buf.len() >= STREAM_CHUNK_BYTES || last_chunk.elapsed() >= STREAM_CHUNK_INTERVAL {
+                        if content_buf.len() >= STREAM_CHUNK_BYTES
+                            || last_chunk.elapsed() >= STREAM_CHUNK_INTERVAL
+                        {
                             flush_content(&kernel, run_id, &mut content_buf).await;
                             last_chunk = Instant::now();
                         }
                     }
-                    StreamEvent::Usage { input, output, cache_hit, cache_write, reasoning } => {
+                    StreamEvent::Usage {
+                        input,
+                        output,
+                        cache_hit,
+                        cache_write,
+                        reasoning,
+                    } => {
                         flush_reasoning(&kernel, run_id, &mut reasoning_buf).await;
                         flush_content(&kernel, run_id, &mut content_buf).await;
                         // DSH tokenUsage addReplacing：同一请求的后续 usage
                         // 样本替换前值（Anthropic message_start 带
                         // output_tokens:1 种子，最终值在 message_delta）。
-                        if let Some(value) = input { metrics.input_tokens = Some(value); }
-                        if let Some(value) = output { metrics.output_tokens = Some(value); }
-                        if let Some(value) = cache_hit { metrics.cache_hit_tokens = Some(value); }
-                        if let Some(value) = cache_write { metrics.cache_write_tokens = Some(value); }
-                        if let Some(value) = reasoning { metrics.reasoning_tokens = Some(value); }
+                        if let Some(value) = input {
+                            metrics.input_tokens = Some(value);
+                        }
+                        if let Some(value) = output {
+                            metrics.output_tokens = Some(value);
+                        }
+                        if let Some(value) = cache_hit {
+                            metrics.cache_hit_tokens = Some(value);
+                        }
+                        if let Some(value) = cache_write {
+                            metrics.cache_write_tokens = Some(value);
+                        }
+                        if let Some(value) = reasoning {
+                            metrics.reasoning_tokens = Some(value);
+                        }
                         // Provider 的 output usage 样本已覆盖此前流式文本——
                         // 估算计数清零，只统计该样本之后的新文本。
                         if output.is_some() {
@@ -681,7 +905,10 @@ async fn stream_turn(
             }
         })
     };
-    let outcome = provider.clone().stream(config, messages, tools, cancel, tx).await;
+    let outcome = provider
+        .clone()
+        .stream(config, messages, tools, cancel, tx)
+        .await;
     let _ = relay.await;
     outcome
 }
@@ -763,7 +990,13 @@ async fn drain_subagent_stream(
     mut rx: mpsc::UnboundedReceiver<StreamEvent>,
     started: Instant,
 ) -> SubagentCall {
-    let SubagentDrainCtx { run_id, session_id, provider, model, subagent_id } = ctx;
+    let SubagentDrainCtx {
+        run_id,
+        session_id,
+        provider,
+        model,
+        subagent_id,
+    } = ctx;
     let mut call = SubagentCall::default();
     let mut last_delta_ms = None;
     // 父 metrics 口径按“本调用”计时（与 stream_turn relay 同构）。
@@ -826,17 +1059,27 @@ async fn drain_subagent_stream(
             StreamEvent::Token(token) => {
                 count_surface(&token, &mut surface_cjk, &mut surface_other);
                 call.partial.push_str(&token);
-                kernel.subagent_token(run_id, &subagent_id, SubagentTokenKind::Content, &token).await;
+                kernel
+                    .subagent_token(run_id, &subagent_id, SubagentTokenKind::Content, &token)
+                    .await;
             }
             StreamEvent::Reasoning(token) => {
                 count_surface(&token, &mut surface_cjk, &mut surface_other);
-                kernel.subagent_token(run_id, &subagent_id, SubagentTokenKind::Reasoning, &token).await;
+                kernel
+                    .subagent_token(run_id, &subagent_id, SubagentTokenKind::Reasoning, &token)
+                    .await;
             }
             StreamEvent::ToolCallDelta(args) => {
                 // 参数文本计入 surface 估算（provider 计费输出的一部分）。
                 count_surface(&args, &mut surface_cjk, &mut surface_other);
             }
-            StreamEvent::Usage { input, output, cache_hit, cache_write, reasoning } => {
+            StreamEvent::Usage {
+                input,
+                output,
+                cache_hit,
+                cache_write,
+                reasoning,
+            } => {
                 // DSH addReplacing：同调用的后续 usage 样本替换前值。
                 if let Some(value) = input {
                     metrics.input_tokens = Some(value);
@@ -925,12 +1168,16 @@ fn child_session_id(parent: Option<&str>, subagent_id: &str) -> String {
     format!("{}-sub-{subagent_id}", parent.unwrap_or("maestro"))
 }
 
-
-fn resolve_steps(definition: &crate::domain::AgentDefinition, defaults: &crate::domain::SubagentDefaults) -> Option<u32> {
+fn resolve_steps(
+    definition: &crate::domain::AgentDefinition,
+    defaults: &crate::domain::SubagentDefaults,
+) -> Option<u32> {
     // None = 无硬顶：循环跑到模型自然收尾（ZCode 内建不设 maxTurns 同款）。
-    definition.steps.or(defaults.steps).filter(|value| *value > 0)
+    definition
+        .steps
+        .or(defaults.steps)
+        .filter(|value| *value > 0)
 }
-
 
 /// 装配契约段：拼进子系统提示——必选/可选条目 + 必选 Skill 正文预注入。
 /// 与父级 architecture_brief 同口径：正文已给，但工具调用仍必须真实发生。
@@ -947,7 +1194,11 @@ fn subagent_assembly_prompt(grants: &[SubagentGrant]) -> String {
             out.push_str(&format!("- {missing}：该能力当前不可用，照常继续。\n"));
             continue;
         }
-        let level = if binding.required { "必选" } else { "可选建议" };
+        let level = if binding.required {
+            "必选"
+        } else {
+            "可选建议"
+        };
         let params = if binding.params.is_empty() {
             String::new()
         } else {
@@ -1003,7 +1254,11 @@ fn grant_label(grant: &SubagentGrant) -> String {
 fn pending_grants_reminder(pending: &[SubagentGrant]) -> String {
     format!(
         "【架构装配】尚未完成的必选调用：{}。请先真实调用后再继续/收尾。",
-        pending.iter().map(grant_label).collect::<Vec<_>>().join("、")
+        pending
+            .iter()
+            .map(grant_label)
+            .collect::<Vec<_>>()
+            .join("、")
     )
 }
 
@@ -1068,7 +1323,9 @@ async fn run_squad_parallel(
     for member in &squad.members {
         let member_id = next_subagent_id(run_id);
         let member_desc = format!("{description}·{}", member.agent);
-        kernel.emit_spawn(run_id, &member_id, ToolPhase::Started, &member_desc).await;
+        kernel
+            .emit_spawn(run_id, &member_id, ToolPhase::Started, &member_desc)
+            .await;
         let mut grants = member.grants.clone();
         grants.extend(squad.squad_grants.clone());
         let arguments = serde_json::json!({
@@ -1082,10 +1339,19 @@ async fn run_squad_parallel(
                 run_id,
                 &member_id,
                 &member_desc,
-                &crate::services::tool_router::ToolRouter::history_target("spawn_subagent", &arguments),
+                &crate::services::tool_router::ToolRouter::history_target(
+                    "spawn_subagent",
+                    &arguments,
+                ),
             )
             .await;
-        jobs.push((member_id, member.agent.clone(), member_desc, arguments, grants));
+        jobs.push((
+            member_id,
+            member.agent.clone(),
+            member_desc,
+            arguments,
+            grants,
+        ));
     }
     let futures: Vec<_> = jobs
         .iter()
@@ -1110,7 +1376,11 @@ async fn run_squad_parallel(
             .emit_spawn(
                 run_id,
                 &member_id,
-                if result.is_ok() { ToolPhase::Finished } else { ToolPhase::Failed },
+                if result.is_ok() {
+                    ToolPhase::Finished
+                } else {
+                    ToolPhase::Failed
+                },
                 &member_desc,
             )
             .await;
@@ -1130,7 +1400,12 @@ fn grant_satisfied(grant: &SubagentGrant, name: &str, arguments_json: &str) -> b
             name == "load_skill"
                 && serde_json::from_str::<serde_json::Value>(arguments_json)
                     .ok()
-                    .and_then(|value| value.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                    .and_then(|value| {
+                        value
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
                     .as_deref()
                     == Some(binding.target.as_str())
         }
@@ -1158,14 +1433,30 @@ pub(crate) async fn run_subagent(
 ) -> AppResult<String> {
     let arguments: serde_json::Value =
         serde_json::from_str(arguments_json).unwrap_or_else(|_| serde_json::json!({}));
-    let description = arguments.get("description").and_then(|v| v.as_str()).unwrap_or("研究子任务").trim().to_string();
-    let subagent_type = arguments.get("subagent_type").and_then(|v| v.as_str()).unwrap_or("explore").trim().to_string();
-    let prompt = arguments.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let description = arguments
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("研究子任务")
+        .trim()
+        .to_string();
+    let subagent_type = arguments
+        .get("subagent_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("explore")
+        .trim()
+        .to_string();
+    let prompt = arguments
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if prompt.is_empty() || prompt.len() > 8192 {
         return Err("spawn_subagent 需要 1–8192 字节的 prompt".into());
     }
     let available = kernel.list_agents("all".into()).await.unwrap_or_default();
-    let names = available.iter()
+    let names = available
+        .iter()
         .filter(|agent| !agent.hidden && agent.mode == "subagent")
         .map(|agent| agent.name.as_str())
         .collect::<Vec<_>>()
@@ -1178,7 +1469,9 @@ pub(crate) async fn run_subagent(
         .cloned()
         .or_else(|| crate::domain::AgentDefinition::builtin(&subagent_type));
     let squad = if resolve_squad && agent_def.is_none() {
-        kernel.squad_runtime(run_root.as_deref(), &subagent_type).await
+        kernel
+            .squad_runtime(run_root.as_deref(), &subagent_type)
+            .await
     } else {
         None
     };
@@ -1186,7 +1479,13 @@ pub(crate) async fn run_subagent(
         if squad.coordinator.is_none() {
             // 并行军团：无指挥——本调用 fan-out 全部成员，结果合并为一条。
             return run_squad_parallel(
-                kernel, config, session_id, run_id, squad, &prompt, &description,
+                kernel,
+                config,
+                session_id,
+                run_id,
+                squad,
+                &prompt,
+                &description,
                 parent_cancel,
             )
             .await;
@@ -1209,14 +1508,22 @@ pub(crate) async fn run_subagent(
         }
     };
     if definition.hidden || definition.mode != "subagent" {
-        return Err(format!("子智能体 {subagent_type} 未启用：hidden 或 mode 不是 subagent"));
+        return Err(format!(
+            "子智能体 {subagent_type} 未启用：hidden 或 mode 不是 subagent"
+        ));
     }
     // 全局默认（~/.maestro/agents.json）：per-agent 留空字段的第二级回退。
     let defaults = kernel.agent_defaults()?;
     let child_config = ChatConfig {
-        api_key: config.api_key.clone(), base_url: config.base_url.clone(),
-        model: definition.model.clone().or_else(|| defaults.model.clone()).unwrap_or_else(|| config.model.clone()),
-        provider: config.provider, reasoning: config.reasoning.clone(),
+        api_key: config.api_key.clone(),
+        base_url: config.base_url.clone(),
+        model: definition
+            .model
+            .clone()
+            .or_else(|| defaults.model.clone())
+            .unwrap_or_else(|| config.model.clone()),
+        provider: config.provider,
+        reasoning: config.reasoning.clone(),
         max_output: config.max_output,
         context_window: config.context_window,
         session: Some(child_session_id(config.session.as_deref(), &subagent_id)),
@@ -1228,7 +1535,9 @@ pub(crate) async fn run_subagent(
     let provider = kernel.llm_provider(&child_config);
     // 沙盘装配：Extension → Subagent 绑定给该类型子智能体授权扩展能力
     // （Skill 预注入 + mcp__/load_skill 进白名单），required 在子循环内强制真实调用。
-    let mut grants = kernel.subagent_grants(run_root.as_deref(), &definition.name).await;
+    let mut grants = kernel
+        .subagent_grants(run_root.as_deref(), &definition.name)
+        .await;
     grants.extend(extra_grants);
     if let Some(squad) = &squad {
         // 军团级授权全员生效（含指挥）；指挥独享军团内 ext→指挥 的装配绑定。
@@ -1257,7 +1566,9 @@ pub(crate) async fn run_subagent(
     }
     // `mcp__server__` 结尾的条目是 server 级授权，按前缀匹配该 Server 全部工具。
     let tool_allowed = |name: &str| {
-        allowed.iter().any(|entry| entry == name || (entry.ends_with("__") && name.starts_with(entry.as_str())))
+        allowed.iter().any(|entry| {
+            entry == name || (entry.ends_with("__") && name.starts_with(entry.as_str()))
+        })
     };
     // 只读研究契约：子智能体清单再按 effect 过滤——run_command 开特例：
     // 它的效应是 ProcessExecution，但执行侧 gate_call 已把可执行面收窄到
@@ -1267,7 +1578,10 @@ pub(crate) async fn run_subagent(
         if spec.name == "spawn_subagent" || (!base_open && !tool_allowed(&spec.name)) {
             continue;
         }
-        let read_only = matches!(kernel.tool_effect(&spec.name).await, Ok(crate::domain::ToolEffect::ReadOnly));
+        let read_only = matches!(
+            kernel.tool_effect(&spec.name).await,
+            Ok(crate::domain::ToolEffect::ReadOnly)
+        );
         if !read_only && spec.name != "run_command" {
             continue;
         }
@@ -1275,9 +1589,23 @@ pub(crate) async fn run_subagent(
     }
     if let Some(squad) = &squad {
         // 指挥的派发工具：enum 收窄为 dispatch 边连出的成员（编排即声明）。
-        let member_names: Vec<String> = squad.members.iter().map(|member| member.agent.clone()).collect();
-        let required: Vec<&str> = squad.members.iter().filter(|m| m.required).map(|m| m.agent.as_str()).collect();
-        let optional: Vec<&str> = squad.members.iter().filter(|m| !m.required).map(|m| m.agent.as_str()).collect();
+        let member_names: Vec<String> = squad
+            .members
+            .iter()
+            .map(|member| member.agent.clone())
+            .collect();
+        let required: Vec<&str> = squad
+            .members
+            .iter()
+            .filter(|m| m.required)
+            .map(|m| m.agent.as_str())
+            .collect();
+        let optional: Vec<&str> = squad
+            .members
+            .iter()
+            .filter(|m| !m.required)
+            .map(|m| m.agent.as_str())
+            .collect();
         tools.push(ToolSpec {
             name: "spawn_subagent".into(),
             description: format!(
@@ -1299,9 +1627,22 @@ pub(crate) async fn run_subagent(
     let allowed_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
     let tool_budget_cap = subagent_tool_budget(&definition, &defaults);
     let steps_cap = resolve_steps(&definition, &defaults);
-    let dispatch_prompt = squad.as_ref().map(squad_dispatch_prompt).unwrap_or_default();
-    let system_prompt = format!("{}
-{}{}{}", if definition.prompt.trim().is_empty() { DEFAULT_SUBAGENT_PROMPT.to_string() } else { definition.prompt.clone() }, subagent_budget_hint(steps_cap, tool_budget_cap), subagent_assembly_prompt(&grants), dispatch_prompt);
+    let dispatch_prompt = squad
+        .as_ref()
+        .map(squad_dispatch_prompt)
+        .unwrap_or_default();
+    let system_prompt = format!(
+        "{}
+{}{}{}",
+        if definition.prompt.trim().is_empty() {
+            DEFAULT_SUBAGENT_PROMPT.to_string()
+        } else {
+            definition.prompt.clone()
+        },
+        subagent_budget_hint(steps_cap, tool_budget_cap),
+        subagent_assembly_prompt(&grants),
+        dispatch_prompt
+    );
     // 必选装配：子循环内逐轮强制，全部真实调用后才允许收尾。
     let mut pending_grants: Vec<SubagentGrant> = grants
         .into_iter()
@@ -1319,34 +1660,39 @@ pub(crate) async fn run_subagent(
                 .collect()
         })
         .unwrap_or_default();
-    let mut messages = vec![ChatMessage::text("system", system_prompt), ChatMessage::text("user", prompt.clone())];
+    let mut messages = vec![
+        ChatMessage::text("system", system_prompt),
+        ChatMessage::text("user", prompt.clone()),
+    ];
 
-    kernel.start_subagent(SubagentView {
-        id: subagent_id.clone(),
-        run_id,
-        session_id,
-        agent: definition.name.clone(),
-        description: description.clone(),
-        prompt,
-        model: Some(child_config.model.clone()),
-        status: SubagentStatus::Running,
-        summary: String::new(),
-        error: None,
-        content: String::new(),
-        reasoning: String::new(),
-        tool_count: 0,
-        input_tokens: None,
-        output_tokens: None,
-        reasoning_tokens: None,
-        first_token_ms: None,
-        elapsed_ms: 0,
-        decode_ms: 0,
-        decode_tokens: 0,
-        last_input_tokens: None,
-        started_at: crate::domain::unix_now(),
-        finished_at: None,
-        tools: Vec::new(),
-    }).await?;
+    kernel
+        .start_subagent(SubagentView {
+            id: subagent_id.clone(),
+            run_id,
+            session_id,
+            agent: definition.name.clone(),
+            description: description.clone(),
+            prompt,
+            model: Some(child_config.model.clone()),
+            status: SubagentStatus::Running,
+            summary: String::new(),
+            error: None,
+            content: String::new(),
+            reasoning: String::new(),
+            tool_count: 0,
+            input_tokens: None,
+            output_tokens: None,
+            reasoning_tokens: None,
+            first_token_ms: None,
+            elapsed_ms: 0,
+            decode_ms: 0,
+            decode_tokens: 0,
+            last_input_tokens: None,
+            started_at: crate::domain::unix_now(),
+            finished_at: None,
+            tools: Vec::new(),
+        })
+        .await?;
 
     let (child_tx, mut cancel) = watch::channel(*parent_cancel.borrow());
     kernel.register_subagent_cancel(subagent_id.clone(), child_tx.clone());
@@ -1382,10 +1728,11 @@ pub(crate) async fn run_subagent(
         // 再重试是烧钱循环。
         let mut context_retried = false;
         let timeout_message = format!("子智能体超时（{}s）", timeout.as_secs());
+        let synthesis_reserve = subagent_synthesis_reserve(timeout);
         // 收尾轮哨兵：最后一轮或预算耗尽时触发一次无工具纯文本轮——
         // 模型必须综合已收集证据输出结论，而不是直接返回旁白碎片。
-        // 收尾轮只跑一次（synthesis_done 防重复燃烧 LLM 调用）；超时仍
-        // 是硬墙，不假装有时间收尾。
+        // 收尾轮只跑一次（synthesis_done 防重复燃烧 LLM 调用）；总超时仍是
+        // 硬墙，但 reserve window 会在撞墙前给出一次无工具综合证据的机会。
         let mut synthesis_done = false;
         let mut iteration = 0u32;
         loop {
@@ -1395,7 +1742,7 @@ pub(crate) async fn run_subagent(
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return ChildOutcome { status: SubagentStatus::Failed, content: notes, error: Some(timeout_message), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
+                return ChildOutcome { status: SubagentStatus::Failed, content: compose_subagent_partial(&notes, &messages), error: Some(timeout_message), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
             }
             if synthesis_done {
                 break;
@@ -1430,7 +1777,15 @@ pub(crate) async fn run_subagent(
             }
             let budget_out = tool_budget_cap.is_some_and(|cap| tool_count >= cap);
             let steps_out = steps_cap.is_some_and(|cap| iteration >= cap);
-            let synthesis_round = budget_out || steps_out;
+            let timeout_synthesis = remaining <= synthesis_reserve;
+            let synthesis_round = budget_out || steps_out || timeout_synthesis;
+            let synthesis_reason = if budget_out {
+                format!("达到工具预算（{} 次）", tool_budget_cap.unwrap_or(0))
+            } else if steps_out {
+                format!("达到轮次上限（{} 轮）", steps_cap.unwrap_or(0))
+            } else {
+                format!("接近总超时（剩余 {}s）", synthesis_reserve.as_secs())
+            };
             if synthesis_round {
                 synthesis_done = true;
                 messages.push(ChatMessage::text("user", "【系统提示】这是最后一轮：工具已全部禁用。请立即基于已收集的证据输出最终结论——关键发现、证据文件路径与风险；不要尝试调用任何工具。"));
@@ -1443,7 +1798,7 @@ pub(crate) async fn run_subagent(
             let (outcome, text) = loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return ChildOutcome { status: SubagentStatus::Failed, content: notes, error: Some(timeout_message), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
+                    return ChildOutcome { status: SubagentStatus::Failed, content: compose_subagent_partial(&notes, &messages), error: Some(timeout_message), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
                 }
                 let (tx, mut rx_wire) = mpsc::unbounded_channel();
                 let (tx_drain, rx_drain) = mpsc::unbounded_channel();
@@ -1569,7 +1924,7 @@ pub(crate) async fn run_subagent(
                             }
                             notes.push_str(&partial);
                         }
-                        return ChildOutcome { status: SubagentStatus::Failed, content: notes, error: Some(error), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
+                        return ChildOutcome { status: SubagentStatus::Failed, content: compose_subagent_partial(&notes, &messages), error: Some(error), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
                     }
                     Err(_) => {
                         if !partial.trim().is_empty() {
@@ -1578,7 +1933,7 @@ pub(crate) async fn run_subagent(
                             }
                             notes.push_str(&partial);
                         }
-                        return ChildOutcome { status: SubagentStatus::Failed, content: notes, error: Some(timeout_message), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
+                        return ChildOutcome { status: SubagentStatus::Failed, content: compose_subagent_partial(&notes, &messages), error: Some(timeout_message), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
                     }
                 }
             };
@@ -1598,11 +1953,7 @@ pub(crate) async fn run_subagent(
             // 装配/必派成员未清，结论都必须送达父级（违例标注在循环外统一
             // 追加）；模型仍空响应时落入既有空轮诊断路径。
             if synthesis_round && !text.trim().is_empty() {
-                let error = if budget_out {
-                    format!("达到工具预算（{} 次），已返回收尾结论", tool_budget_cap.unwrap_or(0))
-                } else {
-                    format!("达到轮次上限（{} 轮），已返回收尾结论", steps_cap.unwrap_or(0))
-                };
+                let error = format!("{synthesis_reason}，已返回收尾结论");
                 return ChildOutcome { status: SubagentStatus::Completed, content: text, error: Some(error), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
             }
             if outcome.tool_calls.is_empty() {
@@ -1621,11 +1972,7 @@ pub(crate) async fn run_subagent(
                             ),
                         )
                         .await;
-                    let error = if budget_out {
-                        format!("达到工具预算（{} 次），已返回部分结论", tool_budget_cap.unwrap_or(0))
-                    } else {
-                        format!("达到轮次上限（{} 轮），已返回部分结论", steps_cap.unwrap_or(0))
-                    };
+                    let error = format!("{synthesis_reason}，已返回部分结论");
                     return ChildOutcome { status: SubagentStatus::Completed, content: notes, error: Some(error), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count };
                 }
                 // 必选装配/必派成员未清：不收尾，附提醒续跑（步数上限兜底）——
@@ -1862,9 +2209,31 @@ pub(crate) async fn run_subagent(
     kernel.unregister_subagent_cancel(&subagent_id);
     // elapsed_ms 覆盖所有提前返回路径：总墙钟（含工具执行），decode 口径另列。
     outcome.elapsed_ms = started.elapsed().as_millis() as u64;
-    let ChildOutcome { status, content, error, input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens, tool_count } = outcome;
-    let header = format!("【子智能体 {}｜{}｜{} 次工具】", definition.name, status.label(), tool_count);
-    let mut summary = if content.trim().is_empty() { header.clone() } else { format!("{header}\n{}", content.trim()) };
+    let ChildOutcome {
+        status,
+        content,
+        error,
+        input_tokens,
+        output_tokens,
+        reasoning_tokens,
+        first_token_ms,
+        elapsed_ms,
+        decode_ms,
+        decode_tokens,
+        last_input_tokens,
+        tool_count,
+    } = outcome;
+    let header = format!(
+        "【子智能体 {}｜{}｜{} 次工具】",
+        definition.name,
+        status.label(),
+        tool_count
+    );
+    let mut summary = if content.trim().is_empty() {
+        header.clone()
+    } else {
+        format!("{header}\n{}", content.trim())
+    };
     // 装配违例透传父模型：子任务已完成但沙盘必选扩展未被真实调用，
     // 结论可信度存疑——由父模型决定补调或重派。
     if !pending_grants.is_empty() {
@@ -1881,12 +2250,35 @@ pub(crate) async fn run_subagent(
     }
     // 截断标注透传父模型：耗尽/收尾的调研不是完整证据——此前只进 UI
     // 视图，父级会把部分结论当完整调研采信。
-    if status == SubagentStatus::Completed {
-        if let Some(note) = &error {
-            summary.push_str(&format!("\n【调研受限】{note}——结论基于已收集证据，可能不完整。"));
-        }
+    if let Some(note) = &error {
+        let label = if status == SubagentStatus::Completed {
+            "【调研受限】"
+        } else {
+            "【失败原因】"
+        };
+        summary.push_str(&format!(
+            "
+{label}{note}——结论基于已收集证据，可能不完整。"
+        ));
     }
-    let _ = kernel.finish_subagent(&subagent_id, status, summary.clone(), error.clone(), content.clone(), input_tokens, output_tokens, reasoning_tokens, first_token_ms, elapsed_ms, decode_ms, decode_tokens, last_input_tokens).await;
+
+    let _ = kernel
+        .finish_subagent(
+            &subagent_id,
+            status,
+            summary.clone(),
+            error.clone(),
+            content.clone(),
+            input_tokens,
+            output_tokens,
+            reasoning_tokens,
+            first_token_ms,
+            elapsed_ms,
+            decode_ms,
+            decode_tokens,
+            last_input_tokens,
+        )
+        .await;
     if status == SubagentStatus::Cancelled {
         return Err("子智能体已取消".into());
     }
@@ -1965,6 +2357,28 @@ pub(crate) async fn run(
         for _round in 0..max_rounds {
             if kernel.is_cancelled(run.id).await {
                 return Ok(false);
+            }
+            // 后台任务完成注入：模型不再靠自觉轮询 task_output 发现终态。
+            // 跨 run 存留的完成项也在此被下个 run 接收（用户开新 run 时得知）。
+            let completions = kernel.take_bg_completions();
+            if !completions.is_empty() {
+                let mut notice = String::from("【系统通知】后台任务已完成：\n");
+                for item in &completions {
+                    notice.push_str(&format!("- {}（{}）`{}`", item.id, item.label, item.command));
+                    let tail = item.output_tail.trim();
+                    if tail.is_empty() {
+                        notice.push_str("（无输出）\n");
+                    } else {
+                        notice.push_str(&format!(" 输出尾部：\n{tail}\n"));
+                    }
+                }
+                notice.push_str("如需完整输出请用 task_output 或读取落盘文件。");
+                messages.push(ChatMessage::text("user", notice));
+            }
+            // 运行中插话：用户不必停下重发即可纠偏——每条插话一条 user
+            // 消息（经 saved_upto 自动持久化/回放，重启后时间线完整）。
+            for text in kernel.drain_steering(run.id) {
+                messages.push(ChatMessage::text("user", format!("【用户插话】{text}")));
             }
             microcompact(&mut messages);
             if needs_compaction(&messages, config.context_window, last_input_tokens, config.max_output) {
@@ -2337,12 +2751,15 @@ pub(crate) async fn run(
     }
 }
 
-
 fn estimate_tokens(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
         .map(|message| {
-            let cjk = message.content.chars().filter(|character| ('\u{3400}'..='\u{9fff}').contains(character)).count();
+            let cjk = message
+                .content
+                .chars()
+                .filter(|character| ('\u{3400}'..='\u{9fff}').contains(character))
+                .count();
             let text = message.content.chars().count();
             let base = cjk + text.saturating_sub(cjk) / 4;
             let tools = message
@@ -2450,7 +2867,13 @@ async fn compact_messages(
     let older = &messages[1..split];
     let transcript = older
         .iter()
-        .map(|message| format!("{}: {}", message.role, message.content.chars().take(1000).collect::<String>()))
+        .map(|message| {
+            format!(
+                "{}: {}",
+                message.role,
+                message.content.chars().take(1000).collect::<String>()
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let operation_id = format!("compact-{}-{}", ctx.run_id, crate::domain::unix_now());
@@ -2511,7 +2934,11 @@ mod tests {
         // liveSurfaceTokens 必须保持非零，≈tok/s 才不会停摆。
         let mut cjk = 0;
         let mut other = 0;
-        count_surface("{\"path\":\"src/a.ts\",\"content\":\"console.log(1)\"}", &mut cjk, &mut other);
+        count_surface(
+            "{\"path\":\"src/a.ts\",\"content\":\"console.log(1)\"}",
+            &mut cjk,
+            &mut other,
+        );
         assert_eq!(cjk, 0);
         assert!(other > 0);
         let est = cjk + other.div_ceil(4);
@@ -2548,14 +2975,34 @@ mod tests {
         let messages = vec![ChatMessage::text("user", "hi")];
         let window = Some(200_000);
         // input + max_output(4k) < 90% window → no compaction.
-        assert!(!needs_compaction(&messages, window, Some(100_000), Some(4_096)));
+        assert!(!needs_compaction(
+            &messages,
+            window,
+            Some(100_000),
+            Some(4_096)
+        ));
         // 180k input + 4k reserve ≥ 90% of 200k → compact.
-        assert!(needs_compaction(&messages, window, Some(180_000), Some(4_096)));
+        assert!(needs_compaction(
+            &messages,
+            window,
+            Some(180_000),
+            Some(4_096)
+        ));
         // Larger output reserves trigger earlier.
-        assert!(needs_compaction(&messages, window, Some(160_000), Some(32_000)));
+        assert!(needs_compaction(
+            &messages,
+            window,
+            Some(160_000),
+            Some(32_000)
+        ));
         // No provider sample → fall back to the char estimate.
         assert!(!needs_compaction(&messages, window, None, Some(4_096)));
-        assert!(!needs_compaction(&messages, None, Some(190_000), Some(4_096)));
+        assert!(!needs_compaction(
+            &messages,
+            None,
+            Some(190_000),
+            Some(4_096)
+        ));
     }
 
     #[test]
@@ -2576,7 +3023,11 @@ mod tests {
         }
         microcompact(&mut messages);
         // Older tool results (beyond the recent tail) are clipped…
-        assert!(messages[1].content.contains("工具输出已截断"), "{}", messages[1].content.len());
+        assert!(
+            messages[1].content.contains("工具输出已截断"),
+            "{}",
+            messages[1].content.len()
+        );
         // …while the six most recent stay verbatim.
         assert_eq!(messages[8].content.len(), 5000);
         assert_eq!(messages[7].content.len(), 5000);
@@ -2672,8 +3123,12 @@ mod tests {
             is_error: false,
         });
         let messages = conversation(&detail, &current, None);
-        assert!(messages.iter().any(|message| message.role == "tool" && message.content == "file body"));
-        assert!(!messages.iter().any(|message| message.content.contains("上一轮实际执行过的工具")));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "tool" && message.content == "file body"));
+        assert!(!messages
+            .iter()
+            .any(|message| message.content.contains("上一轮实际执行过的工具")));
     }
 
     #[test]
@@ -2691,9 +3146,12 @@ mod tests {
             created_at: 1,
         });
         let messages = conversation(&detail, &current, None);
-        assert!(messages.iter().any(|message| message.role == "system"
-            && message.content.contains("早前完成了 A")));
-        assert!(!messages.iter().any(|message| message.content.contains("上一轮任务")));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "system" && message.content.contains("早前完成了 A")));
+        assert!(!messages
+            .iter()
+            .any(|message| message.content.contains("上一轮任务")));
     }
 
     #[test]
@@ -2712,46 +3170,52 @@ mod tests {
     fn completed_runs_without_text_still_replay_their_tool_actions() {
         let (detail, current) = fixture(RunStatus::Completed, "");
         let messages = conversation(&detail, &current, None);
-        assert!(messages.iter().any(|message| message.role == "assistant"
-            && message.content.contains("没有最终文字输出")));
-        assert!(messages.iter().any(|message| message.role == "system"
-            && message.content.contains("write_file")));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "assistant"
+                && message.content.contains("没有最终文字输出")));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "system" && message.content.contains("write_file")));
     }
 
     #[test]
     fn current_turn_images_reach_the_conversation() {
         let (mut detail, current) = fixture(RunStatus::Completed, "done");
-        detail.run_images.insert(2, vec!["data:image/webp;base64,CURRENT".into()]);
+        detail
+            .run_images
+            .insert(2, vec!["data:image/webp;base64,CURRENT".into()]);
         let messages = conversation(&detail, &current, None);
         let last = messages.last().unwrap();
         assert_eq!(last.role, "user");
-        assert_eq!(last.images.as_deref(), Some(&["data:image/webp;base64,CURRENT".to_string()][..]));
+        assert_eq!(
+            last.images.as_deref(),
+            Some(&["data:image/webp;base64,CURRENT".to_string()][..])
+        );
     }
 
     #[test]
     fn replay_keeps_only_the_two_most_recent_image_turns() {
         let (mut detail, _current) = fixture(RunStatus::Completed, "done");
         // 三个含图 prior（id 1/2/3）+ 当前轮 id 5：回放预算只够最近 2 个保留图片。
-        let priors: Vec<RunView> = [
-            (1, "最早一轮", 1),
-            (2, "中间一轮", 2),
-            (3, "最近一轮", 3),
-        ]
-        .into_iter()
-        .map(|(id, prompt, created_at)| RunView {
-            id,
-            session_id: 7,
-            prompt: prompt.into(),
-            mode: Mode::Code,
-            status: RunStatus::Completed,
-            output: "answer".into(),
-            error: None,
-            created_at,
-        })
-        .collect();
+        let priors: Vec<RunView> = [(1, "最早一轮", 1), (2, "中间一轮", 2), (3, "最近一轮", 3)]
+            .into_iter()
+            .map(|(id, prompt, created_at)| RunView {
+                id,
+                session_id: 7,
+                prompt: prompt.into(),
+                mode: Mode::Code,
+                status: RunStatus::Completed,
+                output: "answer".into(),
+                error: None,
+                created_at,
+            })
+            .collect();
         detail.runs = priors;
         for id in [1, 2, 3] {
-            detail.run_images.insert(id, vec![format!("data:image/webp;base64,IMG{id}")]);
+            detail
+                .run_images
+                .insert(id, vec![format!("data:image/webp;base64,IMG{id}")]);
         }
         let current = RunView {
             id: 5,
@@ -2764,21 +3228,38 @@ mod tests {
             created_at: 5,
         };
         let messages = conversation(&detail, &current, None);
-        let find = |needle: &str| messages.iter().find(|m| m.content.contains(needle)).cloned();
+        let find = |needle: &str| {
+            messages
+                .iter()
+                .find(|m| m.content.contains(needle))
+                .cloned()
+        };
         let oldest = find("最早一轮").expect("最早一轮应在回放中");
         let middle = find("中间一轮").expect("中间一轮应在回放中");
         let newest = find("最近一轮").expect("最近一轮应在回放中");
         assert!(oldest.images.is_none(), "最老含图轮不应回放图片");
-        assert!(oldest.content.contains("未回放"), "最老轮应有未回放提示: {}", oldest.content);
-        assert_eq!(middle.images.as_deref(), Some(&["data:image/webp;base64,IMG2".to_string()][..]));
-        assert_eq!(newest.images.as_deref(), Some(&["data:image/webp;base64,IMG3".to_string()][..]));
+        assert!(
+            oldest.content.contains("未回放"),
+            "最老轮应有未回放提示: {}",
+            oldest.content
+        );
+        assert_eq!(
+            middle.images.as_deref(),
+            Some(&["data:image/webp;base64,IMG2".to_string()][..])
+        );
+        assert_eq!(
+            newest.images.as_deref(),
+            Some(&["data:image/webp;base64,IMG3".to_string()][..])
+        );
     }
 
     #[test]
     fn running_prior_runs_are_not_replayed() {
         let (detail, current) = fixture(RunStatus::Running, "partial");
         let messages = conversation(&detail, &current, None);
-        assert!(!messages.iter().any(|message| message.content.contains("上一轮任务")));
+        assert!(!messages
+            .iter()
+            .any(|message| message.content.contains("上一轮任务")));
     }
 
     #[test]
@@ -2794,7 +3275,10 @@ mod tests {
 
     #[test]
     fn child_sessions_are_distinct_from_the_parent() {
-        assert_eq!(child_session_id(Some("maestro-7"), "sa-7-1"), "maestro-7-sub-sa-7-1");
+        assert_eq!(
+            child_session_id(Some("maestro-7"), "sa-7-1"),
+            "maestro-7-sub-sa-7-1"
+        );
         assert_ne!(
             child_session_id(Some("maestro-7"), "sa-7-1"),
             child_session_id(Some("maestro-7"), "sa-7-2")
@@ -2811,7 +3295,10 @@ mod tests {
         definition.tool_budget = Some(0);
         assert_eq!(subagent_tool_budget(&definition, &empty), Some(1));
         definition.tool_budget = Some(9999);
-        assert_eq!(subagent_tool_budget(&definition, &empty), Some(crate::domain::MAX_SUBAGENT_TOOL_BUDGET as usize));
+        assert_eq!(
+            subagent_tool_budget(&definition, &empty),
+            Some(crate::domain::MAX_SUBAGENT_TOOL_BUDGET as usize)
+        );
         definition.tool_budget = Some(60);
         assert_eq!(subagent_tool_budget(&definition, &empty), Some(60));
     }
@@ -2819,7 +3306,13 @@ mod tests {
     #[test]
     fn subagent_defaults_form_the_middle_fallback_tier() {
         let mut definition = crate::domain::AgentDefinition::builtin("explore").unwrap();
-        let defaults = crate::domain::SubagentDefaults { model: None, steps: Some(12), tool_budget: Some(42), max_parallel: Some(3), max_total: Some(9) };
+        let defaults = crate::domain::SubagentDefaults {
+            model: None,
+            steps: Some(12),
+            tool_budget: Some(42),
+            max_parallel: Some(3),
+            max_total: Some(9),
+        };
         // 内建 steps=None（无硬顶）——回退到全局默认 12；agent 显式设置后胜出。
         assert_eq!(resolve_steps(&definition, &defaults), Some(12));
         assert_eq!(subagent_tool_budget(&definition, &defaults), Some(42));
@@ -2856,7 +3349,9 @@ mod tests {
         let text = env_snapshot(Some(dir.path()), &config).await;
         assert!(text.contains("# 环境"));
         assert!(text.contains(&format!("工作区：{}", dir.path().display())));
-        assert!(text.contains("平台：") && text.contains("Shell：") && text.contains("模型：glm-test"));
+        assert!(
+            text.contains("平台：") && text.contains("Shell：") && text.contains("模型：glm-test")
+        );
         assert!(text.contains("今日日期："));
         // 非 git 目录：git 行省略（静默失败语义）。
         assert!(!text.contains("Git：分支"));
@@ -2879,13 +3374,133 @@ mod tests {
     fn extra_context_blocks_insert_before_brief_and_reports() {
         let (detail, current) = fixture(RunStatus::Completed, "done");
         let extra = vec!["INSTRUCTIONS".to_string(), "ENV".to_string()];
-        let messages = conversation_with_reports(&detail, &current, "REPORTS", None, "BRIEF", &extra);
-        let roles: Vec<&str> = messages.iter().take(5).map(|m| m.content.as_str()).collect();
+        let messages =
+            conversation_with_reports(&detail, &current, "REPORTS", None, "BRIEF", &extra);
+        let roles: Vec<&str> = messages
+            .iter()
+            .take(5)
+            .map(|m| m.content.as_str())
+            .collect();
         // [0]=静态政策块；其后依次 指令 → 环境 → 契约 → 报告。
         assert!(roles[0].starts_with("你是 Maestro"));
         assert_eq!(roles[1], "INSTRUCTIONS");
         assert_eq!(roles[2], "ENV");
         assert_eq!(roles[3], "BRIEF");
         assert_eq!(roles[4], "REPORTS");
+    }
+    fn assistant_with_calls(calls: Vec<ToolCallSpec>) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: Some(calls),
+            tool_call_id: None,
+            name: None,
+            images: None,
+            thinking: None,
+            is_error: false,
+        }
+    }
+
+    fn tool_result(id: &str, name: &str, content: &str, is_error: bool) -> ChatMessage {
+        ChatMessage {
+            role: "tool".into(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: Some(id.into()),
+            name: Some(name.into()),
+            images: None,
+            thinking: None,
+            is_error,
+        }
+    }
+
+    #[test]
+    fn salvage_pairs_parallel_same_named_tools_by_call_id() {
+        let messages = vec![
+            ChatMessage::text("system", "secret instructions"),
+            assistant_with_calls(vec![
+                ToolCallSpec {
+                    id: "a".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"src/a.rs"}"#.into(),
+                },
+                ToolCallSpec {
+                    id: "b".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"src/b.rs"}"#.into(),
+                },
+            ]),
+            tool_result("b", "read_file", "B 证据\n第二行", false),
+            tool_result("a", "read_file", "A 证据", false),
+        ];
+        let report = salvage_subagent_evidence(&messages, 4096);
+        assert!(report.contains("【证据回收】"));
+        assert!(report.contains("src/b.rs") && report.contains("B 证据 第二行"));
+        assert!(report.contains("src/a.rs") && report.contains("A 证据"));
+        assert!(!report.contains("secret instructions"));
+    }
+
+    #[test]
+    fn salvage_marks_errors_and_bounds_large_histories() {
+        let mut messages = vec![assistant_with_calls(
+            (0..30)
+                .map(|index| ToolCallSpec {
+                    id: format!("c{index}"),
+                    name: "grep_files".into(),
+                    arguments: format!(r#"{{"query":"q{index}"}}"#),
+                })
+                .collect(),
+        )];
+        for index in 0..30 {
+            messages.push(tool_result(
+                &format!("c{index}"),
+                "grep_files",
+                &format!("{index}:{}", "x".repeat(500)),
+                index == 3,
+            ));
+        }
+        let report = salvage_subagent_evidence(&messages, 4096);
+        assert!(
+            report.len() <= 4096 + 128,
+            "report must stay bounded: {}",
+            report.len()
+        );
+        assert!(report.contains("q3") && report.contains("失败"));
+        assert!(report.contains("长度限制省略") || report.matches("grep_files").count() <= 30);
+    }
+
+    #[test]
+    fn compose_partial_prefers_visible_notes_and_appends_evidence() {
+        let messages = vec![
+            assistant_with_calls(vec![ToolCallSpec {
+                id: "a".into(),
+                name: "run_command".into(),
+                arguments: r#"{"command":"git diff --stat"}"#.into(),
+            }]),
+            tool_result("a", "run_command", "2 files changed", false),
+        ];
+        let partial = compose_subagent_partial("已发现两个风险", &messages);
+        assert!(partial.starts_with("已发现两个风险"));
+        assert!(
+            partial.contains("【证据回收】")
+                && partial.contains("git diff --stat")
+                && partial.contains("2 files changed")
+        );
+    }
+
+    #[test]
+    fn synthesis_reserve_scales_with_total_timeout() {
+        assert_eq!(
+            subagent_synthesis_reserve(Duration::from_secs(60)).as_secs(),
+            15
+        );
+        assert_eq!(
+            subagent_synthesis_reserve(Duration::from_secs(1800)).as_secs(),
+            180
+        );
+        assert_eq!(
+            subagent_synthesis_reserve(Duration::from_secs(7200)).as_secs(),
+            180
+        );
     }
 }

@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use tokio::sync::{oneshot, watch, Mutex};
@@ -15,17 +18,24 @@ use crate::{
         llm::{provider_for, ChatConfig, LlmProvider, ProviderResolver},
     },
     domain::{
-        command_policy,
+        canonical_json, command_policy, format_answers, line_change_counts, merge_file_changes,
+        parse_questions,
         policy::{self, ToolEffect, ToolGate},
-        AppResult, ChatMessage, EventData, KernelEvent, Mode, PlanCard, PlanDecision, PlanDraft,
-        ProjectView, RunMetrics, RunStatus, RunView, SessionDetail, SessionView, Snapshot,
-        format_answers, parse_questions, validate_answers, validate_connector_name, validate_poll_seconds, ApprovalCandidate, ApprovalDecision, ApprovalRule, ReasoningSegment, RunPart,
-        canonical_json, line_change_counts, merge_file_changes, ArmedObligation, ContextCompaction, GraphDecision, HistoryEntry,
-        MAX_RULE_PATTERN_CHARS, MAX_CONNECTORS, MAX_SELECTED_BOARDS, DEFAULT_POLL_SECONDS, TraceStatus, TraceStep,
-        CommandScope, ConnectorKind, ConnectorStatus, ConnectorView, Question, QuestionAnswer, RunMessage, SubagentStatus,
-        SubagentTokenKind, SubagentView, ToolCallView, ToolPhase, ToolSpec, TrelloBoardSnapshot, WorkspaceTrustStatus,
+        validate_answers, validate_connector_name, validate_poll_seconds, AppResult,
+        ApprovalCandidate, ApprovalDecision, ApprovalRule, ArmedObligation, ChatMessage,
+        CommandScope, ConnectorKind, ConnectorStatus, ConnectorView, ContextCompaction, EventData,
+        GraphDecision, HistoryEntry, KernelEvent, Mode, PlanCard, PlanDecision, PlanDraft,
+        ProjectView, Question, QuestionAnswer, ReasoningSegment, RunMessage, RunMetrics, RunPart,
+        RunStatus, RunView, SessionDetail, SessionView, Snapshot, SubagentStatus,
+        SubagentTokenKind, SubagentView, ToolCallView, ToolPhase, ToolSpec, TraceStatus, TraceStep,
+        TrelloBoardSnapshot, WorkspaceTrustStatus, DEFAULT_POLL_SECONDS, MAX_CONNECTORS,
+        MAX_RULE_PATTERN_CHARS, MAX_SELECTED_BOARDS,
     },
-    services::{agent_loop, extensions::ExtensionManager, tool_router::{ToolOutcome, ToolRouter}},
+    services::{
+        agent_loop,
+        extensions::ExtensionManager,
+        tool_router::{ToolOutcome, ToolRouter},
+    },
 };
 
 /// 工具执行产出的模型可见载荷：文本 + 图像 data URL 列表（目前仅
@@ -213,10 +223,17 @@ pub struct Kernel {
     connector_failures: StdMutex<HashMap<i64, u32>>,
     /// 后台记忆抽取调度器：一次一个 + 最新合并 + 连续失败熔断（进程级）。
     memory_extraction: Arc<crate::services::memory_extraction::SharedExtractionState>,
+    /// 运行中插话通道：run_id → 消息队列。`steer_run` 推入，agent 循环
+    /// 每轮顶部 drain 注入【用户插话】user 消息（经 saved_upto 自动持久化）。
+    steering: StdMutex<HashMap<i64, std::collections::VecDeque<String>>>,
 }
 
 impl Kernel {
-    pub async fn open(path: PathBuf, maestro_dir: PathBuf, sink: EventSink) -> AppResult<Arc<Self>> {
+    pub async fn open(
+        path: PathBuf,
+        maestro_dir: PathBuf,
+        sink: EventSink,
+    ) -> AppResult<Arc<Self>> {
         let database = Arc::new(Database::open(path).await?);
         let last_run = database.list_runs().await?.into_iter().next();
         let credentials = CredentialStore::open(&maestro_dir.join("credentials"))?;
@@ -253,7 +270,10 @@ impl Kernel {
             connector_backoff: StdMutex::new(HashMap::new()),
             outline_document_cache: StdMutex::new(HashMap::new()),
             connector_failures: StdMutex::new(HashMap::new()),
-            memory_extraction: Arc::new(StdMutex::new(crate::services::memory_extraction::ExtractionState::default())),
+            memory_extraction: Arc::new(StdMutex::new(
+                crate::services::memory_extraction::ExtractionState::default(),
+            )),
+            steering: StdMutex::new(HashMap::new()),
         });
         let _ = kernel.self_ref.set(Arc::downgrade(&kernel));
         // 全局架构规则不依赖工作区，启动即装载（项目规则随 set_workspace_root 生效）。
@@ -304,10 +324,13 @@ impl Kernel {
     pub async fn set_workspace_root(&self, root: Option<PathBuf>) {
         if let Some(status) = self.workspace_trust_status(root.as_deref()).await {
             let mut state = self.state.lock().await;
-            self.emit_locked(&mut state, EventData::WorkspaceTrustRequired {
-                path: status.path,
-                assets: status.assets,
-            });
+            self.emit_locked(
+                &mut state,
+                EventData::WorkspaceTrustRequired {
+                    path: status.path,
+                    assets: status.assets,
+                },
+            );
         }
         self.router.set_workspace_root(root.clone()).await;
         // 启动恢复发生时 root 尚未就位——工作区相对命令的解析不同，恢复时
@@ -329,7 +352,10 @@ impl Kernel {
 
     /// `Some` when the root carries project `.maestro/` assets the user has
     /// not yet trusted — the payload the UI needs for its trust prompt.
-    pub async fn workspace_trust_status(&self, root: Option<&std::path::Path>) -> Option<WorkspaceTrustStatus> {
+    pub async fn workspace_trust_status(
+        &self,
+        root: Option<&std::path::Path>,
+    ) -> Option<WorkspaceTrustStatus> {
         let root = root?;
         let assets = crate::adapters::agents::has_maestro_assets(root);
         if assets.is_empty() {
@@ -355,7 +381,8 @@ impl Kernel {
             .trust_workspace(canonical.to_string_lossy().to_string())
             .await?;
         // 同步内存副本——trusted_project_root 的读路径是零 DB 缓存。
-        self.router.mark_trusted(canonical.to_string_lossy().to_string());
+        self.router
+            .mark_trusted(canonical.to_string_lossy().to_string());
         let mut state = self.state.lock().await;
         self.emit_locked(&mut state, EventData::WorkspaceTrusted { path });
         Ok(())
@@ -397,11 +424,14 @@ impl Kernel {
             for _ in 0..seconds.saturating_mul(40) {
                 {
                     let mut state = kernel.state.lock().await;
-                    kernel.emit_locked(&mut state, EventData::Content {
-                        run_id,
-                        session_id,
-                        token: chunk.clone(),
-                    });
+                    kernel.emit_locked(
+                        &mut state,
+                        EventData::Content {
+                            run_id,
+                            session_id,
+                            token: chunk.clone(),
+                        },
+                    );
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
@@ -578,10 +608,7 @@ impl Kernel {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(id, _)| {
-                    map.get(*id)
-                        .is_none_or(|view| view.run_id == run_id)
-                })
+                .filter(|(id, _)| map.get(*id).is_none_or(|view| view.run_id == run_id))
                 .map(|(_, sender)| sender.clone())
                 .collect();
             for sender in senders {
@@ -603,7 +630,9 @@ impl Kernel {
         if active != Some(run_id) {
             return Ok(());
         }
-        let Some(control) = state.control.as_mut() else { return Ok(()) };
+        let Some(control) = state.control.as_mut() else {
+            return Ok(());
+        };
         if control.finishing {
             return Ok(());
         }
@@ -624,6 +653,59 @@ impl Kernel {
         // watch notification is lost.
         state.cancelled_run = active;
         Ok(())
+    }
+
+    /// 运行中插话：用户在 run 活动期提交的即时指令。校验 run 确为当前
+    /// 活动 run 后入队并广播 Steering 事件（UI 渲染插话气泡）；agent
+    /// 循环每轮顶部 drain 注入为【用户插话】user 消息——方向错了不必
+    /// 停下重发，已完成的工具进度得以保留。
+    pub async fn steer_run(&self, run_id: i64, text: &str) -> AppResult<()> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("插话内容为空".into());
+        }
+        if text.chars().count() > 4096 {
+            return Err("插话内容超过 4096 字符限制".into());
+        }
+        let session_id = {
+            let state = self.state.lock().await;
+            let Some(run) = state.active_run.as_ref() else {
+                return Err("当前没有活动中的运行".into());
+            };
+            if run.id != run_id {
+                return Err("该运行已结束，无法插话".into());
+            }
+            if state.control.as_ref().is_none_or(|c| c.finishing) {
+                return Err("运行正在收尾，无法插话".into());
+            }
+            run.session_id
+        };
+        self.steering
+            .lock()
+            .unwrap()
+            .entry(run_id)
+            .or_default()
+            .push_back(text.to_string());
+        let mut state = self.state.lock().await;
+        self.emit_locked(
+            &mut state,
+            EventData::Steering {
+                run_id,
+                session_id,
+                text: text.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Drain 本 run 的插话队列（agent 循环每轮顶部调用）。顺带清理已结束
+    /// run 的残留条目——单活动 run 语义下任何非本 run 的 key 都是死条目。
+    pub(crate) fn drain_steering(&self, run_id: i64) -> Vec<String> {
+        let mut map = self.steering.lock().unwrap();
+        map.retain(|id, _| *id == run_id);
+        map.remove(&run_id)
+            .map(|queue| queue.into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// True once cancellation was requested for this run. The agent loop polls
@@ -674,7 +756,8 @@ impl Kernel {
 
     /// Emit one `tool_call` event while the run is still active.
     pub(crate) async fn emit_tool(&self, run_id: i64, tool: &str, phase: ToolPhase, detail: &str) {
-        self.emit_tool_scoped(run_id, None, tool, phase, detail).await;
+        self.emit_tool_scoped(run_id, None, tool, phase, detail)
+            .await;
     }
 
     /// Spawn rows carry their trace id so the UI can open the drill-down.
@@ -693,7 +776,11 @@ impl Kernel {
                         part.ended_at = Some(now_ms());
                     }
                 }
-                let index = state.parts.iter().filter(|part| part.kind == "tool").count();
+                let index = state
+                    .parts
+                    .iter()
+                    .filter(|part| part.kind == "tool")
+                    .count();
                 state.parts.push(RunPart {
                     kind: "tool".into(),
                     text: String::new(),
@@ -905,7 +992,10 @@ impl Kernel {
             .get(subagent_id)
             .cloned()
             .ok_or("Subagent trace not found")?;
-        if matches!(view.status, SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Cancelled) {
+        if matches!(
+            view.status,
+            SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Cancelled
+        ) {
             return Ok(());
         }
         let finished_at = crate::domain::unix_now();
@@ -1011,13 +1101,21 @@ impl Kernel {
                 run.prompt.chars().take(200).collect::<String>(),
                 run.output.chars().take(500).collect::<String>()
             ));
-            let calls: Vec<_> = detail.tools.iter().filter(|call| call.run_id == run.id).collect();
+            let calls: Vec<_> = detail
+                .tools
+                .iter()
+                .filter(|call| call.run_id == run.id)
+                .collect();
             let start = calls.len().saturating_sub(12);
             for call in &calls[start..] {
                 fold.push_str(&format!(
                     "  · {} · {}\n",
                     call.tool,
-                    call.detail.replace(['\n', '\r'], " ").chars().take(120).collect::<String>()
+                    call.detail
+                        .replace(['\n', '\r'], " ")
+                        .chars()
+                        .take(120)
+                        .collect::<String>()
                 ));
             }
         }
@@ -1026,7 +1124,11 @@ impl Kernel {
             .iter()
             .map(|run| (run.prompt.len() + run.output.len()) as u64 / 4)
             .sum();
-        let operation_id = format!("compact-manual-{}-{}", session_id, crate::domain::unix_now());
+        let operation_id = format!(
+            "compact-manual-{}-{}",
+            session_id,
+            crate::domain::unix_now()
+        );
         let running = ContextCompaction {
             operation_id: operation_id.clone(),
             session_id,
@@ -1042,9 +1144,14 @@ impl Kernel {
         // 一次性命令没有外部取消通道，给一个永不触发的 receiver 即可。
         let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
         let provider = self.llm_provider(&config);
-        let summary = crate::services::summarize::summarize_with_model(&provider, &config, &fold, &mut cancel_rx)
-            .await
-            .unwrap_or(fold);
+        let summary = crate::services::summarize::summarize_with_model(
+            &provider,
+            &config,
+            &fold,
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap_or(fold);
         self.save_compaction(ContextCompaction {
             operation_id,
             post_tokens: Some((summary.len() / 4) as u64),
@@ -1077,10 +1184,7 @@ impl Kernel {
 
     /// Bounded report block injected into later turns of the same session.
     pub async fn recent_subagent_reports(&self, session_id: i64) -> AppResult<String> {
-        let traces = self
-            .database
-            .recent_subagent_reports(session_id, 6)
-            .await?;
+        let traces = self.database.recent_subagent_reports(session_id, 6).await?;
         Ok(Self::format_subagent_reports(&traces))
     }
 
@@ -1110,36 +1214,46 @@ impl Kernel {
     /// The only registered tool dispatcher. No frontend-selected effect or arbitrary SQL/path.
     /// Exercised by the kernel test suite; the agent loop uses execute_model_tool.
     #[allow(dead_code)]
-    pub(crate) async fn dispatch_tool(        &self,
+    pub(crate) async fn dispatch_tool(
+        &self,
         run_id: i64,
         tool: &str,
     ) -> AppResult<serde_json::Value> {
         let _command = self.commands.lock().await;
         let run = Self::active_run_locked(&*self.state.lock().await, run_id)?;
-        let authorization = self.router.classify(tool).await.and_then(|effect| {
-            match policy::gate(run.mode, effect) {
+        let authorization = self
+            .router
+            .classify(tool)
+            .await
+            .and_then(|effect| match policy::gate(run.mode, effect) {
                 ToolGate::Allow => Ok(effect),
                 ToolGate::RequireApproval => Err(
-                    "Tool requires interactive approval; only the agent loop can request it"
-                        .into(),
+                    "Tool requires interactive approval; only the agent loop can request it".into(),
                 ),
                 ToolGate::Deny => Err(format!(
                     "Plan Mode blocked tool: {tool}; only read tools are allowed"
                 )),
-            }
-        });
+            });
         if let Err(reason) = authorization {
             self.database
                 .record_tool(run_id, tool.into(), reason.clone(), false)
                 .await?;
-            self.emit_tool(run_id, tool, ToolPhase::Blocked, &reason).await;
+            self.emit_tool(run_id, tool, ToolPhase::Blocked, &reason)
+                .await;
             return Err(reason);
         }
         let root = {
             let state = self.state.lock().await;
-            state.control.as_ref().and_then(|control| control.workspace_root.clone())
+            state
+                .control
+                .as_ref()
+                .and_then(|control| control.workspace_root.clone())
         };
-        let text = self.router.execute(run.session_id, tool, "{}", root.as_deref(), None).await?.text;
+        let text = self
+            .router
+            .execute(run.session_id, tool, "{}", root.as_deref(), None)
+            .await?
+            .text;
         self.database
             .record_tool(run_id, tool.into(), "read-only".into(), true)
             .await?;
@@ -1168,6 +1282,12 @@ impl Kernel {
         self.router.memory_tool_specs(mode).await
     }
 
+    /// Drain 后台任务完成队列（agent 主循环每轮顶部调用；子智能体无 bg
+    /// 权限不注入）。
+    pub(crate) fn take_bg_completions(&self) -> Vec<crate::services::tool_router::BgCompletion> {
+        self.router.take_bg_completions()
+    }
+
     /// 全局 `~/.maestro` 根——记忆目录解析（`memory/projects/<slug>-<hash>`）用。
     pub(crate) fn maestro_dir(&self) -> std::path::PathBuf {
         self.router.maestro_dir().to_path_buf()
@@ -1192,6 +1312,16 @@ impl Kernel {
             .and_then(|control| control.workspace_root.clone())
     }
 
+    /// 授权/拒绝路径在模型可见错误前标注「未执行」，避免把权限拦截
+    /// 误读成命令已经运行后的 shell/PATH 失败。审计与事件仍保留原始原因。
+    fn not_executed_error(reason: &str) -> String {
+        if reason.starts_with("【命令未执行】") {
+            reason.to_string()
+        } else {
+            format!("【命令未执行】{reason}")
+        }
+    }
+
     async fn block_tool_scoped(
         &self,
         run_id: i64,
@@ -1207,7 +1337,7 @@ impl Kernel {
         }
         self.emit_tool_scoped(run_id, subagent_id, tool, ToolPhase::Blocked, &reason)
             .await;
-        Err(reason)
+        Err(Self::not_executed_error(&reason))
     }
 
     /// Resolve a suspended tool call: `true` executes it, `false` rejects it.
@@ -1226,10 +1356,7 @@ impl Kernel {
             let mut state = self.state.lock().await;
             Self::active_run_locked(&state, run_id)?;
             let control = state.control.as_mut().ok_or("没有等待批准的工具调用")?;
-            let pending = control
-                .pending
-                .take()
-                .ok_or("没有等待批准的工具调用")?;
+            let pending = control.pending.take().ok_or("没有等待批准的工具调用")?;
             // 批/会话级决定在当前挂起调用之外记账：批决定写入 control，
             // 会话放行写入 Kernel 级内存集，二者都不需要额外等待。
             match decision {
@@ -1258,7 +1385,9 @@ impl Kernel {
                 let mut rules = self.approval_rules.lock().unwrap();
                 let entry = rules.entry(pending.session_id).or_default();
                 for candidate in &pending.candidates {
-                    let Some(rule) = ApprovalRule::from_candidate(candidate, command_scope) else { continue };
+                    let Some(rule) = ApprovalRule::from_candidate(candidate, command_scope) else {
+                        continue;
+                    };
                     if !entry.contains(&rule) {
                         entry.push(rule.clone());
                         new_rules.push(rule);
@@ -1271,13 +1400,19 @@ impl Kernel {
         // recording. Rules live per project (not in `.maestro/` on disk) —
         // a cloned repo must never ship its own pre-approvals.
         if !new_rules.is_empty() {
-            if let Ok(Some(project_id)) = self.database.project_id_for_session(pending.session_id).await {
+            if let Ok(Some(project_id)) = self
+                .database
+                .project_id_for_session(pending.session_id)
+                .await
+            {
                 for rule in &new_rules {
                     let _ = self.database.save_approval_rule(project_id, rule).await;
                 }
             }
         }
-        let _ = pending.responder.send(ApprovalResponse { decision, feedback });
+        let _ = pending
+            .responder
+            .send(ApprovalResponse { decision, feedback });
         Ok(())
     }
 
@@ -1293,7 +1428,10 @@ impl Kernel {
         let arguments: serde_json::Value =
             serde_json::from_str(arguments_json).unwrap_or_else(|_| serde_json::json!({}));
         let questions = parse_questions(&arguments)?;
-        let request_id = format!("q-{run_id}-{}", QUESTION_SEQ.fetch_add(1, Ordering::Relaxed));
+        let request_id = format!(
+            "q-{run_id}-{}",
+            QUESTION_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let (tx, rx) = oneshot::channel();
         {
             let mut state = self.state.lock().await;
@@ -1313,8 +1451,13 @@ impl Kernel {
                 },
             );
         }
-        self.emit_tool(run_id, "ask_user", ToolPhase::Started, &format!("{} 个问题", questions.len()))
-            .await;
+        self.emit_tool(
+            run_id,
+            "ask_user",
+            ToolPhase::Started,
+            &format!("{} 个问题", questions.len()),
+        )
+        .await;
         let answer = tokio::select! {
             biased;
             result = rx => result.ok().flatten(),
@@ -1379,7 +1522,10 @@ impl Kernel {
             .map(|pending| pending.questions.clone())
             .ok_or("没有等待回答的提问")?;
         validate_answers(&questions, &answers)?;
-        let pending = control.pending_question.take().ok_or("没有等待回答的提问")?;
+        let pending = control
+            .pending_question
+            .take()
+            .ok_or("没有等待回答的提问")?;
         let _ = pending.responder.send(Some(answers));
         Ok(())
     }
@@ -1399,7 +1545,12 @@ impl Kernel {
         let value: serde_json::Value =
             serde_json::from_str(arguments_json).unwrap_or_else(|_| serde_json::json!({}));
         let command = (tool == "run_command")
-            .then(|| value.get("command").and_then(|item| item.as_str()).map(str::to_string))
+            .then(|| {
+                value
+                    .get("command")
+                    .and_then(|item| item.as_str())
+                    .map(str::to_string)
+            })
             .flatten();
         let (target, scopable) = if let Some(command) = &command {
             (command.clone(), true)
@@ -1411,20 +1562,33 @@ impl Kernel {
             let bounded = canonical.chars().count() <= MAX_RULE_PATTERN_CHARS;
             (if bounded { canonical } else { String::new() }, bounded)
         } else {
-            let path = value.get("path").and_then(|item| item.as_str()).map(str::to_string);
+            let path = value
+                .get("path")
+                .and_then(|item| item.as_str())
+                .map(str::to_string);
             (
                 path.unwrap_or_else(|| ToolRouter::call_target(tool, arguments_json)),
                 true,
             )
         };
-        ApprovalCandidate { tool: tool.into(), target, command, scopable }
+        ApprovalCandidate {
+            tool: tool.into(),
+            target,
+            command,
+            scopable,
+        }
     }
 
     /// Seed the session's in-memory rules from the persisted project set —
     /// once per session, so later grants propagate to future sessions while
     /// the live view stays stable.
     async fn ensure_rules_loaded(&self, session_id: i64) {
-        if self.approval_rules.lock().unwrap().contains_key(&session_id) {
+        if self
+            .approval_rules
+            .lock()
+            .unwrap()
+            .contains_key(&session_id)
+        {
             return;
         }
         let loaded = match self.database.project_id_for_session(session_id).await {
@@ -1435,7 +1599,11 @@ impl Kernel {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        self.approval_rules.lock().unwrap().entry(session_id).or_insert(loaded);
+        self.approval_rules
+            .lock()
+            .unwrap()
+            .entry(session_id)
+            .or_insert(loaded);
     }
 
     fn is_auto_approved(&self, session_id: i64, candidate: &ApprovalCandidate) -> bool {
@@ -1459,7 +1627,12 @@ impl Kernel {
             .get(&session_id)
             .cloned()
             .unwrap_or_default();
-        if self.full_access_sessions.lock().unwrap().contains(&session_id) {
+        if self
+            .full_access_sessions
+            .lock()
+            .unwrap()
+            .contains(&session_id)
+        {
             rules.insert(
                 0,
                 ApprovalRule {
@@ -1485,7 +1658,9 @@ impl Kernel {
         self.ensure_rules_loaded(session_id).await;
         let removed = {
             let mut rules = self.approval_rules.lock().unwrap();
-            let Some(entry) = rules.get_mut(&session_id) else { return Ok(false) };
+            let Some(entry) = rules.get_mut(&session_id) else {
+                return Ok(false);
+            };
             let before = entry.len();
             entry.retain(|item| item != rule);
             entry.len() != before
@@ -1547,7 +1722,8 @@ impl Kernel {
         run_id: i64,
         calls: &[(String, String)],
     ) -> Vec<AppResult<ToolPayload>> {
-        self.execute_tool_calls_scoped(run_id, calls, None, None).await
+        self.execute_tool_calls_scoped(run_id, calls, None, None)
+            .await
     }
 
     /// Same batch semantics, but the caller may pin the authorization mode.
@@ -1560,7 +1736,8 @@ impl Kernel {
         calls: &[(String, String)],
         mode: Option<Mode>,
     ) -> Vec<AppResult<ToolPayload>> {
-        self.execute_tool_calls_scoped(run_id, calls, mode, None).await
+        self.execute_tool_calls_scoped(run_id, calls, mode, None)
+            .await
     }
 
     /// Child-scoped batch: tool lifecycle goes to `SubagentTool`, never to the
@@ -1638,25 +1815,29 @@ impl Kernel {
         };
         for (index, (tool, arguments_json)) in calls.iter().enumerate() {
             let target = ToolRouter::call_target(tool, arguments_json);
-            self.emit_tool_scoped(run_id, subagent_id, tool, ToolPhase::Started, &target).await;
+            self.emit_tool_scoped(run_id, subagent_id, tool, ToolPhase::Started, &target)
+                .await;
             let candidate = Self::approval_candidate(tool, arguments_json);
             let command = Self::command_arg(arguments_json);
-            audit_kinds.push(if tool == "run_command"
-                && command.as_deref().is_some_and(command_policy::is_read_only_safe)
-            {
-                AuditKind::ReadOnlyAllowlist
-            } else if tool == "run_command" {
-                AuditKind::Autonomous
-            } else {
-                AuditKind::Extension
-            });
+            audit_kinds.push(
+                if tool == "run_command"
+                    && command
+                        .as_deref()
+                        .is_some_and(command_policy::is_read_only_safe)
+                {
+                    AuditKind::ReadOnlyAllowlist
+                } else if tool == "run_command" {
+                    AuditKind::Autonomous
+                } else {
+                    AuditKind::Extension
+                },
+            );
             // A historical "always allow" rule or a session grant only waives
             // an approval that the current mode would otherwise demand. It can
             // never lift a mode's absolute denial (Plan), and in Plan every
             // side-effect call must ask explicitly — rules are ignored there
             // too (会话放行对 Plan 早已无效，见上方 full_access 排除)。
-            let auto =
-                mode != Mode::Plan && self.is_auto_approved(run.session_id, &candidate);
+            let auto = mode != Mode::Plan && self.is_auto_approved(run.session_id, &candidate);
             // Plan 下 background:true 走 shell 路径，按非只读拒绝：command 置
             // 空后 gate_call 的只读白名单判定失败，自然落回 Deny。
             let command = if mode == Mode::Plan
@@ -1671,11 +1852,15 @@ impl Kernel {
                 command
             };
             let mut gate = match self.router.classify(tool).await {
-                Err(reason) => Gate::Denied(self.block_tool_scoped(run_id, subagent_id, tool, reason).await),
+                Err(reason) => Gate::Denied(
+                    self.block_tool_scoped(run_id, subagent_id, tool, reason)
+                        .await,
+                ),
                 Ok(effect) => {
                     // 子智能体保持只读硬门槛：可审批在其作用域内一律降级为
                     // 拒绝——它的契约是"不执行命令"，审批卡只能由主对话发起。
-                    let tool_gate = match policy::gate_call(mode, tool, effect, command.as_deref()) {
+                    let tool_gate = match policy::gate_call(mode, tool, effect, command.as_deref())
+                    {
                         ToolGate::RequireApproval if subagent_id.is_some() => ToolGate::Deny,
                         result => result,
                     };
@@ -1735,12 +1920,24 @@ impl Kernel {
                             run.prompt.as_str(),
                         )
                         .await;
-                    self.emit_architecture_trace(run_id, run.session_id, subagent_id, tool, &target, &decision)
-                        .await;
+                    self.emit_architecture_trace(
+                        run_id,
+                        run.session_id,
+                        subagent_id,
+                        tool,
+                        &target,
+                        &decision,
+                    )
+                    .await;
                     if decision.blocked {
                         gate = Gate::Denied(
-                            self.block_tool_scoped(run_id, subagent_id, tool, Self::architecture_reason(&decision))
-                                .await,
+                            self.block_tool_scoped(
+                                run_id,
+                                subagent_id,
+                                tool,
+                                Self::architecture_reason(&decision),
+                            )
+                            .await,
                         );
                     }
                 }
@@ -1749,11 +1946,15 @@ impl Kernel {
         }
         // Pure read-only batches run concurrently — 仅当没有架构规则时：
         // 读工具同样可能被 Trigger(read) 命中，且历史顺序必须串行记录。
-        if !any_suspended && !has_rules && !calls.is_empty()
-            && gates.iter().all(|gate| matches!(gate, Gate::Allow(ToolEffect::ReadOnly)))
+        if !any_suspended
+            && !has_rules
+            && !calls.is_empty()
+            && gates
+                .iter()
+                .all(|gate| matches!(gate, Gate::Allow(ToolEffect::ReadOnly)))
         {
-            let outcomes = futures_util::future::join_all(
-                calls.iter().map(|(tool, arguments_json)| {
+            let outcomes =
+                futures_util::future::join_all(calls.iter().map(|(tool, arguments_json)| {
                     self.router.execute(
                         run.session_id,
                         tool,
@@ -1761,15 +1962,24 @@ impl Kernel {
                         run_root.as_deref(),
                         run_cancel.as_ref().map(|cancel| cancel.subscribe()),
                     )
-                }),
-            )
-            .await;
+                }))
+                .await;
             let mut results = Vec::with_capacity(calls.len());
             for ((tool, arguments_json), outcome) in calls.iter().zip(outcomes) {
                 let target = ToolRouter::call_target(tool, arguments_json);
                 results.push(
-                    self.finish_tool_outcome(run_id, run.session_id, subagent_id, tool, arguments_json, &target, "extension", ToolEffect::ReadOnly, outcome)
-                        .await,
+                    self.finish_tool_outcome(
+                        run_id,
+                        run.session_id,
+                        subagent_id,
+                        tool,
+                        arguments_json,
+                        &target,
+                        "extension",
+                        ToolEffect::ReadOnly,
+                        outcome,
+                    )
+                    .await,
                 );
             }
             return results;
@@ -1795,7 +2005,9 @@ impl Kernel {
                 continue;
             }
             match &mut gates[index] {
-                Gate::Denied(result) => results.push(std::mem::replace(result, Ok((String::new(), Vec::new())))),
+                Gate::Denied(result) => {
+                    results.push(std::mem::replace(result, Ok((String::new(), Vec::new()))))
+                }
                 Gate::Suspended(effect, candidate) => {
                     // 本批已有批量决定：不再弹卡，直接套用（clone 而非 take —
                     // 同一决定对批内所有后续挂起生效，批入口负责清空）。
@@ -1815,19 +2027,43 @@ impl Kernel {
                                 .filter(|value| !value.is_empty())
                                 .map(|value| format!("用户拒绝了该操作：{value}"))
                                 .unwrap_or_else(|| "用户拒绝了该操作".into());
-                            results.push(self.block_tool_scoped(run_id, subagent_id, tool, reason).await);
+                            results.push(
+                                self.block_tool_scoped(run_id, subagent_id, tool, reason)
+                                    .await,
+                            );
                             continue;
                         }
                         let target = ToolRouter::call_target(tool, arguments_json);
                         let (blocked, reminder) = self
-                            .architecture_gate(run_id, run.session_id, subagent_id, tool, arguments_json, &target, *effect, &history, has_rules, run_root.as_deref(), run.prompt.as_str())
+                            .architecture_gate(
+                                run_id,
+                                run.session_id,
+                                subagent_id,
+                                tool,
+                                arguments_json,
+                                &target,
+                                *effect,
+                                &history,
+                                has_rules,
+                                run_root.as_deref(),
+                                run.prompt.as_str(),
+                            )
                             .await;
                         if let Some(blocked) = blocked {
                             results.push(blocked);
                             continue;
                         }
                         let mut result = self
-                            .finish_tool(run_id, run.session_id, subagent_id, tool, arguments_json, &target, "batch approved", *effect)
+                            .finish_tool(
+                                run_id,
+                                run.session_id,
+                                subagent_id,
+                                tool,
+                                arguments_json,
+                                &target,
+                                "batch approved",
+                                *effect,
+                            )
                             .await;
                         if let (Ok((text, _)), Some(reminder)) = (&mut result, &reminder) {
                             text.push_str("\n\n");
@@ -1854,8 +2090,14 @@ impl Kernel {
                         .router
                         .approval_preview(run_root.as_deref(), tool, arguments_json)
                         .await;
-                    self.emit_tool_scoped(run_id, subagent_id, tool, ToolPhase::AwaitingApproval, &preview)
-                        .await;
+                    self.emit_tool_scoped(
+                        run_id,
+                        subagent_id,
+                        tool,
+                        ToolPhase::AwaitingApproval,
+                        &preview,
+                    )
+                    .await;
                     let (approved, feedback) = self
                         .wait_for_approval(run_id, run.session_id, candidate.clone())
                         .await;
@@ -1866,7 +2108,10 @@ impl Kernel {
                             .filter(|value| !value.is_empty())
                             .map(|value| format!("用户拒绝了该操作：{value}"))
                             .unwrap_or_else(|| "用户拒绝了该操作".into());
-                        results.push(self.block_tool_scoped(run_id, subagent_id, tool, reason).await);
+                        results.push(
+                            self.block_tool_scoped(run_id, subagent_id, tool, reason)
+                                .await,
+                        );
                         continue;
                     }
                     // An approved write must still match what the user saw.
@@ -1875,19 +2120,43 @@ impl Kernel {
                         .verify_write_baseline(run_root.as_deref(), tool, arguments_json, &baseline)
                         .await
                     {
-                        results.push(self.block_tool_scoped(run_id, subagent_id, tool, conflict).await);
+                        results.push(
+                            self.block_tool_scoped(run_id, subagent_id, tool, conflict)
+                                .await,
+                        );
                         continue;
                     }
                     let target = ToolRouter::call_target(tool, arguments_json);
                     let (blocked, reminder) = self
-                        .architecture_gate(run_id, run.session_id, subagent_id, tool, arguments_json, &target, *effect, &history, has_rules, run_root.as_deref(), run.prompt.as_str())
+                        .architecture_gate(
+                            run_id,
+                            run.session_id,
+                            subagent_id,
+                            tool,
+                            arguments_json,
+                            &target,
+                            *effect,
+                            &history,
+                            has_rules,
+                            run_root.as_deref(),
+                            run.prompt.as_str(),
+                        )
                         .await;
                     if let Some(blocked) = blocked {
                         results.push(blocked);
                         continue;
                     }
                     let mut result = self
-                        .finish_tool(run_id, run.session_id, subagent_id, tool, arguments_json, &target, "user approved", *effect)
+                        .finish_tool(
+                            run_id,
+                            run.session_id,
+                            subagent_id,
+                            tool,
+                            arguments_json,
+                            &target,
+                            "user approved",
+                            *effect,
+                        )
                         .await;
                     if let (Ok((text, _)), Some(reminder)) = (&mut result, &reminder) {
                         // 放行+附言：提醒跟工具结果一起回到模型上下文。
@@ -1907,14 +2176,35 @@ impl Kernel {
                     let audit = Self::audit_label(audit_kinds[index]);
                     let target = ToolRouter::call_target(tool, arguments_json);
                     let (blocked, reminder) = self
-                        .architecture_gate(run_id, run.session_id, subagent_id, tool, arguments_json, &target, *effect, &history, has_rules, run_root.as_deref(), run.prompt.as_str())
+                        .architecture_gate(
+                            run_id,
+                            run.session_id,
+                            subagent_id,
+                            tool,
+                            arguments_json,
+                            &target,
+                            *effect,
+                            &history,
+                            has_rules,
+                            run_root.as_deref(),
+                            run.prompt.as_str(),
+                        )
                         .await;
                     if let Some(blocked) = blocked {
                         results.push(blocked);
                         continue;
                     }
                     let mut result = self
-                        .finish_tool(run_id, run.session_id, subagent_id, tool, arguments_json, &target, audit, *effect)
+                        .finish_tool(
+                            run_id,
+                            run.session_id,
+                            subagent_id,
+                            tool,
+                            arguments_json,
+                            &target,
+                            audit,
+                            *effect,
+                        )
                         .await;
                     if let (Ok((text, _)), Some(reminder)) = (&mut result, &reminder) {
                         text.push_str("\n\n");
@@ -1958,15 +2248,28 @@ impl Kernel {
         }
         let decision = self
             .router
-            .architecture_decision(tool, arguments_json, effect, history, run_id, run_root, user_message)
+            .architecture_decision(
+                tool,
+                arguments_json,
+                effect,
+                history,
+                run_id,
+                run_root,
+                user_message,
+            )
             .await;
         self.emit_architecture_trace(run_id, session_id, subagent_id, tool, target, &decision)
             .await;
         if decision.blocked {
             return (
                 Some(
-                    self.block_tool_scoped(run_id, subagent_id, tool, Self::architecture_reason(&decision))
-                        .await,
+                    self.block_tool_scoped(
+                        run_id,
+                        subagent_id,
+                        tool,
+                        Self::architecture_reason(&decision),
+                    )
+                    .await,
                 ),
                 None,
             );
@@ -2180,84 +2483,85 @@ impl Kernel {
         }
     }
 
-/// 架构拦截的模型可读理由：Warn 动作用警告前缀，仍属拦截。
-fn architecture_reason(decision: &GraphDecision) -> String {
-    let message = decision
-        .message
-        .clone()
-        .unwrap_or_else(|| "架构规则拦截".into());
-    if decision.warn {
-        format!("【架构警告】{message}")
-    } else {
-        message
-    }
-}
-
-fn audit_label(kind: AuditKind) -> &'static str {
-    match kind {
-        AuditKind::RuleApproved => "auto-approved",
-        AuditKind::SessionGranted => "session granted",
-        AuditKind::ReadOnlyAllowlist => "read-only allowlist",
-        AuditKind::Autonomous => "autonomous",
-        AuditKind::Extension => "extension",
-    }
-}
-
-fn apply_trace_tool(view: &mut SubagentView, tool: &str, phase: ToolPhase, detail: &str) {
-    let pending = view
-        .tools
-        .iter()
-        .position(|call| call.tool == tool && call.pending == Some(true));
-    let entry = ToolCallView {
-        run_id: view.run_id,
-        tool: tool.into(),
-        detail: detail.into(),
-        allowed: !matches!(phase, ToolPhase::Failed | ToolPhase::Blocked),
-        blocked: matches!(phase, ToolPhase::Blocked).then_some(true),
-        subagent_id: Some(view.id.clone()),
-        pending: matches!(phase, ToolPhase::Started | ToolPhase::AwaitingApproval).then_some(true),
-        target: (phase == ToolPhase::Started).then(|| detail.to_string()),
-    };
-    match pending {
-        Some(index) => {
-            let target = view.tools[index].target.clone().or(entry.target);
-            view.tools[index] = ToolCallView { target, ..entry };
+    /// 架构拦截的模型可读理由：Warn 动作用警告前缀，仍属拦截。
+    fn architecture_reason(decision: &GraphDecision) -> String {
+        let message = decision
+            .message
+            .clone()
+            .unwrap_or_else(|| "架构规则拦截".into());
+        if decision.warn {
+            format!("【架构警告】{message}")
+        } else {
+            message
         }
-        None => view.tools.push(entry),
     }
-}
 
-fn format_subagent_reports(traces: &[SubagentView]) -> String {
-    let mut body = String::new();
-    for trace in traces {
-        let summary: String = trace.summary.chars().take(4000).collect();
-        if summary.trim().is_empty() {
-            continue;
+    fn audit_label(kind: AuditKind) -> &'static str {
+        match kind {
+            AuditKind::RuleApproved => "auto-approved",
+            AuditKind::SessionGranted => "session granted",
+            AuditKind::ReadOnlyAllowlist => "read-only allowlist",
+            AuditKind::Autonomous => "autonomous",
+            AuditKind::Extension => "extension",
         }
-        let indented = summary
-            .lines()
-            .map(|line| format!("  {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let block = format!(
-            "- [{}] {} · {} · {} 次工具\n{}\n",
-            trace.agent,
-            trace.description,
-            trace.status.label(),
-            trace.tool_count,
-            indented
-        );
-        if body.len() + block.len() > 16_000 {
-            break;
+    }
+
+    fn apply_trace_tool(view: &mut SubagentView, tool: &str, phase: ToolPhase, detail: &str) {
+        let pending = view
+            .tools
+            .iter()
+            .position(|call| call.tool == tool && call.pending == Some(true));
+        let entry = ToolCallView {
+            run_id: view.run_id,
+            tool: tool.into(),
+            detail: detail.into(),
+            allowed: !matches!(phase, ToolPhase::Failed | ToolPhase::Blocked),
+            blocked: matches!(phase, ToolPhase::Blocked).then_some(true),
+            subagent_id: Some(view.id.clone()),
+            pending: matches!(phase, ToolPhase::Started | ToolPhase::AwaitingApproval)
+                .then_some(true),
+            target: (phase == ToolPhase::Started).then(|| detail.to_string()),
+        };
+        match pending {
+            Some(index) => {
+                let target = view.tools[index].target.clone().or(entry.target);
+                view.tools[index] = ToolCallView { target, ..entry };
+            }
+            None => view.tools.push(entry),
         }
-        body.push_str(&block);
     }
-    if body.is_empty() {
-        String::new()
-    } else {
-        format!("## 本会话此前的子智能体报告（只读证据，不要当作新任务）\n{body}")
+
+    fn format_subagent_reports(traces: &[SubagentView]) -> String {
+        let mut body = String::new();
+        for trace in traces {
+            let summary: String = trace.summary.chars().take(4000).collect();
+            if summary.trim().is_empty() {
+                continue;
+            }
+            let indented = summary
+                .lines()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let block = format!(
+                "- [{}] {} · {} · {} 次工具\n{}\n",
+                trace.agent,
+                trace.description,
+                trace.status.label(),
+                trace.tool_count,
+                indented
+            );
+            if body.len() + block.len() > 16_000 {
+                break;
+            }
+            body.push_str(&block);
+        }
+        if body.is_empty() {
+            String::new()
+        } else {
+            format!("## 本会话此前的子智能体报告（只读证据，不要当作新任务）\n{body}")
+        }
     }
-}
 
     /// Execute the routed call, audit the terminal result, emit
     /// Finished/Failed and refresh the workspace on any side effect.
@@ -2287,9 +2591,28 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 control.and_then(|control| control.workspace_root.clone()),
             )
         };
-        let outcome = self.router.execute(session_id, tool, arguments_json, run_root.as_deref(), cancel).await;
-        self.finish_tool_outcome(run_id, session_id, subagent_id, tool, arguments_json, target, audit, effect, outcome)
-            .await
+        let outcome = self
+            .router
+            .execute(
+                session_id,
+                tool,
+                arguments_json,
+                run_root.as_deref(),
+                cancel,
+            )
+            .await;
+        self.finish_tool_outcome(
+            run_id,
+            session_id,
+            subagent_id,
+            tool,
+            arguments_json,
+            target,
+            audit,
+            effect,
+            outcome,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2310,7 +2633,18 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 let images = outcome.images.clone();
                 let write_counts = if let Some(report) = &outcome.write {
                     let (added, removed) = line_change_counts(&report.before, &report.after);
-                    let _ = self.database.record_file_change(run_id, session_id, report.path.clone(), added, removed, report.before.clone(), report.after.clone()).await;
+                    let _ = self
+                        .database
+                        .record_file_change(
+                            run_id,
+                            session_id,
+                            report.path.clone(),
+                            added,
+                            removed,
+                            report.before.clone(),
+                            report.after.clone(),
+                        )
+                        .await;
                     // 累计净差：与 DB merge_file_changes 同口径（首 before → 末 after），
                     // 含子代理写入（同一 run_id）；before/after 截断后这是唯一权威计数。
                     let net = {
@@ -2376,8 +2710,14 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     .to_string(),
                     None => outcome.text.chars().take(2048).collect::<String>(),
                 };
-                self.emit_tool_scoped(run_id, subagent_id, tool, ToolPhase::Finished, &event_detail)
-                    .await;
+                self.emit_tool_scoped(
+                    run_id,
+                    subagent_id,
+                    tool,
+                    ToolPhase::Finished,
+                    &event_detail,
+                )
+                .await;
                 if effect != ToolEffect::ReadOnly {
                     let mut state = self.state.lock().await;
                     self.emit_locked(&mut state, EventData::WorkspaceChanged);
@@ -2398,7 +2738,10 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         }
     }
 
-    pub async fn list_agents(&self, scope: String) -> AppResult<Vec<crate::domain::AgentDefinition>> {
+    pub async fn list_agents(
+        &self,
+        scope: String,
+    ) -> AppResult<Vec<crate::domain::AgentDefinition>> {
         let workspace = self.router.workspace_root().await;
         // "all" is the runtime/spawn view — untrusted project agents stay out.
         // Explicit scopes keep the raw root so the UI can still inspect or
@@ -2408,40 +2751,84 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         } else {
             workspace
         };
-        Ok(crate::adapters::agents::list(self.router.extensions().maestro_dir(), workspace.as_deref(), &scope))
+        Ok(crate::adapters::agents::list(
+            self.router.extensions().maestro_dir(),
+            workspace.as_deref(),
+            &scope,
+        ))
     }
 
-    pub async fn save_agent(&self, scope: String, agent: crate::domain::AgentDefinition) -> AppResult<()> {
+    pub async fn save_agent(
+        &self,
+        scope: String,
+        agent: crate::domain::AgentDefinition,
+    ) -> AppResult<()> {
         let workspace = self.router.workspace_root().await;
-        crate::adapters::agents::save(self.router.extensions().maestro_dir(), workspace.as_deref(), &scope, &agent)
+        crate::adapters::agents::save(
+            self.router.extensions().maestro_dir(),
+            workspace.as_deref(),
+            &scope,
+            &agent,
+        )
     }
 
     pub async fn delete_agent(&self, scope: String, name: String) -> AppResult<()> {
         let workspace = self.router.workspace_root().await;
-        crate::adapters::agents::delete(self.router.extensions().maestro_dir(), workspace.as_deref(), &scope, &name)
+        crate::adapters::agents::delete(
+            self.router.extensions().maestro_dir(),
+            workspace.as_deref(),
+            &scope,
+            &name,
+        )
     }
 
     /// 批量启用/禁用（hidden 即禁用语义）；逐项三态，单项失败不阻断其余。
     /// set_hidden 按 effective() 的 def.source 定位实际文件（item.scope 仅作卡片身份）。
-    pub async fn set_agents_hidden(&self, items: Vec<crate::domain::AgentItemRef>, hidden: bool) -> AppResult<Vec<crate::domain::AgentImportOutcome>> {
+    pub async fn set_agents_hidden(
+        &self,
+        items: Vec<crate::domain::AgentItemRef>,
+        hidden: bool,
+    ) -> AppResult<Vec<crate::domain::AgentImportOutcome>> {
         let workspace = self.router.workspace_root().await;
-        Ok(crate::adapters::agents::set_hidden(self.router.extensions().maestro_dir(), workspace.as_deref(), &items, hidden))
+        Ok(crate::adapters::agents::set_hidden(
+            self.router.extensions().maestro_dir(),
+            workspace.as_deref(),
+            &items,
+            hidden,
+        ))
     }
 
     /// 批量删除：逐项三态；builtin 记 failed。
-    pub async fn delete_agents(&self, items: Vec<crate::domain::AgentItemRef>) -> AppResult<Vec<crate::domain::AgentImportOutcome>> {
+    pub async fn delete_agents(
+        &self,
+        items: Vec<crate::domain::AgentItemRef>,
+    ) -> AppResult<Vec<crate::domain::AgentImportOutcome>> {
         let workspace = self.router.workspace_root().await;
-        Ok(crate::adapters::agents::delete_many(self.router.extensions().maestro_dir(), workspace.as_deref(), &items))
+        Ok(crate::adapters::agents::delete_many(
+            self.router.extensions().maestro_dir(),
+            workspace.as_deref(),
+            &items,
+        ))
     }
 
     /// 批量导入本地目录 Agent ——写入全局 ~/.maestro/agents，不经工作区 scope。
-    pub async fn import_agents_dir(&self, path: String) -> AppResult<Vec<crate::domain::AgentImportOutcome>> {
+    pub async fn import_agents_dir(
+        &self,
+        path: String,
+    ) -> AppResult<Vec<crate::domain::AgentImportOutcome>> {
         crate::adapters::agents::import_from_dir(self.router.extensions().maestro_dir(), &path)
     }
 
     /// 浅克隆 GitHub 仓库后批量导入 Agent（agency-agents-zh 类格式转换）。
-    pub async fn import_agents_github(&self, repo_url: String) -> AppResult<Vec<crate::domain::AgentImportOutcome>> {
-        crate::adapters::agents::import_from_github(self.router.extensions().maestro_dir(), &repo_url).await
+    pub async fn import_agents_github(
+        &self,
+        repo_url: String,
+    ) -> AppResult<Vec<crate::domain::AgentImportOutcome>> {
+        crate::adapters::agents::import_from_github(
+            self.router.extensions().maestro_dir(),
+            &repo_url,
+        )
+        .await
     }
 
     /// 全局子智能体默认（~/.maestro/agents.json）；每次 spawn 读取——文件仅数百字节。
@@ -2449,11 +2836,17 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         crate::adapters::agents::load_defaults(self.router.extensions().maestro_dir())
     }
 
-    pub async fn save_agent_defaults(&self, defaults: crate::domain::SubagentDefaults) -> AppResult<()> {
+    pub async fn save_agent_defaults(
+        &self,
+        defaults: crate::domain::SubagentDefaults,
+    ) -> AppResult<()> {
         crate::adapters::agents::save_defaults(self.router.extensions().maestro_dir(), &defaults)
     }
 
-    pub async fn run_change_summary(&self, run_id: i64) -> AppResult<crate::domain::RunChangeSummary> {
+    pub async fn run_change_summary(
+        &self,
+        run_id: i64,
+    ) -> AppResult<crate::domain::RunChangeSummary> {
         // Keep DB-side files/state, but report net additions/deletions over the
         // merged per-path diff (first before → last after) so the summary card
         // matches the diff the review panel actually renders.
@@ -2479,7 +2872,10 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         }
     }
 
-    pub async fn preview_revert_run_changes(&self, run_id: i64) -> AppResult<crate::domain::RevertPreview> {
+    pub async fn preview_revert_run_changes(
+        &self,
+        run_id: i64,
+    ) -> AppResult<crate::domain::RevertPreview> {
         let changes = self.database.run_changes(run_id).await?;
         let session_id = self
             .database
@@ -2492,21 +2888,44 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             Some(id) => self.workspace_root_for_session(id).await,
             None => self.router.workspace_root().await,
         };
-        self.router.preview_revert_changes(root.as_deref(), &changes).await
+        self.router
+            .preview_revert_changes(root.as_deref(), &changes)
+            .await
     }
 
-    pub async fn revert_run_changes(&self, run_id: i64, session_id: i64) -> AppResult<crate::domain::RevertResult> {
+    pub async fn revert_run_changes(
+        &self,
+        run_id: i64,
+        session_id: i64,
+    ) -> AppResult<crate::domain::RevertResult> {
         let changes = self.database.run_changes(run_id).await?;
         let root = self.workspace_root_for_session(session_id).await;
-        let result = self.router.revert_changes(root.as_deref(), &changes).await?;
-        let _ = self.database.mark_run_changes_reverted(run_id, &result.reverted).await;
-        let _ = self.database.record_tool(run_id, "revert_run_changes".into(), format!("reverted {} files", result.reverted.len()), true).await;
+        let result = self
+            .router
+            .revert_changes(root.as_deref(), &changes)
+            .await?;
+        let _ = self
+            .database
+            .mark_run_changes_reverted(run_id, &result.reverted)
+            .await;
+        let _ = self
+            .database
+            .record_tool(
+                run_id,
+                "revert_run_changes".into(),
+                format!("reverted {} files", result.reverted.len()),
+                true,
+            )
+            .await;
         let mut state = self.state.lock().await;
         self.emit_locked(&mut state, EventData::WorkspaceChanged);
         Ok(result)
     }
 
-    pub async fn activity_snapshot(&self, project_id: Option<i64>) -> AppResult<crate::domain::ActivitySnapshot> {
+    pub async fn activity_snapshot(
+        &self,
+        project_id: Option<i64>,
+    ) -> AppResult<crate::domain::ActivitySnapshot> {
         self.database.activity_snapshot(project_id).await
     }
 
@@ -2527,10 +2946,7 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 .await?
                 .ok_or_else(|| "请先新建项目".to_string())?,
         };
-        let session = self
-            .database
-            .create_session_in_project(project_id)
-            .await?;
+        let session = self.database.create_session_in_project(project_id).await?;
         self.emit_locked(&mut *self.state.lock().await, EventData::SessionsChanged);
         Ok(session)
     }
@@ -2647,7 +3063,11 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             .list_projects()
             .await
             .ok()
-            .and_then(|projects| projects.into_iter().find(|project| project.id == project_id))
+            .and_then(|projects| {
+                projects
+                    .into_iter()
+                    .find(|project| project.id == project_id)
+            })
             .and_then(|project| project.path);
         self.database.delete_project(project_id).await?;
         if let Some(path) = project_path {
@@ -2746,7 +3166,9 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             }),
         }
         match state.parts.last_mut() {
-            Some(part) if part.kind == "reasoning" && part.ended_at.is_none() => part.text.push_str(&token),
+            Some(part) if part.kind == "reasoning" && part.ended_at.is_none() => {
+                part.text.push_str(&token)
+            }
             _ => state.parts.push(RunPart {
                 kind: "reasoning".into(),
                 text: token.clone(),
@@ -2755,10 +3177,7 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 ended_at: None,
             }),
         }
-        self.emit_locked(
-            &mut state,
-            EventData::Reasoning { run_id, token },
-        );
+        self.emit_locked(&mut state, EventData::Reasoning { run_id, token });
     }
 
     /// 空轮取证：模型以零正文零调用完成一轮时落 `turn_empty` 审计行，
@@ -2870,11 +3289,20 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
     /// 自己的上下文窗口，不能覆盖父会话的 context pressure（ZCode
     /// `shouldUseModelUsageForContext`：只有主会话请求的 inputTokens 才
     /// 代表可见上下文）——否则子调用的小 prompt 会把上下文环打成 0%。
-    pub(crate) async fn report_subagent_metrics(&self, metrics: RunMetrics, persist: bool) -> AppResult<()> {
+    pub(crate) async fn report_subagent_metrics(
+        &self,
+        metrics: RunMetrics,
+        persist: bool,
+    ) -> AppResult<()> {
         self.report_metrics_inner(metrics, persist, false).await
     }
 
-    async fn report_metrics_inner(&self, metrics: RunMetrics, persist: bool, main_conversation: bool) -> AppResult<()> {
+    async fn report_metrics_inner(
+        &self,
+        metrics: RunMetrics,
+        persist: bool,
+        main_conversation: bool,
+    ) -> AppResult<()> {
         let cumulative = {
             let mut map = self.metrics_acc.lock().unwrap();
             let acc = map.entry(metrics.run_id).or_default();
@@ -2903,7 +3331,8 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     acc.first += first;
                     acc.ttft_steps += 1;
                 }
-                if let (Some(first), Some(output)) = (metrics.first_token_ms, metrics.output_tokens) {
+                if let (Some(first), Some(output)) = (metrics.first_token_ms, metrics.output_tokens)
+                {
                     acc.decode_ms += metrics.elapsed_ms.saturating_sub(first);
                     acc.decode_tokens += output;
                 }
@@ -2922,7 +3351,9 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 // Live view: 已完成请求的累计值 + 当前请求的成对贡献；
                 // 未上报 usage 的在途请求不进 decode 对，数字不回退漂移。
                 let (pair_ms, pair_tokens) = match (metrics.first_token_ms, metrics.output_tokens) {
-                    (Some(first), Some(output)) => (metrics.elapsed_ms.saturating_sub(first), output),
+                    (Some(first), Some(output)) => {
+                        (metrics.elapsed_ms.saturating_sub(first), output)
+                    }
                     _ => (0, 0),
                 };
                 RunMetrics {
@@ -2955,7 +3386,9 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         }
         self.emit_locked(
             &mut *self.state.lock().await,
-            EventData::Metrics { metrics: cumulative },
+            EventData::Metrics {
+                metrics: cumulative,
+            },
         );
         Ok(())
     }
@@ -2974,7 +3407,11 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         self.report_usage_sample_inner(metrics, false).await
     }
 
-    async fn report_usage_sample_inner(&self, metrics: RunMetrics, main_conversation: bool) -> AppResult<()> {
+    async fn report_usage_sample_inner(
+        &self,
+        metrics: RunMetrics,
+        main_conversation: bool,
+    ) -> AppResult<()> {
         let cumulative = {
             let mut map = self.metrics_acc.lock().unwrap();
             let acc = map.entry(metrics.run_id).or_default();
@@ -2996,7 +3433,9 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         };
         self.emit_locked(
             &mut *self.state.lock().await,
-            EventData::Metrics { metrics: cumulative },
+            EventData::Metrics {
+                metrics: cumulative,
+            },
         );
         Ok(())
     }
@@ -3142,13 +3581,17 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         // ever trimmed and handed to the credential store.
         let config = match &config {
             crate::domain::ConnectorConfig::Trello => config.clone(),
-            crate::domain::ConnectorConfig::Jira { base_url, email } => crate::domain::ConnectorConfig::Jira {
-                base_url: crate::domain::validate_base_url(base_url, "Jira ")?,
-                email: crate::domain::validate_email(email)?,
-            },
-            crate::domain::ConnectorConfig::Outline { base_url } => crate::domain::ConnectorConfig::Outline {
-                base_url: crate::domain::validate_base_url(base_url, "Outline ")?,
-            },
+            crate::domain::ConnectorConfig::Jira { base_url, email } => {
+                crate::domain::ConnectorConfig::Jira {
+                    base_url: crate::domain::validate_base_url(base_url, "Jira ")?,
+                    email: crate::domain::validate_email(email)?,
+                }
+            }
+            crate::domain::ConnectorConfig::Outline { base_url } => {
+                crate::domain::ConnectorConfig::Outline {
+                    base_url: crate::domain::validate_base_url(base_url, "Outline ")?,
+                }
+            }
         };
         let existing = match connector_id {
             Some(id) => {
@@ -3163,8 +3606,13 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             None => None,
         };
         let secret_input = crate::domain::ConnectorSecrets {
-            api_key: api_key.and_then(|value| { let trimmed = value.trim().to_string(); (!trimmed.is_empty()).then_some(trimmed) }),
-            token: token.map(|value| value.trim().to_string()).unwrap_or_default(),
+            api_key: api_key.and_then(|value| {
+                let trimmed = value.trim().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }),
+            token: token
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default(),
         };
         let secret = if secret_input.token.is_empty() {
             match existing {
@@ -3206,7 +3654,10 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 let crate::domain::ConnectorConfig::Outline { base_url } = &config else {
                     return Err("Outline 配置不完整".into());
                 };
-                let client = crate::adapters::outline::OutlineClient::new(base_url.clone(), secret.token.clone())?;
+                let client = crate::adapters::outline::OutlineClient::new(
+                    base_url.clone(),
+                    secret.token.clone(),
+                )?;
                 client
                     .validate()
                     .await
@@ -3217,7 +3668,11 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         let config_json = Some(serde_json::to_string(&config).map_err(|error| error.to_string())?);
         let id = match existing {
             Some(id) => {
-                if !self.database.update_connector(id, name, enabled, poll_seconds, config_json).await? {
+                if !self
+                    .database
+                    .update_connector(id, name, enabled, poll_seconds, config_json)
+                    .await?
+                {
                     return Err("连接器不存在".into());
                 }
                 id
@@ -3232,7 +3687,10 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             }
         };
         let secret_json = serde_json::to_string(&secret).map_err(|error| error.to_string())?;
-        if let Err(error) = self.credentials.save(&connector_credential_key(id), &secret_json) {
+        if let Err(error) = self
+            .credentials
+            .save(&connector_credential_key(id), &secret_json)
+        {
             if existing.is_none() {
                 let _ = self.database.delete_connector(id).await;
             }
@@ -3255,7 +3713,10 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             return Err("连接器不存在".into());
         }
         self.connector_backoff.lock().unwrap().remove(&id);
-        self.outline_document_cache.lock().unwrap().retain(|(connector, _), _| *connector != id);
+        self.outline_document_cache
+            .lock()
+            .unwrap()
+            .retain(|(connector, _), _| *connector != id);
         self.connector_failures.lock().unwrap().remove(&id);
         self.emit_connector_event(EventData::ConnectorsChanged);
         Ok(())
@@ -3278,8 +3739,7 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             .get(&connector_credential_key(id))?
             .or(self.credentials.get(&legacy_trello_credential_key(id))?)
             .ok_or("凭据未配置，请重新连接")?;
-        serde_json::from_str(&stored)
-            .map_err(|_| "凭据无法解析，请重新连接".to_string())
+        serde_json::from_str(&stored).map_err(|_| "凭据无法解析，请重新连接".to_string())
     }
 
     async fn trello_client(&self, id: i64) -> AppResult<crate::adapters::trello::TrelloClient> {
@@ -3316,12 +3776,18 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
     /// List the syncable resources of a connector, merged with the persisted
     /// selection. The shape is uniform across kinds; kind-specific metadata
     /// stays out of v1.
-    pub async fn list_connector_resources(&self, connector_id: i64) -> AppResult<Vec<crate::domain::ConnectorResource>> {
+    pub async fn list_connector_resources(
+        &self,
+        connector_id: i64,
+    ) -> AppResult<Vec<crate::domain::ConnectorResource>> {
         let Some((kind, _, _)) = self.database.connector_basics(connector_id).await? else {
             return Err("连接器不存在".into());
         };
         let resource_type = kind.resource_type();
-        let selected_rows = self.database.selected_resource_rows(connector_id, resource_type).await?;
+        let selected_rows = self
+            .database
+            .selected_resource_rows(connector_id, resource_type)
+            .await?;
         let selected: HashSet<String> = selected_rows.iter().map(|(id, _, _)| id.clone()).collect();
         match kind {
             ConnectorKind::Trello => {
@@ -3348,7 +3814,13 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                         let _ = error;
                         Ok(selected_rows
                             .into_iter()
-                            .map(|(id, name, url)| crate::domain::ConnectorResource { id, name, url, selected: true, archived: false })
+                            .map(|(id, name, url)| crate::domain::ConnectorResource {
+                                id,
+                                name,
+                                url,
+                                selected: true,
+                                archived: false,
+                            })
                             .collect())
                     }
                     Err(error) => Err(crate::adapters::trello::error_message(&error)),
@@ -3423,7 +3895,9 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         if rows.len() > MAX_SELECTED_BOARDS {
             return Err(format!("最多只能同步 {MAX_SELECTED_BOARDS} 个资源"));
         }
-        self.database.set_resource_selection(connector_id, resource_type, rows).await?;
+        self.database
+            .set_resource_selection(connector_id, resource_type, rows)
+            .await?;
         self.emit_connector_event(EventData::ConnectorsChanged);
         self.trigger_connector_sync(connector_id);
         Ok(())
@@ -3451,12 +3925,16 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 ConnectorKind::Trello => serde_json::from_str::<TrelloBoardSnapshot>(json)
                     .map(crate::domain::ConnectorSnapshot::TrelloBoard)
                     .map_err(|error| error.to_string()),
-                ConnectorKind::Jira => serde_json::from_str::<crate::domain::JiraBoardSnapshot>(json)
-                    .map(crate::domain::ConnectorSnapshot::JiraBoard)
-                    .map_err(|error| error.to_string()),
-                ConnectorKind::Outline => serde_json::from_str::<crate::domain::OutlineCollectionSnapshot>(json)
-                    .map(crate::domain::ConnectorSnapshot::OutlineCollection)
-                    .map_err(|error| error.to_string()),
+                ConnectorKind::Jira => {
+                    serde_json::from_str::<crate::domain::JiraBoardSnapshot>(json)
+                        .map(crate::domain::ConnectorSnapshot::JiraBoard)
+                        .map_err(|error| error.to_string())
+                }
+                ConnectorKind::Outline => {
+                    serde_json::from_str::<crate::domain::OutlineCollectionSnapshot>(json)
+                        .map(crate::domain::ConnectorSnapshot::OutlineCollection)
+                        .map_err(|error| error.to_string())
+                }
             }
         };
         parse(&json).map(Some)
@@ -3492,7 +3970,11 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         *guard = Some(tauri::async_runtime::spawn(async move {
             loop {
                 let now = crate::domain::unix_now();
-                let ids = kernel.database.connector_ids_enabled().await.unwrap_or_default();
+                let ids = kernel
+                    .database
+                    .connector_ids_enabled()
+                    .await
+                    .unwrap_or_default();
                 for id in ids {
                     let due = kernel
                         .connector_backoff
@@ -3536,19 +4018,36 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     .lock()
                     .unwrap()
                     .insert(connector_id, crate::domain::unix_now() + poll as i64);
-                self.connector_failures.lock().unwrap().remove(&connector_id);
-                self.update_connector_state_if_changed(connector_id, ConnectorStatus::Connected, None, true)
-                    .await?;
+                self.connector_failures
+                    .lock()
+                    .unwrap()
+                    .remove(&connector_id);
+                self.update_connector_state_if_changed(
+                    connector_id,
+                    ConnectorStatus::Connected,
+                    None,
+                    true,
+                )
+                .await?;
             }
             Err(message) => {
                 let failures = {
                     let mut guard = self.connector_failures.lock().unwrap();
-                    let next = guard.get(&connector_id).copied().unwrap_or(0).saturating_add(1);
+                    let next = guard
+                        .get(&connector_id)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1);
                     guard.insert(connector_id, next);
                     next
                 };
-                let exponential = 30i64.saturating_mul(2i64.saturating_pow(failures.saturating_sub(1).min(4)));
-                let backoff = if message.contains("过于频繁") { 300 } else { exponential.min(300) };
+                let exponential =
+                    30i64.saturating_mul(2i64.saturating_pow(failures.saturating_sub(1).min(4)));
+                let backoff = if message.contains("过于频繁") {
+                    300
+                } else {
+                    exponential.min(300)
+                };
                 self.connector_backoff
                     .lock()
                     .unwrap()
@@ -3569,7 +4068,8 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
     /// happens only in the same conditional SQLite write as the snapshot, so a
     /// failed commit cannot lose the invalidation.
     async fn sync_connector_inner(&self, connector_id: i64) -> AppResult<()> {
-        let Some((kind, enabled, _poll)) = self.database.connector_basics(connector_id).await? else {
+        let Some((kind, enabled, _poll)) = self.database.connector_basics(connector_id).await?
+        else {
             return Err("连接器不存在".into());
         };
         if !enabled {
@@ -3587,7 +4087,10 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
     /// zeroed. Unchanged data produces no SQLite write and no broadcast.
     async fn sync_jira_connector(&self, connector_id: i64) -> AppResult<()> {
         let client = self.jira_client(connector_id).await?;
-        let boards = self.database.selected_resource_keys(connector_id, "jira_board").await?;
+        let boards = self
+            .database
+            .selected_resource_keys(connector_id, "jira_board")
+            .await?;
         for board_id in boards {
             let snapshot = client
                 .board_snapshot(&board_id)
@@ -3601,7 +4104,9 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             // would defeat change detection. format_version upgrades count as changes.
             let canonical = |json: &str| -> Option<String> {
                 let mut value = serde_json::from_str::<serde_json::Value>(json).ok()?;
-                value.as_object_mut()?.insert("syncedAt".into(), serde_json::Value::from(0));
+                value
+                    .as_object_mut()?
+                    .insert("syncedAt".into(), serde_json::Value::from(0));
                 serde_json::to_string(&value).ok()
             };
             let payload = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
@@ -3641,7 +4146,10 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
     /// reader view through `outline_document`.
     async fn sync_outline_connector(&self, connector_id: i64) -> AppResult<()> {
         let client = self.outline_client(connector_id).await?;
-        let rows = self.database.selected_resource_rows(connector_id, "outline_collection").await?;
+        let rows = self
+            .database
+            .selected_resource_rows(connector_id, "outline_collection")
+            .await?;
         for (collection_id, name, url) in rows {
             let mut snapshot = client
                 .collection_snapshot(&collection_id)
@@ -3657,7 +4165,9 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 .await?;
             let canonical = |json: &str| -> Option<String> {
                 let mut value = serde_json::from_str::<serde_json::Value>(json).ok()?;
-                value.as_object_mut()?.insert("syncedAt".into(), serde_json::Value::from(0));
+                value
+                    .as_object_mut()?
+                    .insert("syncedAt".into(), serde_json::Value::from(0));
                 serde_json::to_string(&value).ok()
             };
             let payload = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
@@ -3694,9 +4204,15 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
 
     /// Document bodies are lazily fetched and cached in memory for five
     /// minutes; a wiki page can be large and is only needed when read.
-    pub async fn outline_document(&self, connector_id: i64, document_id: String) -> AppResult<crate::domain::OutlineDocument> {
+    pub async fn outline_document(
+        &self,
+        connector_id: i64,
+        document_id: String,
+    ) -> AppResult<crate::domain::OutlineDocument> {
         let cache_key = (connector_id, document_id.clone());
-        if let Some((fetched_at, document)) = self.outline_document_cache.lock().unwrap().get(&cache_key) {
+        if let Some((fetched_at, document)) =
+            self.outline_document_cache.lock().unwrap().get(&cache_key)
+        {
             if crate::domain::unix_now() - fetched_at < 300 {
                 return Ok(document.clone());
             }
@@ -3718,7 +4234,10 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
     /// reconciliation. Jira/Outline use the simpler hash-compared full refresh.
     async fn sync_trello_connector(&self, connector_id: i64) -> AppResult<()> {
         let client = self.trello_client(connector_id).await?;
-        let boards = self.database.selected_resource_keys(connector_id, "trello_board").await?;
+        let boards = self
+            .database
+            .selected_resource_keys(connector_id, "trello_board")
+            .await?;
         for board_id in boards {
             let existing = self
                 .database
@@ -3736,7 +4255,11 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
             let format_upgrade_needed = existing
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.format_version < 2);
-            let should_refresh = if existing.is_none() || cursor.is_none() || reconciliation_due || format_upgrade_needed {
+            let should_refresh = if existing.is_none()
+                || cursor.is_none()
+                || reconciliation_due
+                || format_upgrade_needed
+            {
                 true
             } else {
                 client
@@ -3757,7 +4280,8 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                     .map_err(|error| crate::adapters::trello::error_message(&error))?;
                 let resource_key = snapshot.board_id.clone();
                 let synced_at = crate::domain::unix_now();
-                let payload = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
+                let payload =
+                    serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
                 if self
                     .database
                     .save_resource_snapshot(
@@ -3803,9 +4327,8 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
         self.database
             .set_connector_state(connector_id, status, error.clone(), synced)
             .await?;
-        let changed = before.is_none_or(|connector| {
-            connector.status != status || connector.last_error != error
-        });
+        let changed = before
+            .is_none_or(|connector| connector.status != status || connector.last_error != error);
         if changed {
             self.emit_connector_event(EventData::ConnectorsChanged);
         }
@@ -3821,9 +4344,9 @@ fn format_subagent_reports(traces: &[SubagentView]) -> String {
                 let _ = control.cancel.send(true);
                 if let Some(pending) = control.pending.take() {
                     let _ = pending.responder.send(ApprovalResponse {
-                    decision: ApprovalDecision::Deny,
-                    feedback: None,
-                });
+                        decision: ApprovalDecision::Deny,
+                        feedback: None,
+                    });
                 }
                 control.done.clone()
             })
@@ -3900,7 +4423,8 @@ mod tests {
             _tools: &'a [crate::domain::ToolSpec],
             _cancel: &'a mut watch::Receiver<bool>,
             events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
-        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
             Box::pin(async move {
                 use crate::adapters::llm::{StreamEvent, TurnOutcome};
                 let _ = events.send(StreamEvent::Token("Hello".into()));
@@ -3958,7 +4482,10 @@ mod tests {
     async fn run_guard_rejects_parallel_runs_mode_changes_and_wrong_ids() {
         let (kernel, _) = test_kernel().await;
         let (id, _rx) = seed_run(&kernel).await;
-        assert!(kernel.start_model(1, "parallel".into(), Vec::new(), test_config()).await.is_err());
+        assert!(kernel
+            .start_model(1, "parallel".into(), Vec::new(), test_config())
+            .await
+            .is_err());
         assert!(kernel.set_mode(Mode::Execute).await.is_err());
         assert!(kernel.cancel(id + 1).await.is_ok());
         assert!(kernel.authorize_tool(id, "apply_patch").await.is_err());
@@ -4029,14 +4556,20 @@ mod tests {
             kernel.snapshot().await.last_run.unwrap().status,
             RunStatus::Cancelled
         );
-        assert!(kernel.start_model(1, "late".into(), Vec::new(), test_config()).await.is_err());
+        assert!(kernel
+            .start_model(1, "late".into(), Vec::new(), test_config())
+            .await
+            .is_err());
         assert!(kernel.set_mode(Mode::Execute).await.is_err());
     }
 
     #[tokio::test]
     async fn validates_prompts_on_the_backend() {
         let (kernel, _) = test_kernel().await;
-        assert!(kernel.start_model(1, "  ".into(), Vec::new(), test_config()).await.is_err());
+        assert!(kernel
+            .start_model(1, "  ".into(), Vec::new(), test_config())
+            .await
+            .is_err());
         assert!(kernel
             .start_model(1, "x".repeat(8193), Vec::new(), test_config())
             .await
@@ -4201,15 +4734,9 @@ mod tests {
     async fn cancelled_plans_cannot_be_approved() {
         let (kernel, _) = test_kernel().await;
         let (id, _receiver) = seed_run(&kernel).await;
-        let card = kernel
-            .publish_plan(id, draft("cancelled"))
-            .await
-            .unwrap();
+        let card = kernel.publish_plan(id, draft("cancelled")).await.unwrap();
         kernel.cancel(id).await.unwrap();
-        assert!(kernel
-            .publish_plan(id, draft("late"))
-            .await
-            .is_err());
+        assert!(kernel.publish_plan(id, draft("late")).await.is_err());
         kernel.finish(id, RunStatus::Cancelled, None).await;
         assert_eq!(
             kernel.session_detail(card.session_id).await.unwrap().plans[0].status,
@@ -4251,7 +4778,10 @@ mod tests {
         assert!(!snapshot.ready);
         assert_eq!(snapshot.active_run.unwrap().status, RunStatus::Failed);
         assert!(kernel.create_session(None).await.is_err());
-        assert!(kernel.start_model(1, "late".into(), Vec::new(), test_config()).await.is_err());
+        assert!(kernel
+            .start_model(1, "late".into(), Vec::new(), test_config())
+            .await
+            .is_err());
         assert!(kernel.authorize_tool(id, "read_session").await.is_err());
         assert!(events
             .lock()
@@ -4291,7 +4821,9 @@ mod tests {
             .into_iter()
             .find(|tool| tool.name == "run_command")
             .unwrap();
-        assert!(run_command.parameters["properties"].get("background").is_none());
+        assert!(run_command.parameters["properties"]
+            .get("background")
+            .is_none());
         for mode in [Mode::Code, Mode::Confirm, Mode::Auto] {
             let names: Vec<String> = kernel
                 .agent_tools(mode, None)
@@ -4325,7 +4857,9 @@ mod tests {
         let steps = emitted
             .iter()
             .find_map(|event| match &event.data {
-                EventData::TaskPlanUpdated { steps, run_id, .. } if *run_id == id => Some(steps.clone()),
+                EventData::TaskPlanUpdated { steps, run_id, .. } if *run_id == id => {
+                    Some(steps.clone())
+                }
                 _ => None,
             })
             .expect("task_plan_updated must be emitted");
@@ -4339,10 +4873,7 @@ mod tests {
         kernel.shutdown().await.unwrap();
     }
 
-    async fn wait_for_phase(
-        events: &Arc<StdMutex<Vec<KernelEvent>>>,
-        phase: ToolPhase,
-    ) {
+    async fn wait_for_phase(events: &Arc<StdMutex<Vec<KernelEvent>>>, phase: ToolPhase) {
         wait_for_phase_count(events, phase, 1).await;
     }
 
@@ -4387,7 +4918,10 @@ mod tests {
                 .await
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
-        kernel.resolve_approval(id, ApprovalDecision::AllowOnce, CommandScope::Prefix, None).await.unwrap();
+        kernel
+            .resolve_approval(id, ApprovalDecision::AllowOnce, CommandScope::Prefix, None)
+            .await
+            .unwrap();
         assert!(call.await.unwrap().is_ok());
         assert_eq!(
             std::fs::read_to_string(workspace.path().join("a.txt")).unwrap(),
@@ -4409,7 +4943,9 @@ mod tests {
             "write_file".to_string(),
             r#"{"path":"pinned.txt","content":"x"}"#.to_string(),
         )];
-        let results = kernel.execute_tool_calls_as(id, &calls, Some(Mode::Plan)).await;
+        let results = kernel
+            .execute_tool_calls_as(id, &calls, Some(Mode::Plan))
+            .await;
         assert!(results[0].is_err());
         assert!(!workspace.path().join("pinned.txt").exists());
         kernel.finish(id, RunStatus::Cancelled, None).await;
@@ -4453,8 +4989,14 @@ mod tests {
         kernel.register_subagent_cancel("sa-1".into(), tx1);
         kernel.register_subagent_cancel("sa-2".into(), tx2);
         kernel.cancel(1).await.unwrap();
-        assert!(*rx1.borrow_and_update(), "sa-1 must be cancelled with the parent");
-        assert!(*rx2.borrow_and_update(), "sa-2 must be cancelled with the parent");
+        assert!(
+            *rx1.borrow_and_update(),
+            "sa-1 must be cancelled with the parent"
+        );
+        assert!(
+            *rx2.borrow_and_update(),
+            "sa-2 must be cancelled with the parent"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -4466,7 +5008,10 @@ mod tests {
         // currently active one (the documented idempotent contract).
         kernel.cancel(id + 10_000).await.unwrap();
         assert!(!kernel.is_cancelled(id).await);
-        assert!(!*receiver.borrow_and_update(), "stale id must not fire the active control channel");
+        assert!(
+            !*receiver.borrow_and_update(),
+            "stale id must not fire the active control channel"
+        );
         kernel.cancel(id).await.unwrap();
         assert!(kernel.is_cancelled(id).await);
         kernel.shutdown().await.unwrap();
@@ -4480,11 +5025,18 @@ mod tests {
         // run's stop — the cascade is scoped, not global.
         let mut foreign = subagent_fixture("sa-other", SubagentStatus::Running);
         foreign.run_id = id + 10_000;
-        kernel.subagents.lock().unwrap().insert(foreign.id.clone(), foreign);
+        kernel
+            .subagents
+            .lock()
+            .unwrap()
+            .insert(foreign.id.clone(), foreign);
         let (foreign_tx, mut foreign_rx) = tokio::sync::watch::channel(false);
         kernel.register_subagent_cancel("sa-other".into(), foreign_tx);
         kernel.cancel(id).await.unwrap();
-        assert!(!*foreign_rx.borrow_and_update(), "foreign-run child must not be cancelled");
+        assert!(
+            !*foreign_rx.borrow_and_update(),
+            "foreign-run child must not be cancelled"
+        );
         assert_eq!(
             kernel.subagents.lock().unwrap()["sa-other"].status,
             SubagentStatus::Running
@@ -4495,13 +5047,23 @@ mod tests {
     #[tokio::test]
     async fn cancel_marks_running_subagent_traces_cancelled() {
         let (kernel, _events) = test_kernel().await;
-        kernel.subagents.lock().unwrap().insert("sa-1".into(), subagent_fixture("sa-1", SubagentStatus::Running));
-        kernel.subagents.lock().unwrap().insert("sa-2".into(), subagent_fixture("sa-2", SubagentStatus::Completed));
+        kernel.subagents.lock().unwrap().insert(
+            "sa-1".into(),
+            subagent_fixture("sa-1", SubagentStatus::Running),
+        );
+        kernel.subagents.lock().unwrap().insert(
+            "sa-2".into(),
+            subagent_fixture("sa-2", SubagentStatus::Completed),
+        );
         kernel.cancel(1).await.unwrap();
         {
             let map = kernel.subagents.lock().unwrap();
             assert_eq!(map["sa-1"].status, SubagentStatus::Cancelled);
-            assert_eq!(map["sa-2"].status, SubagentStatus::Completed, "finished children must not be touched");
+            assert_eq!(
+                map["sa-2"].status,
+                SubagentStatus::Completed,
+                "finished children must not be touched"
+            );
         }
         kernel.shutdown().await.unwrap();
     }
@@ -4509,20 +5071,29 @@ mod tests {
     #[tokio::test]
     async fn cancel_subagent_works_after_the_parent_run_finished() {
         let (kernel, _events) = test_kernel().await;
-        kernel.subagents.lock().unwrap().insert("sa-1".into(), subagent_fixture("sa-1", SubagentStatus::Running));
+        kernel.subagents.lock().unwrap().insert(
+            "sa-1".into(),
+            subagent_fixture("sa-1", SubagentStatus::Running),
+        );
         let (tx, mut rx) = tokio::sync::watch::channel(false);
         kernel.register_subagent_cancel("sa-1".into(), tx);
         // No active run: the stop button must still work.
         kernel.cancel_subagent(1, "sa-1").await.unwrap();
         assert!(*rx.borrow_and_update());
-        assert_eq!(kernel.subagents.lock().unwrap()["sa-1"].status, SubagentStatus::Cancelled);
+        assert_eq!(
+            kernel.subagents.lock().unwrap()["sa-1"].status,
+            SubagentStatus::Cancelled
+        );
         kernel.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn cancel_subagent_is_idempotent() {
         let (kernel, _events) = test_kernel().await;
-        kernel.subagents.lock().unwrap().insert("sa-1".into(), subagent_fixture("sa-1", SubagentStatus::Cancelled));
+        kernel.subagents.lock().unwrap().insert(
+            "sa-1".into(),
+            subagent_fixture("sa-1", SubagentStatus::Cancelled),
+        );
         kernel.cancel_subagent(1, "sa-1").await.unwrap();
         kernel.cancel_subagent(1, "sa-1").await.unwrap();
         {
@@ -4712,7 +5283,9 @@ mod tests {
         assert_eq!(metrics.input_tokens, Some(60));
         assert_eq!(metrics.output_tokens, Some(500));
         assert_eq!(metrics.cache_hit_tokens, Some(5));
-        kernel.finish(run_id, RunStatus::Failed, Some("断流".into())).await;
+        kernel
+            .finish(run_id, RunStatus::Failed, Some("断流".into()))
+            .await;
         kernel.shutdown().await.unwrap();
     }
 
@@ -4749,11 +5322,20 @@ mod tests {
         let mut child = base.clone();
         child.input_tokens = Some(2_000);
         child.output_tokens = Some(50);
-        kernel.report_subagent_metrics(child.clone(), false).await.unwrap();
-        kernel.report_subagent_metrics(child.clone(), true).await.unwrap();
+        kernel
+            .report_subagent_metrics(child.clone(), false)
+            .await
+            .unwrap();
+        kernel
+            .report_subagent_metrics(child.clone(), true)
+            .await
+            .unwrap();
         let mut child_sample = child;
         child_sample.input_tokens = Some(2_500);
-        kernel.report_subagent_usage_sample(child_sample).await.unwrap();
+        kernel
+            .report_subagent_usage_sample(child_sample)
+            .await
+            .unwrap();
         let last = || {
             events
                 .lock()
@@ -4781,9 +5363,18 @@ mod tests {
 
     #[test]
     fn audit_labels_prefer_the_strongest_reason() {
-        assert_eq!(Kernel::audit_label(AuditKind::RuleApproved), "auto-approved");
-        assert_eq!(Kernel::audit_label(AuditKind::SessionGranted), "session granted");
-        assert_eq!(Kernel::audit_label(AuditKind::ReadOnlyAllowlist), "read-only allowlist");
+        assert_eq!(
+            Kernel::audit_label(AuditKind::RuleApproved),
+            "auto-approved"
+        );
+        assert_eq!(
+            Kernel::audit_label(AuditKind::SessionGranted),
+            "session granted"
+        );
+        assert_eq!(
+            Kernel::audit_label(AuditKind::ReadOnlyAllowlist),
+            "read-only allowlist"
+        );
         assert_eq!(Kernel::audit_label(AuditKind::Autonomous), "autonomous");
         assert_eq!(Kernel::audit_label(AuditKind::Extension), "extension");
     }
@@ -4808,7 +5399,10 @@ mod tests {
             assert!(
                 !events.iter().any(|event| matches!(
                     &event.data,
-                    EventData::ToolCall { phase: ToolPhase::AwaitingApproval, .. }
+                    EventData::ToolCall {
+                        phase: ToolPhase::AwaitingApproval,
+                        ..
+                    }
                 )),
                 "an allowlisted read command must not ask for approval"
             );
@@ -4847,7 +5441,13 @@ mod tests {
             .unwrap()
             .iter()
             .filter(|event| {
-                matches!(&event.data, EventData::ToolCall { phase: ToolPhase::AwaitingApproval, .. })
+                matches!(
+                    &event.data,
+                    EventData::ToolCall {
+                        phase: ToolPhase::AwaitingApproval,
+                        ..
+                    }
+                )
             })
             .count()
     }
@@ -4867,7 +5467,10 @@ mod tests {
                     id,
                     &[
                         ("run_command".into(), r#"{"command":"git push"}"#.into()),
-                        ("run_command".into(), r#"{"command":"git push --force"}"#.into()),
+                        (
+                            "run_command".into(),
+                            r#"{"command":"git push --force"}"#.into(),
+                        ),
                     ],
                 )
                 .await
@@ -4919,7 +5522,11 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|result| result.is_err()));
         assert!(results.iter().all(|result| {
-            result.as_ref().unwrap_err().to_string().contains("不要推送")
+            result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("不要推送")
         }));
         assert_eq!(awaiting_count(&events), 1);
         kernel.finish(id, RunStatus::Cancelled, None).await;
@@ -4941,7 +5548,10 @@ mod tests {
                     id,
                     &[
                         ("run_command".into(), r#"{"command":"git push"}"#.into()),
-                        ("run_command".into(), r#"{"command":"git push --force"}"#.into()),
+                        (
+                            "run_command".into(),
+                            r#"{"command":"git push --force"}"#.into(),
+                        ),
                     ],
                 )
                 .await
@@ -4986,7 +5596,12 @@ mod tests {
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
         kernel
-            .resolve_approval(id, ApprovalDecision::AllowSession, CommandScope::Exact, None)
+            .resolve_approval(
+                id,
+                ApprovalDecision::AllowSession,
+                CommandScope::Exact,
+                None,
+            )
             .await
             .unwrap();
         let _ = call.await.unwrap();
@@ -5001,7 +5616,11 @@ mod tests {
         let _ = result;
         assert_eq!(awaiting_count(&events), 0);
         // 撤销后恢复风险询问。
-        let grant = ApprovalRule { tool: "*".into(), pattern: "本会话全部放行".into(), prefix: false };
+        let grant = ApprovalRule {
+            tool: "*".into(),
+            pattern: "本会话全部放行".into(),
+            prefix: false,
+        };
         assert!(kernel.revoke_approval_rule(id, &grant).await.unwrap());
         assert!(kernel
             .list_approval_rules(id)
@@ -5029,7 +5648,12 @@ mod tests {
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
         kernel
-            .resolve_approval(id, ApprovalDecision::AllowSession, CommandScope::Exact, None)
+            .resolve_approval(
+                id,
+                ApprovalDecision::AllowSession,
+                CommandScope::Exact,
+                None,
+            )
             .await
             .unwrap();
         let _ = call.await.unwrap();
@@ -5083,7 +5707,8 @@ mod tests {
         assert_eq!(rules[0].tool, "write_file");
         assert_eq!(rules[0].pattern, "a.txt");
         assert!(!rules[0].prefix);
-        let candidate = Kernel::approval_candidate("write_file", r#"{"path":"a.txt","content":"two"}"#);
+        let candidate =
+            Kernel::approval_candidate("write_file", r#"{"path":"a.txt","content":"two"}"#);
         assert!(kernel.is_auto_approved(session_id, &candidate));
 
         assert!(kernel.revoke_approval_rule(id, &rules[0]).await.unwrap());
@@ -5095,9 +5720,12 @@ mod tests {
 
     #[test]
     fn mcp_candidates_are_identified_by_their_full_argument_set() {
-        let first = Kernel::approval_candidate("mcp__fs__write", r#"{"path":"a.txt","content":"one"}"#);
-        let same = Kernel::approval_candidate("mcp__fs__write", r#"{"content":"one","path":"a.txt"}"#);
-        let other = Kernel::approval_candidate("mcp__fs__write", r#"{"path":"a.txt","content":"two"}"#);
+        let first =
+            Kernel::approval_candidate("mcp__fs__write", r#"{"path":"a.txt","content":"one"}"#);
+        let same =
+            Kernel::approval_candidate("mcp__fs__write", r#"{"content":"one","path":"a.txt"}"#);
+        let other =
+            Kernel::approval_candidate("mcp__fs__write", r#"{"path":"a.txt","content":"two"}"#);
         assert!(!first.target.is_empty());
         assert!(first.scopable);
         assert_eq!(first.target, same.target);
@@ -5133,7 +5761,11 @@ mod tests {
         let worker = kernel.clone();
         let call = tokio::spawn(async move {
             worker
-                .execute_model_tool(id, "write_file", r#"{"path":"a.txt","content":"from-model"}"#)
+                .execute_model_tool(
+                    id,
+                    "write_file",
+                    r#"{"path":"a.txt","content":"from-model"}"#,
+                )
                 .await
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
@@ -5171,9 +5803,22 @@ mod tests {
         };
         // Simulate an edit between the revert preview and the write itself by
         // checking the write path directly (the preview would have said safe).
-        assert_eq!(kernel.router.preview_revert_changes(Some(workspace.path()), std::slice::from_ref(&change)).await.unwrap().safe_files.len(), 1);
+        assert_eq!(
+            kernel
+                .router
+                .preview_revert_changes(Some(workspace.path()), std::slice::from_ref(&change))
+                .await
+                .unwrap()
+                .safe_files
+                .len(),
+            1
+        );
         std::fs::write(workspace.path().join("a.txt"), "edited-outside").unwrap();
-        let result = kernel.router.revert_changes(Some(workspace.path()), &[change]).await.unwrap();
+        let result = kernel
+            .router
+            .revert_changes(Some(workspace.path()), &[change])
+            .await
+            .unwrap();
         assert!(result.reverted.is_empty());
         assert_eq!(result.conflicts, vec!["a.txt".to_string()]);
         assert_eq!(
@@ -5199,17 +5844,24 @@ mod tests {
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
         kernel
-            .resolve_approval(id, ApprovalDecision::Deny, CommandScope::Prefix, Some("不要写 b.txt".into()))
+            .resolve_approval(
+                id,
+                ApprovalDecision::Deny,
+                CommandScope::Prefix,
+                Some("不要写 b.txt".into()),
+            )
             .await
             .unwrap();
         let error = call.await.unwrap().unwrap_err();
         assert!(error.contains("不要写 b.txt"), "{error}");
         assert!(!workspace.path().join("b.txt").exists());
-        assert!(events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| matches!(event.data, EventData::ToolCall { phase: ToolPhase::Blocked, .. })));
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event.data,
+            EventData::ToolCall {
+                phase: ToolPhase::Blocked,
+                ..
+            }
+        )));
         kernel.finish(id, RunStatus::Cancelled, None).await;
         kernel.shutdown().await.unwrap();
     }
@@ -5230,7 +5882,12 @@ mod tests {
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
         kernel
-            .resolve_approval(id, ApprovalDecision::AllowAlways, CommandScope::Prefix, None)
+            .resolve_approval(
+                id,
+                ApprovalDecision::AllowAlways,
+                CommandScope::Prefix,
+                None,
+            )
             .await
             .unwrap();
         assert!(first.await.unwrap().is_ok());
@@ -5258,12 +5915,21 @@ mod tests {
         let worker = kernel.clone();
         let first = tokio::spawn(async move {
             worker
-                .execute_model_tool(confirm_run, "write_file", r#"{"path":"a.txt","content":"one"}"#)
+                .execute_model_tool(
+                    confirm_run,
+                    "write_file",
+                    r#"{"path":"a.txt","content":"one"}"#,
+                )
                 .await
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
         kernel
-            .resolve_approval(confirm_run, ApprovalDecision::AllowAlways, CommandScope::Exact, None)
+            .resolve_approval(
+                confirm_run,
+                ApprovalDecision::AllowAlways,
+                CommandScope::Exact,
+                None,
+            )
             .await
             .unwrap();
         assert!(first.await.unwrap().is_ok());
@@ -5271,7 +5937,11 @@ mod tests {
 
         let plan_run = seed_run_in_session(&kernel, session_id, Mode::Plan).await;
         let denied = kernel
-            .execute_model_tool(plan_run, "write_file", r#"{"path":"a.txt","content":"two"}"#)
+            .execute_model_tool(
+                plan_run,
+                "write_file",
+                r#"{"path":"a.txt","content":"two"}"#,
+            )
             .await
             .unwrap_err();
         assert!(denied.contains("Plan Mode blocked"), "{denied}");
@@ -5304,7 +5974,12 @@ mod tests {
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
         kernel
-            .resolve_approval(confirm_run, ApprovalDecision::AllowAlways, CommandScope::Exact, None)
+            .resolve_approval(
+                confirm_run,
+                ApprovalDecision::AllowAlways,
+                CommandScope::Exact,
+                None,
+            )
             .await
             .unwrap();
         assert!(first.await.unwrap().is_ok());
@@ -5340,6 +6015,7 @@ mod tests {
                 .execute_model_tool(plan_run, "run_command", arguments)
                 .await
                 .unwrap_err();
+            assert!(denied.contains("【命令未执行】"), "{denied}");
             assert!(denied.contains("Plan Mode blocked"), "{denied}");
         }
         // 白名单命令直放：无审批环节，直接执行返回输出。
@@ -5347,6 +6023,10 @@ mod tests {
             .execute_model_tool(plan_run, "run_command", r#"{"command":"whoami"}"#)
             .await
             .unwrap();
+        assert!(
+            output.contains("【命令已执行｜runner=direct argv"),
+            "{output}"
+        );
         assert!(output.contains("exit code 0"), "{output}");
         kernel.finish(plan_run, RunStatus::Cancelled, None).await;
         kernel.shutdown().await.unwrap();
@@ -5378,7 +6058,10 @@ mod tests {
             .execute_subagent_tool_calls(plan_run, "sub-plan", &denied, Some(Mode::Plan))
             .await;
         assert!(
-            results[0].as_ref().unwrap_err().contains("Plan Mode blocked"),
+            results[0]
+                .as_ref()
+                .unwrap_err()
+                .contains("Plan Mode blocked"),
             "{:?}",
             results[0]
         );
@@ -5398,12 +6081,21 @@ mod tests {
         let worker = kernel.clone();
         let first = tokio::spawn(async move {
             worker
-                .execute_model_tool(confirm_run, "write_file", r#"{"path":"b.txt","content":"one"}"#)
+                .execute_model_tool(
+                    confirm_run,
+                    "write_file",
+                    r#"{"path":"b.txt","content":"one"}"#,
+                )
                 .await
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
         kernel
-            .resolve_approval(confirm_run, ApprovalDecision::AllowAlways, CommandScope::Exact, None)
+            .resolve_approval(
+                confirm_run,
+                ApprovalDecision::AllowAlways,
+                CommandScope::Exact,
+                None,
+            )
             .await
             .unwrap();
         assert!(first.await.unwrap().is_ok());
@@ -5413,7 +6105,11 @@ mod tests {
         let second_run = seed_run_in_session(&kernel, session_id, Mode::Confirm).await;
         let second = tokio::time::timeout(
             Duration::from_secs(2),
-            kernel.execute_model_tool(second_run, "write_file", r#"{"path":"b.txt","content":"two"}"#),
+            kernel.execute_model_tool(
+                second_run,
+                "write_file",
+                r#"{"path":"b.txt","content":"two"}"#,
+            ),
         )
         .await
         .expect("a session rule must still waive approval outside Plan")
@@ -5432,7 +6128,10 @@ mod tests {
         let gate = kernel.commands.lock().await;
         let cancelled = tokio::time::timeout(Duration::from_millis(200), kernel.cancel(id)).await;
         drop(gate);
-        assert!(cancelled.is_ok(), "cancel must not wait for the command gate");
+        assert!(
+            cancelled.is_ok(),
+            "cancel must not wait for the command gate"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -5476,7 +6175,11 @@ mod tests {
             .await;
         let (id, _rx) = seed_run_mode(&kernel, Mode::Code).await;
         kernel
-            .execute_model_tool(id, "write_file", r#"{"path":"n.txt","content":"a\nb\nc\n"}"#)
+            .execute_model_tool(
+                id,
+                "write_file",
+                r#"{"path":"n.txt","content":"a\nb\nc\n"}"#,
+            )
             .await
             .unwrap();
         kernel
@@ -5488,11 +6191,11 @@ mod tests {
             .unwrap()
             .iter()
             .filter_map(|event| match &event.data {
-                EventData::ToolCall { phase: ToolPhase::Finished, detail, .. }
-                    if detail.contains("write_result") =>
-                {
-                    Some(serde_json::from_str(detail).unwrap())
-                }
+                EventData::ToolCall {
+                    phase: ToolPhase::Finished,
+                    detail,
+                    ..
+                } if detail.contains("write_result") => Some(serde_json::from_str(detail).unwrap()),
                 _ => None,
             })
             .collect();
@@ -5528,7 +6231,10 @@ mod tests {
                 .await
         });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
-        kernel.resolve_approval(id, ApprovalDecision::AllowOnce, CommandScope::Prefix, None).await.unwrap();
+        kernel
+            .resolve_approval(id, ApprovalDecision::AllowOnce, CommandScope::Prefix, None)
+            .await
+            .unwrap();
         let output = call.await.unwrap().unwrap();
         assert!(output.contains("exit code 0"), "{output}");
         assert!(output.trim().len() > "exit code 0".len(), "{output}");
@@ -5541,11 +6247,13 @@ mod tests {
         let (kernel, events) = test_kernel().await;
         let (id, _rx) = seed_run_mode(&kernel, Mode::Confirm).await;
         let worker = kernel.clone();
-        let call = tokio::spawn(async move {
-            worker.execute_model_tool(id, "list_sessions", "{}").await
-        });
+        let call =
+            tokio::spawn(async move { worker.execute_model_tool(id, "list_sessions", "{}").await });
         wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
-        kernel.resolve_approval(id, ApprovalDecision::AllowOnce, CommandScope::Prefix, None).await.unwrap();
+        kernel
+            .resolve_approval(id, ApprovalDecision::AllowOnce, CommandScope::Prefix, None)
+            .await
+            .unwrap();
         assert!(call.await.unwrap().is_ok());
         kernel.finish(id, RunStatus::Cancelled, None).await;
         kernel.shutdown().await.unwrap();
@@ -5630,7 +6338,10 @@ mod tests {
         let pass = kernel
             .architecture_check_special(id, session_id, "ask_user", "{}", "调研")
             .await;
-        assert!(pass.is_ok(), "派发后应放行，此前 description 原文的历史 target 永不命中");
+        assert!(
+            pass.is_ok(),
+            "派发后应放行，此前 description 原文的历史 target 永不命中"
+        );
         kernel.finish(id, RunStatus::Cancelled, None).await;
         kernel.shutdown().await.unwrap();
     }
@@ -5663,14 +6374,27 @@ mod tests {
         let session_id = kernel.database.list_runs().await.unwrap()[0].session_id;
         // 项目图：写 src/ → 拦。
         let project_hit = kernel
-            .architecture_check_special(id, session_id, "write_file", r#"{"path":"src/a.ts","content":"x"}"#, "")
+            .architecture_check_special(
+                id,
+                session_id,
+                "write_file",
+                r#"{"path":"src/a.ts","content":"x"}"#,
+                "",
+            )
             .await;
-        assert!(project_hit.is_err(), "项目规则应命中：{}", project_hit.err().unwrap_or_default());
+        assert!(
+            project_hit.is_err(),
+            "项目规则应命中：{}",
+            project_hit.err().unwrap_or_default()
+        );
         // 全局图：plan 触发链义务未满足 → 拦。
         let global_hit = kernel
             .architecture_check_special(id, session_id, "ask_user", "{}", "")
             .await;
-        assert!(global_hit.is_err(), "全局军团义务应命中（合并后不再被项目文件遮蔽）");
+        assert!(
+            global_hit.is_err(),
+            "全局军团义务应命中（合并后不再被项目文件遮蔽）"
+        );
         kernel.finish(id, RunStatus::Cancelled, None).await;
         kernel.shutdown().await.unwrap();
     }
@@ -5691,11 +6415,14 @@ mod tests {
             tools: &'a [crate::domain::ToolSpec],
             _cancel: &'a mut watch::Receiver<bool>,
             events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
-        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
             self.seen.lock().unwrap().push(tools.len());
             let stripped = tools.is_empty();
             let fanout = self.fanout;
-            let base = self.counter.fetch_add(fanout, std::sync::atomic::Ordering::Relaxed);
+            let base = self
+                .counter
+                .fetch_add(fanout, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async move {
                 use crate::adapters::llm::{StreamEvent, TurnOutcome};
                 if stripped {
@@ -5735,7 +6462,11 @@ mod tests {
 
     /// 内建 explore 已无硬顶（ZCode 哲学）——测试收尾轮安全阀须显式设上限的
     /// 自定义定义。克隆内建改名后写入全局，caps 由调用方按场景指定。
-    async fn save_capped_explore(kernel: &Arc<Kernel>, steps: Option<u32>, tool_budget: Option<u32>) {
+    async fn save_capped_explore(
+        kernel: &Arc<Kernel>,
+        steps: Option<u32>,
+        tool_budget: Option<u32>,
+    ) {
         let mut capped = crate::domain::AgentDefinition::builtin("explore").unwrap();
         capped.name = "capped-explore".into();
         capped.steps = steps;
@@ -5744,10 +6475,16 @@ mod tests {
     }
 
     async fn drive_explore_subagent(kernel: &Arc<Kernel>) -> String {
-        drive_typed_subagent(kernel, "capped-explore", &test_config()).await.unwrap()
+        drive_typed_subagent(kernel, "capped-explore", &test_config())
+            .await
+            .unwrap()
     }
 
-    async fn drive_typed_subagent(kernel: &Arc<Kernel>, subagent_type: &str, config: &ChatConfig) -> AppResult<String> {
+    async fn drive_typed_subagent(
+        kernel: &Arc<Kernel>,
+        subagent_type: &str,
+        config: &ChatConfig,
+    ) -> AppResult<String> {
         let (run_id, rx) = seed_run(kernel).await;
         let session_id = kernel.database.list_runs().await.unwrap()[0].session_id;
         crate::services::agent_loop::run_subagent(
@@ -5779,10 +6516,19 @@ mod tests {
         let seen = provider.seen.lock().unwrap().clone();
         // 显式 8 轮上限：前 7 轮带工具载荷，最后一轮工具必须为空。
         assert_eq!(seen.len(), 8, "应恰好跑满 8 轮：{seen:?}");
-        assert!(seen[..7].iter().all(|count| *count > 0), "前 7 轮应带工具：{seen:?}");
+        assert!(
+            seen[..7].iter().all(|count| *count > 0),
+            "前 7 轮应带工具：{seen:?}"
+        );
         assert_eq!(seen[7], 0, "最后一轮工具必须剥离：{seen:?}");
-        assert!(summary.contains("最终综合结论"), "收尾结论必须送达父级：{summary}");
-        assert!(summary.contains("轮次上限（8 轮）"), "截断标注应透传父模型：{summary}");
+        assert!(
+            summary.contains("最终综合结论"),
+            "收尾结论必须送达父级：{summary}"
+        );
+        assert!(
+            summary.contains("轮次上限（8 轮）"),
+            "截断标注应透传父模型：{summary}"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -5802,8 +6548,14 @@ mod tests {
         // 第一轮 120 次调用直接击穿 100 显式预算：第二轮即收尾轮。
         assert_eq!(seen.len(), 2, "预算耗尽后只应再跑一个收尾轮：{seen:?}");
         assert_eq!(seen[1], 0, "收尾轮工具必须剥离：{seen:?}");
-        assert!(summary.contains("最终综合结论"), "预算耗尽也必须拿到综合结论：{summary}");
-        assert!(summary.contains("工具预算（100 次）"), "预算截断标注应透传父模型：{summary}");
+        assert!(
+            summary.contains("最终综合结论"),
+            "预算耗尽也必须拿到综合结论：{summary}"
+        );
+        assert!(
+            summary.contains("工具预算（100 次）"),
+            "预算截断标注应透传父模型：{summary}"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -5818,8 +6570,11 @@ mod tests {
             _tools: &'a [crate::domain::ToolSpec],
             _cancel: &'a mut watch::Receiver<bool>,
             _events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
-        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
-            Box::pin(async move { std::future::pending::<AppResult<crate::adapters::llm::TurnOutcome>>().await })
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
+            Box::pin(async move {
+                std::future::pending::<AppResult<crate::adapters::llm::TurnOutcome>>().await
+            })
         }
     }
 
@@ -5840,7 +6595,10 @@ mod tests {
         assert!(error.contains("静默"), "看门狗诊断应如实标注：{error}");
         // 重试语义下耗时约 2×5s+，仍须远早于总超时。
         assert!(elapsed < 60, "看门狗必须在总超时前处决（实际 {elapsed}s）");
-        assert!(elapsed >= 9, "首次静默应重排队一轮而非立即杀死（实际 {elapsed}s）");
+        assert!(
+            elapsed >= 9,
+            "首次静默应重排队一轮而非立即杀死（实际 {elapsed}s）"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -5858,8 +6616,11 @@ mod tests {
             _tools: &'a [crate::domain::ToolSpec],
             _cancel: &'a mut watch::Receiver<bool>,
             events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
-        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
-            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async move {
                 use crate::adapters::llm::{StreamEvent, TurnOutcome};
                 if call == 0 {
@@ -5884,14 +6645,24 @@ mod tests {
     async fn idle_stream_is_retried_once_and_can_recover() {
         unsafe { std::env::set_var("MAESTRO_SUBAGENT_IDLE_TIMEOUT", "5") };
         let (kernel, _) = test_kernel().await;
-        let probe = Arc::new(FlakeySilentProbe { calls: std::sync::atomic::AtomicUsize::new(0) });
+        let probe = Arc::new(FlakeySilentProbe {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
         *kernel.llm_resolver.lock().unwrap() = Arc::new(move |_| probe.clone());
         save_capped_explore(&kernel, Some(8), None).await;
         let started = std::time::Instant::now();
-        let summary = drive_typed_subagent(&kernel, "capped-explore", &test_config()).await.unwrap();
+        let summary = drive_typed_subagent(&kernel, "capped-explore", &test_config())
+            .await
+            .unwrap();
         let elapsed = started.elapsed().as_secs();
-        assert!(summary.contains("重试后完工"), "重试后续跑应完工：{summary}");
-        assert!(elapsed >= 5, "必须等满一个静默周期才重试（实际 {elapsed}s）");
+        assert!(
+            summary.contains("重试后完工"),
+            "重试后续跑应完工：{summary}"
+        );
+        assert!(
+            elapsed >= 5,
+            "必须等满一个静默周期才重试（实际 {elapsed}s）"
+        );
         assert!(elapsed < 30, "恢复后不应拖延（实际 {elapsed}s）");
         kernel.shutdown().await.unwrap();
     }
@@ -5909,7 +6680,8 @@ mod tests {
             _tools: &'a [crate::domain::ToolSpec],
             _cancel: &'a mut watch::Receiver<bool>,
             events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
-        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
             Box::pin(async move {
                 use crate::adapters::llm::{StreamEvent, TurnOutcome};
                 for i in 0..8 {
@@ -5940,8 +6712,13 @@ mod tests {
         let probe = Arc::new(TrickleProbe);
         *kernel.llm_resolver.lock().unwrap() = Arc::new(move |_| probe.clone());
         save_capped_explore(&kernel, Some(8), None).await;
-        let summary = drive_typed_subagent(&kernel, "capped-explore", &test_config()).await.unwrap();
-        assert!(summary.contains("细流完工"), "持续产出必须存活到完工：{summary}");
+        let summary = drive_typed_subagent(&kernel, "capped-explore", &test_config())
+            .await
+            .unwrap();
+        assert!(
+            summary.contains("细流完工"),
+            "持续产出必须存活到完工：{summary}"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -5957,10 +6734,17 @@ mod tests {
             _tools: &'a [crate::domain::ToolSpec],
             _cancel: &'a mut watch::Receiver<bool>,
             events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
-        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
             use crate::adapters::llm::{StreamEvent, TurnOutcome};
-            let joined = messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>().join("
-");
+            let joined = messages
+                .iter()
+                .map(|m| m.content.clone())
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                );
             let is_continuation = messages.iter().any(|m| m.role == "tool");
             let slow = joined.contains("慢速调研");
             let fast = joined.contains("快速调研");
@@ -6026,7 +6810,14 @@ mod tests {
             let mut desc_by_id = std::collections::HashMap::new();
             let mut finish_seq = std::collections::HashMap::new();
             for event in captured.iter() {
-                if let EventData::ToolCall { tool, phase, detail, subagent_id, .. } = &event.data {
+                if let EventData::ToolCall {
+                    tool,
+                    phase,
+                    detail,
+                    subagent_id,
+                    ..
+                } = &event.data
+                {
                     if tool == "spawn_subagent" {
                         if *phase == ToolPhase::Started {
                             if let Some(id) = subagent_id {
@@ -6041,14 +6832,31 @@ mod tests {
                     }
                 }
             }
-            let slow_id = desc_by_id.iter().find(|(_, desc)| desc.contains("slow")).map(|(id, _)| id.clone()).expect("slow spawn started");
-            let fast_id = desc_by_id.iter().find(|(_, desc)| desc.contains("fast")).map(|(id, _)| id.clone()).expect("fast spawn started");
+            let slow_id = desc_by_id
+                .iter()
+                .find(|(_, desc)| desc.contains("slow"))
+                .map(|(id, _)| id.clone())
+                .expect("slow spawn started");
+            let fast_id = desc_by_id
+                .iter()
+                .find(|(_, desc)| desc.contains("fast"))
+                .map(|(id, _)| id.clone())
+                .expect("fast spawn started");
             (
-                finish_seq.get(&slow_id).copied().expect("slow finish emitted"),
-                finish_seq.get(&fast_id).copied().expect("fast finish emitted"),
+                finish_seq
+                    .get(&slow_id)
+                    .copied()
+                    .expect("slow finish emitted"),
+                finish_seq
+                    .get(&fast_id)
+                    .copied()
+                    .expect("fast finish emitted"),
             )
         };
-        assert!(fast_seq < slow_seq, "fast 的 finish 必须先于 slow 到达（fast={fast_seq} slow={slow_seq}）——整批捆绑复活");
+        assert!(
+            fast_seq < slow_seq,
+            "fast 的 finish 必须先于 slow 到达（fast={fast_seq} slow={slow_seq}）——整批捆绑复活"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -6069,14 +6877,19 @@ mod tests {
         // 探针永续吐工具调用——无硬顶下循环永不自然终止，须显式上限保证测试收口；
         // 压缩是否中途接管不受上限影响（窗口 400 几轮即越线）。
         save_capped_explore(&kernel, Some(6), None).await;
-        let summary = drive_typed_subagent(&kernel, "capped-explore", &config).await.unwrap();
+        let summary = drive_typed_subagent(&kernel, "capped-explore", &config)
+            .await
+            .unwrap();
         let session_id = kernel.database.list_runs().await.unwrap()[0].session_id;
         let compactions = kernel.database.list_compactions(session_id).await.unwrap();
         assert!(
             compactions.iter().any(|c| c.status == "completed"),
             "子智能体循环必须接线压缩并落库：{compactions:?}"
         );
-        assert!(summary.contains("最终综合结论"), "压缩后续跑仍应收尾：{summary}");
+        assert!(
+            summary.contains("最终综合结论"),
+            "压缩后续跑仍应收尾：{summary}"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -6090,7 +6903,8 @@ mod tests {
             _tools: &'a [crate::domain::ToolSpec],
             _cancel: &'a mut watch::Receiver<bool>,
             _events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
-        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
             Box::pin(async move { Err("provider down".into()) })
         }
     }
@@ -6121,7 +6935,10 @@ mod tests {
         *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(StubProvider));
         let session = kernel.create_session(None).await.unwrap();
         let run_id = seed_terminal_run(&kernel, session.id).await;
-        kernel.compact_session(session.id, test_config()).await.unwrap();
+        kernel
+            .compact_session(session.id, test_config())
+            .await
+            .unwrap();
         let compaction = kernel
             .latest_compaction(session.id)
             .await
@@ -6130,7 +6947,11 @@ mod tests {
         assert_eq!(compaction.status, "completed");
         assert_eq!(compaction.through_run_id, run_id);
         assert_eq!(compaction.trigger, "manual");
-        assert_eq!(compaction.summary, "Hello 世界", "应采用模型压缩器摘要：{}", compaction.summary);
+        assert_eq!(
+            compaction.summary, "Hello 世界",
+            "应采用模型压缩器摘要：{}",
+            compaction.summary
+        );
         assert!(compaction.pre_tokens > 0);
         assert!(compaction.post_tokens.unwrap() > 0);
         kernel.shutdown().await.unwrap();
@@ -6143,15 +6964,26 @@ mod tests {
         let session = kernel.create_session(None).await.unwrap();
         seed_terminal_run(&kernel, session.id).await;
         // 压缩操作本身永不失败——LLM 摘要不可用时回退机械折叠。
-        kernel.compact_session(session.id, test_config()).await.unwrap();
+        kernel
+            .compact_session(session.id, test_config())
+            .await
+            .unwrap();
         let compaction = kernel
             .latest_compaction(session.id)
             .await
             .unwrap()
             .expect("兜底压缩也应落库");
         assert_eq!(compaction.status, "completed");
-        assert!(compaction.summary.starts_with("[手动压缩]"), "应回退机械折叠：{}", compaction.summary);
-        assert!(compaction.summary.contains("迁移数据库"), "折叠物料应保留轮次要点：{}", compaction.summary);
+        assert!(
+            compaction.summary.starts_with("[手动压缩]"),
+            "应回退机械折叠：{}",
+            compaction.summary
+        );
+        assert!(
+            compaction.summary.contains("迁移数据库"),
+            "折叠物料应保留轮次要点：{}",
+            compaction.summary
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -6165,7 +6997,8 @@ mod tests {
             _tools: &'a [crate::domain::ToolSpec],
             _cancel: &'a mut watch::Receiver<bool>,
             _events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
-        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>> {
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
             Box::pin(async move {
                 futures_util::future::pending::<()>().await;
                 unreachable!()
@@ -6182,6 +7015,53 @@ mod tests {
         let session_id = kernel.database.list_runs().await.unwrap()[0].session_id;
         let result = kernel.compact_session(session_id, test_config()).await;
         assert!(result.is_err(), "活动 run 期间压缩必须被拒绝");
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn steer_run_requires_the_matching_active_run() {
+        let (kernel, _) = test_kernel().await;
+        // 无活动 run
+        assert!(kernel.steer_run(1, "hello").await.is_err());
+        // 活动 run 存在但 id 不匹配
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(HangProvider));
+        let (run_id, _rx) = seed_run(&kernel).await;
+        assert!(kernel.steer_run(run_id + 999, "hello").await.is_err());
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn steer_run_queues_in_order_and_drains_once() {
+        let (kernel, events) = test_kernel().await;
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(HangProvider));
+        let (run_id, _rx) = seed_run(&kernel).await;
+        kernel.steer_run(run_id, "第一条").await.unwrap();
+        kernel.steer_run(run_id, "第二条").await.unwrap();
+        // 事件广播：UI 渲染插话气泡的数据源
+        assert!(
+            events.lock().unwrap().iter().any(|e| matches!(
+                &e.data,
+                EventData::Steering { run_id: id, text, .. } if *id == run_id && text == "第一条"
+            )),
+            "Steering 事件必须广播"
+        );
+        let drained = kernel.drain_steering(run_id);
+        assert_eq!(drained, vec!["第一条".to_string(), "第二条".to_string()]);
+        assert!(
+            kernel.drain_steering(run_id).is_empty(),
+            "drain 后队列必须为空"
+        );
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn steer_run_rejects_empty_and_oversized_text() {
+        let (kernel, _) = test_kernel().await;
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(HangProvider));
+        let (run_id, _rx) = seed_run(&kernel).await;
+        assert!(kernel.steer_run(run_id, "   ").await.is_err());
+        assert!(kernel.steer_run(run_id, &"x".repeat(4097)).await.is_err());
+        assert!(kernel.steer_run(run_id, &"x".repeat(4096)).await.is_ok());
         kernel.shutdown().await.unwrap();
     }
 }

@@ -5,7 +5,10 @@ use std::{
 
 use maestro_lib::{
     adapters::llm::{ChatConfig, Provider},
-    domain::{ChatMessage, EventData, KernelEvent, Mode, RunStatus, RunView, SessionDetail, SessionView, ToolPhase},
+    domain::{
+        ChatMessage, EventData, KernelEvent, Mode, RunStatus, RunView, SessionDetail, SessionView,
+        ToolPhase,
+    },
     services::{agent_loop::conversation, kernel::Kernel},
 };
 use serde_json::Value;
@@ -71,7 +74,9 @@ async fn provider_truncated_then_ok() -> (String, tokio::task::JoinHandle<()>) {
     let task = tokio::spawn(async move {
         let mut attempt = 0;
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
             let _ = socket.set_nodelay(true);
             // Consume the whole request before replying: the chat body is far
             // larger than one read, and answering while the client is still
@@ -81,7 +86,9 @@ async fn provider_truncated_then_ok() -> (String, tokio::task::JoinHandle<()>) {
             let mut received = false;
             loop {
                 let mut buffer = [0u8; 8192];
-                match tokio::time::timeout(Duration::from_millis(100), socket.read(&mut buffer)).await {
+                match tokio::time::timeout(Duration::from_millis(100), socket.read(&mut buffer))
+                    .await
+                {
                     Ok(Ok(0)) | Ok(Err(_)) => break,
                     Ok(Ok(_)) => received = true,
                     Err(_) => break,
@@ -134,12 +141,16 @@ async fn provider_reasoning_then_truncated_then_ok() -> (String, tokio::task::Jo
     let task = tokio::spawn(async move {
         let mut attempt = 0;
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
             let _ = socket.set_nodelay(true);
             let mut received = false;
             loop {
                 let mut buffer = [0u8; 8192];
-                match tokio::time::timeout(Duration::from_millis(100), socket.read(&mut buffer)).await {
+                match tokio::time::timeout(Duration::from_millis(100), socket.read(&mut buffer))
+                    .await
+                {
                     Ok(Ok(0)) | Ok(Err(_)) => break,
                     Ok(Ok(_)) => received = true,
                     Err(_) => break,
@@ -152,7 +163,8 @@ async fn provider_reasoning_then_truncated_then_ok() -> (String, tokio::task::Jo
                 attempt += 1;
                 // 思考 delta 已交付后 chunked 截断：正文 Token 未流出 →
                 // 客户端应整步重发（reasoning 折叠段重复为已知代价）。
-                let frame = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking…\"}}]}\n\n";
+                let frame =
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking…\"}}]}\n\n";
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{frame}\r\n",
                     frame.len()
@@ -180,10 +192,11 @@ async fn consume_request(socket: &mut tokio::net::TcpStream) {
     let mut request = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
-        let count = match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buffer)).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
-            Ok(Ok(count)) => count,
-        };
+        let count =
+            match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buffer)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(count)) => count,
+            };
         request.extend_from_slice(&buffer[..count]);
         if let Some(end) = request.windows(4).position(|value| value == b"\r\n\r\n") {
             let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
@@ -206,7 +219,8 @@ async fn write_sse(socket: &mut tokio::net::TcpStream, body: &str) -> bool {
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    socket.write_all(header.as_bytes()).await.is_ok() && socket.write_all(body.as_bytes()).await.is_ok()
+    socket.write_all(header.as_bytes()).await.is_ok()
+        && socket.write_all(body.as_bytes()).await.is_ok()
 }
 
 /// 依次给每个连接回 bodies[i]（超出后重复最后一个），用于多轮响应场景。
@@ -229,7 +243,13 @@ async fn provider_sequence(bodies: Vec<&'static str>) -> (String, tokio::task::J
 }
 
 /// 每次请求都回同一个 body 的假 provider；按请求数返回 attempts 计数。
-async fn provider_repeating(body: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+async fn provider_repeating(
+    body: &'static str,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -345,8 +365,14 @@ async fn retries_mid_stream_when_only_reasoning_has_flown() {
             _ => None,
         })
         .collect();
-    assert!(reasoning.iter().any(|token| token.contains("thinking…")), "{reasoning:?}");
-    assert!(reasoning.iter().any(|token| token.contains("thinking2")), "{reasoning:?}");
+    assert!(
+        reasoning.iter().any(|token| token.contains("thinking…")),
+        "{reasoning:?}"
+    );
+    assert!(
+        reasoning.iter().any(|token| token.contains("thinking2")),
+        "{reasoning:?}"
+    );
     server.await.unwrap();
     kernel.shutdown().await.unwrap();
 }
@@ -401,7 +427,11 @@ async fn persistent_empty_turns_finish_with_a_visible_marker() {
     idle(&kernel).await;
     let runs = kernel.list_runs().await.unwrap();
     assert_eq!(runs[0].status, RunStatus::Completed, "{:?}", runs[0].error);
-    assert!(runs[0].output.contains("模型本轮未产生可见输出"), "{}", runs[0].output);
+    assert!(
+        runs[0].output.contains("模型本轮未产生可见输出"),
+        "{}",
+        runs[0].output
+    );
     // 初始请求 + 两次追问续跑。
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
     kernel.shutdown().await.unwrap();
@@ -438,7 +468,11 @@ async fn doom_loop_blocks_then_aborts_repeated_identical_calls() {
     idle(&kernel).await;
     let runs = kernel.list_runs().await.unwrap();
     assert_eq!(runs[0].status, RunStatus::Completed, "{:?}", runs[0].error);
-    assert!(runs[0].output.contains("检测到工具调用停滞"), "{}", runs[0].output);
+    assert!(
+        runs[0].output.contains("检测到工具调用停滞"),
+        "{}",
+        runs[0].output
+    );
     // 六轮请求：第 6 轮的 pre-pass 触发 abort。
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 6);
     // 仅 streak 1–3 真实执行（streak 3 附警告）；4–6 被拦截无 ToolCall 事件。
@@ -486,7 +520,11 @@ async fn alternating_call_arguments_reset_the_doom_streak() {
     idle(&kernel).await;
     let runs = kernel.list_runs().await.unwrap();
     assert_eq!(runs[0].status, RunStatus::Completed, "{:?}", runs[0].error);
-    assert!(!runs[0].output.contains("检测到工具调用停滞"), "{}", runs[0].output);
+    assert!(
+        !runs[0].output.contains("检测到工具调用停滞"),
+        "{}",
+        runs[0].output
+    );
     assert!(runs[0].output.contains("done"), "{}", runs[0].output);
     let list_dir_finished = events
         .lock()
@@ -568,7 +606,12 @@ async fn real_http_sse_streams_before_completion_and_persists_with_rust_plan_pro
     .unwrap();
     let session = kernel.create_session(None).await.unwrap();
     let id = kernel
-        .start_model(session.id, "current user question".into(), Vec::new(), config(url))
+        .start_model(
+            session.id,
+            "current user question".into(),
+            Vec::new(),
+            config(url),
+        )
         .await
         .unwrap();
     let body = tokio::time::timeout(Duration::from_secs(3), request)

@@ -5,6 +5,7 @@
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -19,14 +20,158 @@ use crate::domain::AppResult;
 
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_COMMAND_CHARS: usize = 4096;
-/// Per-stream retention cap. The pipes keep being drained past this point so a
-/// chatty child can never block, but the retained bytes (and therefore memory)
-/// stay bounded regardless of how much the command prints.
-const MAX_STREAM_BYTES: usize = 65_536;
-const MAX_OUTPUT_CHARS: usize = 65_536;
+/// Per-stream retention budget, split head+tail: the first HEAD_CAP bytes are
+/// pinned, overflow rolls through a TAIL_CAP window. Test failures, compiler
+/// errors and panic stacks all print at the END of a stream — a head-only cap
+/// used to discard exactly the bytes the model needs to diagnose failure.
+/// The pipes keep being drained past the cap so a chatty child can never
+/// block, but retained memory stays bounded regardless of how much it prints.
+const HEAD_CAP: usize = 32 * 1024;
+const TAIL_CAP: usize = 32 * 1024;
+const STREAM_CAP: usize = HEAD_CAP + TAIL_CAP;
 /// How long a killed tree gets to close its pipes before the drain tasks are
 /// abandoned. A grandchild that escaped the job can still hold them open.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// 输出落盘序列号：同一进程内文件名唯一（`exec-<unix>-<seq>-<stream>.log`）。
+static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Head+tail bounded retention with optional spill-to-disk. Bytes arrive in
+/// order; while under cap the render is contiguous, past cap the middle drops
+/// out and the omission count is reported. On first overflow the complete
+/// output so far is written to a spill file and every later chunk is appended
+/// — the model gets a paging path (`read_file`) instead of a data hole.
+/// Spill failure degrades to memory-only truncation; it never fails the drain.
+struct CappedBuffer {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: u64,
+    spill: Option<(std::fs::File, PathBuf)>,
+}
+
+impl CappedBuffer {
+    fn new() -> Self {
+        Self {
+            head: Vec::new(),
+            tail: Vec::new(),
+            total: 0,
+            spill: None,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], spill_dir: Option<&Path>, stream_label: &str) {
+        self.total += bytes.len() as u64;
+        if self.spill.is_none() && self.total as usize > STREAM_CAP {
+            if let Some(dir) = spill_dir {
+                self.open_spill(dir, stream_label);
+            }
+        }
+        if let Some((file, _)) = self.spill.as_mut() {
+            use std::io::Write;
+            let _ = file.write_all(bytes);
+        }
+        let head_room = HEAD_CAP.saturating_sub(self.head.len());
+        let (to_head, rest) = bytes.split_at(bytes.len().min(head_room));
+        self.head.extend_from_slice(to_head);
+        if !rest.is_empty() {
+            self.tail.extend_from_slice(rest);
+            if self.tail.len() > TAIL_CAP {
+                let excess = self.tail.len() - TAIL_CAP;
+                self.tail.drain(..excess);
+            }
+        }
+    }
+
+    /// First overflow: the file starts with everything received so far (head
+    /// is complete, tail has not rolled yet at this point), later chunks are
+    /// appended in `push` — so the file is the *complete* stream.
+    fn open_spill(&mut self, dir: &Path, stream_label: &str) {
+        use std::io::Write;
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        prune_old_spills(dir);
+        let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let path = dir.join(format!(
+            "exec-{}-{seq}-{stream_label}.log",
+            crate::domain::unix_now()
+        ));
+        let Ok(mut file) = std::fs::File::create(&path) else {
+            return;
+        };
+        let _ = file.write_all(&self.head);
+        let _ = file.write_all(&self.tail);
+        self.spill = Some((file, path));
+    }
+
+    /// Workspace-relative spill path for the model-facing note.
+    fn spill_rel_path(&self) -> Option<String> {
+        self.spill.as_ref().map(|(_, path)| {
+            format!(
+                ".maestro/tmp/{}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("exec.log")
+            )
+        })
+    }
+
+    /// Render head+tail. Under cap the two are contiguous (the full stream);
+    /// past cap a marker with the omitted byte count sits in the middle, plus
+    /// the spill reference when the full output landed on disk.
+    fn render(&self) -> String {
+        let omitted = self
+            .total
+            .saturating_sub((self.head.len() + self.tail.len()) as u64);
+        let head = String::from_utf8_lossy(&self.head);
+        let tail = String::from_utf8_lossy(&self.tail);
+        if omitted == 0 {
+            return format!("{head}{tail}");
+        }
+        let mut note = format!("\n…[省略中间 {omitted} 字节]…\n");
+        if let Some(rel) = self.spill_rel_path() {
+            note = format!(
+                "\n…[省略中间 {omitted} 字节；完整输出已写入 {rel}，可用 read_file 分页查看]…\n"
+            );
+        }
+        format!("{head}{note}{tail}")
+    }
+}
+
+/// `.maestro/tmp` inside the workspace — read-allowed for the model (`read_file`
+/// paging), write-blocked only for model-facing write tools, so internal spill
+/// files land in a place the agent can read back but not forge.
+fn spill_dir(root: &Path) -> PathBuf {
+    root.join(".maestro").join("tmp")
+}
+
+/// Best-effort housekeeping: spill logs older than 7 days are removed when a
+/// new spill opens. Runs on overflow only, so quiet workspaces never pay.
+fn prune_old_spills(dir: &Path) {
+    let cutoff = crate::domain::unix_now()
+        .saturating_sub(7 * 24 * 3600)
+        .max(0) as u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("exec-") || !name.ends_with(".log") {
+            continue;
+        }
+        let aged_out = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() < cutoff)
+            .unwrap_or(false);
+        if aged_out {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// Execute `command` via the platform shell (`cmd /C` on Windows, `sh -c`
 /// elsewhere) with cwd pinned to the workspace root. Used for commands that
@@ -56,7 +201,9 @@ pub async fn run_command_with_cancel(
     if command.is_empty() || command.len() > MAX_COMMAND_CHARS {
         return Err("命令为空或超过 4096 字符限制".into());
     }
-    let cwd = root.canonicalize().map_err(|_| "工作区不可用".to_string())?;
+    let cwd = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
     let process = if cfg!(windows) {
         let mut process = Command::new("cmd");
         process.args(["/C", command]);
@@ -66,7 +213,16 @@ pub async fn run_command_with_cancel(
         process.args(["-c", command]);
         process
     };
-    spawn_and_collect(process, &cwd, timeout, cancel, "无法启动 shell 进程").await
+    let runner = if cfg!(windows) { "cmd /C" } else { "sh -c" };
+    spawn_and_collect(
+        process,
+        &cwd,
+        timeout,
+        cancel,
+        "无法启动 shell 进程",
+        runner,
+    )
+    .await
 }
 
 /// Run an already-allowlisted program directly — no shell, so no quoting,
@@ -79,11 +235,21 @@ pub async fn run_program(
     timeout: Duration,
     cancel: Option<watch::Receiver<bool>>,
 ) -> AppResult<String> {
-    let cwd = root.canonicalize().map_err(|_| "工作区不可用".to_string())?;
+    let cwd = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
     let mut process = Command::new(program);
     process.args(args);
     apply_git_env(&mut process, program);
-    spawn_and_collect(process, &cwd, timeout, cancel, "无法启动命令").await
+    spawn_and_collect(
+        process,
+        &cwd,
+        timeout,
+        cancel,
+        "无法启动命令",
+        "direct argv",
+    )
+    .await
 }
 
 /// git would otherwise spawn a pager and refresh the index; both would make
@@ -112,7 +278,9 @@ pub async fn run_pipeline(
     timeout: Duration,
     cancel: Option<watch::Receiver<bool>>,
 ) -> AppResult<String> {
-    let cwd = root.canonicalize().map_err(|_| "工作区不可用".to_string())?;
+    let cwd = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
     if segments.is_empty() {
         return Err("空管道".into());
     }
@@ -132,7 +300,9 @@ pub async fn run_pipeline(
         ));
         let stdin = match prev_stdout.take() {
             Some(stdout) => {
-                let stdout: std::process::Stdio = stdout.try_into().map_err(|_| "无法接管管道输出".to_string())?;
+                let stdout: std::process::Stdio = stdout
+                    .try_into()
+                    .map_err(|_| "无法接管管道输出".to_string())?;
                 stdout
             }
             None => std::process::Stdio::null(),
@@ -147,13 +317,17 @@ pub async fn run_pipeline(
             .map_err(|_| format!("无法启动命令：{}", program.display()))?;
         prev_stdout = child.stdout.take();
         if let Some(stderr) = child.stderr.take() {
-            stderr_tasks.push(tokio::spawn(drain_bounded(stderr)));
+            stderr_tasks.push(tokio::spawn(drain_capped(
+                stderr,
+                spill_dir(&cwd),
+                "stderr",
+            )));
         }
         trees.push(ProcessTree::attach(&child));
         children.push(child);
     }
     let stdout_pipe = prev_stdout.ok_or("无法获取 stdout")?;
-    let stdout_task = tokio::spawn(drain_bounded(stdout_pipe));
+    let stdout_task = tokio::spawn(drain_capped(stdout_pipe, spill_dir(&cwd), "stdout"));
 
     // 等全部子进程退出；timeout/cancel 时整链回收。select 取消等待 future 不
     // 会 drop Child（在 vec 里），必须显式逐段 terminate。
@@ -189,20 +363,26 @@ pub async fn run_pipeline(
             _ => "命令已取消".into(),
         });
     }
-    let PipeEnd::Exited(results) = end else { unreachable!() };
-    let (stdout, stdout_dropped) = join_drain(stdout_task).await;
-    let mut stderr_all: Vec<u8> = Vec::new();
-    let mut stderr_dropped = 0u64;
+    let PipeEnd::Exited(results) = end else {
+        unreachable!()
+    };
+    let stdout = join_drain(stdout_task).await;
+    // 各段 stderr 各自 head+tail 保留（必要时各自落盘）——拼接渲染文本，
+    // 段间边界对诊断不重要，保留尾部错误才是关键。
+    let mut stderr_all = String::new();
     for task in stderr_tasks {
-        let (bytes, dropped) = join_drain(task).await;
-        stderr_all.extend_from_slice(&bytes);
-        stderr_dropped += dropped;
+        stderr_all.push_str(&join_drain(task).await.render());
     }
     let mut failures = Vec::new();
     for (index, status) in results.iter().enumerate() {
         let code = status.as_ref().ok().and_then(|s| s.code()).unwrap_or(-1);
         if code != 0 {
-            failures.push(format!("第 {} 段（{}）退出码 {}", index + 1, names[index], code));
+            failures.push(format!(
+                "第 {} 段（{}）退出码 {}",
+                index + 1,
+                names[index],
+                code
+            ));
         }
     }
     let last_code = results
@@ -210,12 +390,12 @@ pub async fn run_pipeline(
         .and_then(|s| s.as_ref().ok())
         .and_then(|s| s.code())
         .unwrap_or(-1);
-    let mut text = format!("exit code {last_code}");
+    let mut text = format!("【命令已执行｜runner=direct argv pipeline】exit code {last_code}");
     if !failures.is_empty() {
         text.push_str(&format!("（{}）", failures.join("；")));
     }
-    append_stream(&mut text, "stdout", &stdout, stdout_dropped);
-    append_stream(&mut text, "stderr", &stderr_all, stderr_dropped);
+    append_stream(&mut text, "stdout", &stdout.render());
+    append_stream(&mut text, "stderr", &stderr_all);
     Ok(text)
 }
 
@@ -234,7 +414,9 @@ pub fn resolve_program(name: &str, path: &OsStr, workspace_root: &Path) -> Optio
             if !candidate.is_file() {
                 continue;
             }
-            let Ok(resolved) = candidate.canonicalize() else { continue };
+            let Ok(resolved) = candidate.canonicalize() else {
+                continue;
+            };
             if resolved.starts_with(&root) {
                 continue;
             }
@@ -257,7 +439,13 @@ pub fn resolve_in_path(name: &str, workspace_root: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let mut extra = std::ffi::OsString::new();
-        for base in [std::env::var_os("ProgramFiles"), std::env::var_os("ProgramFiles(x86)")].into_iter().flatten() {
+        for base in [
+            std::env::var_os("ProgramFiles"),
+            std::env::var_os("ProgramFiles(x86)"),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let candidate = Path::new(&base).join("Git").join("usr").join("bin");
             if candidate.is_dir() {
                 if !extra.is_empty() {
@@ -267,7 +455,11 @@ pub fn resolve_in_path(name: &str, workspace_root: &Path) -> Option<PathBuf> {
             }
         }
         if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-            let candidate = Path::new(&base).join("Programs").join("Git").join("usr").join("bin");
+            let candidate = Path::new(&base)
+                .join("Programs")
+                .join("Git")
+                .join("usr")
+                .join("bin");
             if candidate.is_dir() {
                 if !extra.is_empty() {
                     extra.push(";");
@@ -296,6 +488,7 @@ async fn spawn_and_collect(
     timeout: Duration,
     cancel: Option<watch::Receiver<bool>>,
     spawn_error: &str,
+    runner: &str,
 ) -> AppResult<String> {
     let mut child = process
         .current_dir(cwd)
@@ -309,9 +502,10 @@ async fn spawn_and_collect(
     let stderr_pipe = child.stderr.take().ok_or("无法获取 stderr")?;
     let mut tree = ProcessTree::attach(&child);
     // Drain concurrently so a chatty child cannot deadlock on a full pipe
-    // buffer, while retaining only the first MAX_STREAM_BYTES of each stream.
-    let stdout_task = tokio::spawn(drain_bounded(stdout_pipe));
-    let stderr_task = tokio::spawn(drain_bounded(stderr_pipe));
+    // buffer; retention is head+tail bounded, overflow spills to disk.
+    let spill = spill_dir(cwd);
+    let stdout_task = tokio::spawn(drain_capped(stdout_pipe, spill.clone(), "stdout"));
+    let stderr_task = tokio::spawn(drain_capped(stderr_pipe, spill, "stderr"));
 
     let mut cancel = cancel;
     let end = tokio::select! {
@@ -323,11 +517,11 @@ async fn spawn_and_collect(
     match end {
         End::Exited(Ok(status)) => {
             let code = status.code().unwrap_or(-1);
-            let (stdout, stdout_dropped) = join_drain(stdout_task).await;
-            let (stderr, stderr_dropped) = join_drain(stderr_task).await;
-            let mut text = format!("exit code {code}");
-            append_stream(&mut text, "stdout", &stdout, stdout_dropped);
-            append_stream(&mut text, "stderr", &stderr, stderr_dropped);
+            let stdout = join_drain(stdout_task).await;
+            let stderr = join_drain(stderr_task).await;
+            let mut text = format!("【命令已执行｜runner={runner}】exit code {code}");
+            append_stream(&mut text, "stdout", &stdout.render());
+            append_stream(&mut text, "stderr", &stderr.render());
             Ok(text)
         }
         End::Exited(Err(_)) => {
@@ -363,9 +557,49 @@ enum End {
 /// foreground path, and `status` transitions to a terminal label exactly
 /// once (`exited:<code>` / `timeout` / `cancelled` / `failed`).
 pub struct BackgroundHandle {
-    pub output: std::sync::Arc<std::sync::Mutex<String>>,
+    output: std::sync::Arc<std::sync::Mutex<CappedBuffer>>,
     pub status: std::sync::Arc<std::sync::Mutex<String>>,
     pub cancel: watch::Sender<bool>,
+    /// 终态广播：waiter 写入退出标签时同时经此通道通知——router 的监控
+    /// 任务据此把「后台任务完成」注入 agent 循环（模型不再靠轮询发现）。
+    pub status_watch: watch::Receiver<String>,
+}
+
+impl BackgroundHandle {
+    /// 当前输出的 head+tail 渲染（含截断标记与落盘引用）。
+    pub fn render_output(&self) -> String {
+        self.output.lock().unwrap().render()
+    }
+
+    /// 输出末尾 N 字符——完成注入只带尾部，模型需要全文时走 task_output/落盘。
+    pub fn output_tail(&self, chars: usize) -> String {
+        self.output_view().tail(chars)
+    }
+
+    /// 共享输出视图——router 的完成监控任务借此在任务终了后读取尾部，
+    /// 无需持有 BackgroundHandle 本体（本体归 task_output/task_stop 所有）。
+    pub fn output_view(&self) -> BgOutputView {
+        BgOutputView {
+            output: self.output.clone(),
+        }
+    }
+}
+
+/// 后台任务输出的只读视图（clone 廉价，内部 Arc 共享）。
+pub struct BgOutputView {
+    output: std::sync::Arc<std::sync::Mutex<CappedBuffer>>,
+}
+
+impl BgOutputView {
+    pub fn render(&self) -> String {
+        self.output.lock().unwrap().render()
+    }
+
+    pub fn tail(&self, chars: usize) -> String {
+        let rendered = self.render();
+        let skip = rendered.chars().count().saturating_sub(chars);
+        rendered.chars().skip(skip).collect()
+    }
 }
 
 /// Spawn `command` without awaiting it (ZCode `run_in_background`): returns a
@@ -380,7 +614,9 @@ pub fn spawn_background(
     if command.is_empty() || command.len() > MAX_COMMAND_CHARS {
         return Err("命令为空或超过 4096 字符限制".into());
     }
-    let cwd = root.canonicalize().map_err(|_| "工作区不可用".to_string())?;
+    let cwd = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
     let mut process = if cfg!(windows) {
         let mut process = Command::new("cmd");
         process.args(["/C", command]);
@@ -401,13 +637,16 @@ pub fn spawn_background(
     let stdout_pipe = child.stdout.take().ok_or("无法获取 stdout")?;
     let stderr_pipe = child.stderr.take().ok_or("无法获取 stderr")?;
     let mut tree = ProcessTree::attach(&child);
-    let output = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let output = std::sync::Arc::new(std::sync::Mutex::new(CappedBuffer::new()));
     let status = std::sync::Arc::new(std::sync::Mutex::new("running".to_string()));
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (status_tx, status_watch) = watch::channel("running".to_string());
+    let spill = spill_dir(&cwd);
     let sink = output.clone();
-    tokio::spawn(drain_labelled(stdout_pipe, "stdout", sink));
+    let spill_out = spill.clone();
+    tokio::spawn(drain_labelled(stdout_pipe, "stdout", sink, spill_out));
     let sink = output.clone();
-    tokio::spawn(drain_labelled(stderr_pipe, "stderr", sink));
+    tokio::spawn(drain_labelled(stderr_pipe, "stderr", sink, spill));
     let status_slot = status.clone();
     tokio::spawn(async move {
         let end = tokio::select! {
@@ -427,15 +666,28 @@ pub fn spawn_background(
             tree.terminate(&mut child);
             let _ = child.wait().await;
         }
-        *status_slot.lock().unwrap() = label;
+        *status_slot.lock().unwrap() = label.clone();
+        let _ = status_tx.send(label);
     });
-    Ok(BackgroundHandle { output, status, cancel: cancel_tx })
+    Ok(BackgroundHandle {
+        output,
+        status,
+        cancel: cancel_tx,
+        status_watch,
+    })
 }
 
 /// Drain one stream into the shared buffer with a header once it produces
 /// content; retention stays bounded so a chatty server cannot grow memory.
-async fn drain_labelled<R>(mut pipe: R, label: &str, out: std::sync::Arc<std::sync::Mutex<String>>)
-where
+/// Drain one stream into the shared head+tail buffer with a header once it
+/// produces content; retention stays bounded so a chatty server cannot grow
+/// memory, and overflow spills to `.maestro/tmp` like the foreground path.
+async fn drain_labelled<R>(
+    mut pipe: R,
+    label: &str,
+    out: std::sync::Arc<std::sync::Mutex<CappedBuffer>>,
+    spill: PathBuf,
+) where
     R: AsyncReadExt + Unpin,
 {
     let mut header_written = false;
@@ -444,18 +696,12 @@ where
         match pipe.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let chunk = String::from_utf8_lossy(&buf[..read]);
                 let mut guard = out.lock().unwrap();
-                let room = MAX_OUTPUT_CHARS.saturating_sub(guard.len());
-                if room == 0 {
-                    continue;
-                }
                 if !header_written {
-                    guard.push_str(&format!("--- {label} ---\n"));
+                    guard.push(format!("--- {label} ---\n").as_bytes(), Some(&spill), label);
                     header_written = true;
                 }
-                let take = chunk.chars().take(room).collect::<String>();
-                guard.push_str(&take);
+                guard.push(&buf[..read], Some(&spill), label);
             }
         }
     }
@@ -477,49 +723,40 @@ async fn wait_for_cancel(cancel: Option<&mut watch::Receiver<bool>>) {
     }
 }
 
-async fn drain_bounded<R>(mut pipe: R) -> (Vec<u8>, u64)
+async fn drain_capped<R>(
+    mut pipe: R,
+    spill_dir: PathBuf,
+    stream_label: &'static str,
+) -> CappedBuffer
 where
     R: AsyncReadExt + Unpin,
 {
-    let mut kept = Vec::new();
-    let mut dropped = 0u64;
+    let mut buffer = CappedBuffer::new();
     let mut buf = [0u8; 8192];
     loop {
         match pipe.read(&mut buf).await {
             Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let room = MAX_STREAM_BYTES.saturating_sub(kept.len());
-                let take = read.min(room);
-                kept.extend_from_slice(&buf[..take]);
-                dropped += (read - take) as u64;
-            }
+            Ok(read) => buffer.push(&buf[..read], Some(&spill_dir), stream_label),
         }
     }
-    (kept, dropped)
+    buffer
 }
 
-async fn join_drain(mut task: JoinHandle<(Vec<u8>, u64)>) -> (Vec<u8>, u64) {
+async fn join_drain(mut task: JoinHandle<CappedBuffer>) -> CappedBuffer {
     tokio::select! {
-        result = &mut task => result.unwrap_or((Vec::new(), 0)),
+        result = &mut task => result.unwrap_or_else(|_| CappedBuffer::new()),
         () = tokio::time::sleep(DRAIN_GRACE) => {
             task.abort();
-            (Vec::new(), 0)
+            CappedBuffer::new()
         }
     }
 }
 
-fn append_stream(text: &mut String, label: &str, bytes: &[u8], dropped: u64) {
-    let stream = String::from_utf8_lossy(bytes);
-    if stream.trim().is_empty() && dropped == 0 {
+fn append_stream(text: &mut String, label: &str, rendered: &str) {
+    if rendered.trim().is_empty() {
         return;
     }
-    text.push_str(&format!(
-        "\n--- {label} ---\n{}",
-        stream.chars().take(MAX_OUTPUT_CHARS).collect::<String>()
-    ));
-    if dropped > 0 {
-        text.push_str(&format!("\n…（输出已截断：省略 {dropped} 字节）"));
-    }
+    text.push_str(&format!("\n--- {label} ---\n{rendered}"));
 }
 
 /// Windows job object bound to the spawned shell. Closing the last handle
@@ -546,9 +783,9 @@ impl ProcessTree {
             Foundation::CloseHandle,
             System::{
                 JobObjects::{
-                    AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
-                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                    JobObjectExtendedLimitInformation,
+                    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 },
                 Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
             },
@@ -584,7 +821,9 @@ impl ProcessTree {
                 CloseHandle(job);
                 return Self { job: None };
             }
-            Self { job: Some(JobHandle(job)) }
+            Self {
+                job: Some(JobHandle(job)),
+            }
         }
     }
 
@@ -622,7 +861,6 @@ impl Drop for ProcessTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-
 
     #[test]
     fn resolve_program_skips_the_workspace_and_empty_path_entries() {
@@ -687,7 +925,9 @@ mod tests {
     #[tokio::test]
     async fn echo_runs_inside_the_workspace_and_reports_exit_code() {
         let root = tempfile::tempdir().unwrap();
-        let out = run_command(root.path(), "echo hello-maestro").await.unwrap();
+        let out = run_command(root.path(), "echo hello-maestro")
+            .await
+            .unwrap();
         assert!(out.contains("exit code 0"), "{out}");
         assert!(out.contains("hello-maestro"), "{out}");
     }
@@ -696,6 +936,7 @@ mod tests {
     async fn nonzero_exit_is_reported_as_fact_not_success() {
         let root = tempfile::tempdir().unwrap();
         let out = run_command(root.path(), "exit 3").await.unwrap();
+        assert!(out.contains("【命令已执行｜runner="), "{out}");
         assert!(out.contains("exit code 3"), "{out}");
     }
 
@@ -711,9 +952,12 @@ mod tests {
     async fn timeout_kills_the_child() {
         let root = tempfile::tempdir().unwrap();
         // ~9s of pings must die at the 500ms timeout.
-        let result =
-            run_command_with_timeout(root.path(), "ping -n 10 127.0.0.1", Duration::from_millis(500))
-                .await;
+        let result = run_command_with_timeout(
+            root.path(),
+            "ping -n 10 127.0.0.1",
+            Duration::from_millis(500),
+        )
+        .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("超时"));
     }
@@ -727,24 +971,87 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test]
-    async fn drain_bounded_keeps_a_cap_and_counts_the_rest() {
-        let data = vec![b'x'; MAX_STREAM_BYTES + 5_000];
-        let (kept, dropped) = drain_bounded(&data[..]).await;
-        assert_eq!(kept.len(), MAX_STREAM_BYTES);
-        assert_eq!(dropped, 5_000);
+    #[test]
+    fn capped_buffer_keeps_head_and_tail_and_counts_the_middle() {
+        let mut buffer = CappedBuffer::new();
+        // head 标记 + 中部填充 + tail 标记：三段可区分的内容
+        let mut data = b"HEAD-START-".to_vec();
+        data.extend(vec![b'x'; STREAM_CAP]);
+        data.extend_from_slice(b"-TAIL-END");
+        buffer.push(&data, None, "stdout");
+        let rendered = buffer.render();
+        assert!(
+            rendered.starts_with("HEAD-START-"),
+            "head pinned at the front"
+        );
+        assert!(
+            rendered.ends_with("-TAIL-END"),
+            "tail keeps the latest bytes"
+        );
+        assert!(
+            rendered.contains("省略中间"),
+            "omission marker present: {rendered}"
+        );
+        // 中部被丢弃的 'x' 计入省略量：总量 - (head + tail)
+        let omitted = data.len() - (HEAD_CAP + TAIL_CAP);
+        assert!(
+            rendered.contains(&omitted.to_string()),
+            "omitted byte count {omitted} in marker"
+        );
+    }
+
+    #[test]
+    fn capped_buffer_under_cap_renders_contiguously() {
+        let mut buffer = CappedBuffer::new();
+        buffer.push(b"hello ", None, "stdout");
+        buffer.push(b"world", None, "stdout");
+        assert_eq!(buffer.render(), "hello world");
+    }
+
+    #[test]
+    fn capped_buffer_spills_full_output_to_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".maestro").join("tmp");
+        let mut buffer = CappedBuffer::new();
+        let data = vec![b'y'; STREAM_CAP + 1_000];
+        buffer.push(&data, Some(&dir), "stdout");
+        let rendered = buffer.render();
+        let rel = buffer
+            .spill_rel_path()
+            .expect("overflow must spill to disk");
+        assert!(rendered.contains(&rel), "render references the spill file");
+        assert!(
+            rendered.contains("read_file"),
+            "render tells the model how to page it"
+        );
+        let on_disk = std::fs::read(root.path().join(&rel)).unwrap();
+        assert_eq!(on_disk.len(), data.len(), "spill holds the COMPLETE stream");
     }
 
     #[tokio::test]
     async fn output_beyond_the_cap_is_truncated_and_reported() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("big.txt"), "x".repeat(200_000)).unwrap();
-        let command = if cfg!(windows) { "type big.txt" } else { "cat big.txt" };
+        let command = if cfg!(windows) {
+            "type big.txt"
+        } else {
+            "cat big.txt"
+        };
         let out = run_command_with_timeout(root.path(), command, Duration::from_secs(30))
             .await
             .unwrap();
-        assert!(out.contains("输出已截断"), "{}", &out[..out.len().min(200)]);
-        assert!(out.len() <= MAX_OUTPUT_CHARS + 512, "retained {} chars", out.len());
+        assert!(out.contains("省略中间"), "{}", &out[..out.len().min(200)]);
+        assert!(
+            out.contains("完整输出已写入"),
+            "spill reference present: {}",
+            &out[..out.len().min(300)]
+        );
+        // head+tail 总量有界：远小于输入的 200K
+        assert!(
+            out.len() <= STREAM_CAP + 2048,
+            "retained {} chars",
+            out.len()
+        );
     }
 
     #[tokio::test]
@@ -756,7 +1063,11 @@ mod tests {
             async move {
                 run_command_with_cancel(
                     &root,
-                    if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "sleep 30" },
+                    if cfg!(windows) {
+                        "ping -n 30 127.0.0.1"
+                    } else {
+                        "sleep 30"
+                    },
                     Duration::from_secs(60),
                     Some(receiver),
                 )
@@ -782,9 +1093,14 @@ mod tests {
         let out = run_pipeline(
             root.path(),
             &[
-                (echo, ["b
+                (
+                    echo,
+                    ["b
 a
-c".to_string()].into()),
+c"
+                    .to_string()]
+                    .into(),
+                ),
                 (sort, vec![]),
                 (head, ["-n".into(), "2".into()]),
             ],
@@ -797,8 +1113,13 @@ c".to_string()].into()),
         // sort 后 head 截两行：a、b——顺序证明 stdout 真的接进了 stdin。
         assert!(out.contains("a"), "{out}");
         assert!(out.contains("b"), "{out}");
-        assert!(!out.contains("
-c"), "{out}");
+        assert!(
+            !out.contains(
+                "
+c"
+            ),
+            "{out}"
+        );
     }
 
     #[cfg(unix)]
