@@ -2,7 +2,13 @@ use std::sync::Arc;
 
 use tauri::{State, WebviewWindow};
 
-use crate::{commands::require_main, domain::{ActivitySnapshot, AppResult, RevertPreview, RevertResult, RunChangeSummary, RunFileChange}, services::kernel::Kernel};
+use crate::{
+    commands::require_main,
+    domain::{
+        ActivitySnapshot, AppResult, RevertPreview, RevertResult, RunChangeSummary, RunFileChange,
+    },
+    services::kernel::Kernel,
+};
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn activity_snapshot(

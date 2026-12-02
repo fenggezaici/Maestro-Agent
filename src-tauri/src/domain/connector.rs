@@ -64,8 +64,13 @@ impl ConnectorConfig {
     pub fn for_kind(kind: ConnectorKind) -> Self {
         match kind {
             ConnectorKind::Trello => Self::Trello,
-            ConnectorKind::Jira => Self::Jira { base_url: String::new(), email: String::new() },
-            ConnectorKind::Outline => Self::Outline { base_url: String::new() },
+            ConnectorKind::Jira => Self::Jira {
+                base_url: String::new(),
+                email: String::new(),
+            },
+            ConnectorKind::Outline => Self::Outline {
+                base_url: String::new(),
+            },
         }
     }
 
@@ -390,11 +395,14 @@ mod tests {
 
     #[test]
     fn snapshots_from_format_v1_default_missing_badge_fields() {
-        let card: TrelloCard = serde_json::from_str(r#"{
+        let card: TrelloCard = serde_json::from_str(
+            r#"{
             "id":"c1","name":"card","desc":"","url":"https://trello.com/c/c1",
             "closed":false,"pos":1.0,"listId":"l1","labelIds":[],"memberIds":[],
             "due":null,"dueComplete":false,"lastActivity":null
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         assert_eq!(card.check_items, 0);
         assert_eq!(card.check_items_checked, 0);
         assert_eq!(card.comments, 0);

@@ -21,10 +21,7 @@ fn skill_root(
     match scope {
         "project" => {
             let root = workspace.ok_or("未选择工作区")?;
-            Ok((
-                root.join(".maestro").join("skills"),
-                SkillSource::Project,
-            ))
+            Ok((root.join(".maestro").join("skills"), SkillSource::Project))
         }
         _ => Ok((maestro_dir.join("skills"), SkillSource::Global)),
     }
@@ -111,11 +108,7 @@ pub async fn read_command(
     let root = kernel
         .trusted_project_root(workspace.current_root().as_deref())
         .await;
-    crate::adapters::commands::read(
-        kernel.extensions().maestro_dir(),
-        root.as_deref(),
-        &name,
-    )
+    crate::adapters::commands::read(kernel.extensions().maestro_dir(), root.as_deref(), &name)
 }
 
 #[tauri::command]

@@ -312,10 +312,16 @@ impl TrelloClient {
                             due_complete: card.due_complete,
                             last_activity: card.date_last_activity,
                             check_items: card.badges.as_ref().map_or(0, |badge| badge.check_items),
-                            check_items_checked: card.badges.as_ref().map_or(0, |badge| badge.check_items_checked),
+                            check_items_checked: card
+                                .badges
+                                .as_ref()
+                                .map_or(0, |badge| badge.check_items_checked),
                             comments: card.badges.as_ref().map_or(0, |badge| badge.comments),
                             attachments: card.badges.as_ref().map_or(0, |badge| badge.attachments),
-                            has_description: card.badges.as_ref().is_some_and(|badge| badge.description),
+                            has_description: card
+                                .badges
+                                .as_ref()
+                                .is_some_and(|badge| badge.description),
                             subscribed: card.badges.as_ref().is_some_and(|badge| badge.subscribed),
                             votes: card.badges.as_ref().map_or(0, |badge| badge.votes),
                         })
@@ -364,7 +370,10 @@ impl TrelloClient {
             id: String,
         }
         let actions: Vec<ApiAction> = self
-            .get(&format!("boards/{board_id}/actions"), &[("limit", "1"), ("filter", "all")])
+            .get(
+                &format!("boards/{board_id}/actions"),
+                &[("limit", "1"), ("filter", "all")],
+            )
             .await?;
         Ok(actions.into_iter().next().map(|action| action.id))
     }

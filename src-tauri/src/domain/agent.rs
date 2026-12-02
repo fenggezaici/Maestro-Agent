@@ -51,7 +51,9 @@ pub struct AgentDefinition {
     pub source: AgentSource,
 }
 
-fn default_mode() -> String { "subagent".into() }
+fn default_mode() -> String {
+    "subagent".into()
+}
 
 /// Upper bound applied to a configured budget to catch absurd values.
 pub const MAX_SUBAGENT_TOOL_BUDGET: u32 = 1000;

@@ -385,7 +385,10 @@ mod tests {
             service.text(root, "a.txt".into()),
         )
         .await;
-        assert!(read.is_ok(), "file read must not queue behind directory scans");
+        assert!(
+            read.is_ok(),
+            "file read must not queue behind directory scans"
+        );
         assert_eq!(read.unwrap().unwrap(), "hello");
         drop(permits);
     }

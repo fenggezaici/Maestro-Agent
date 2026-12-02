@@ -16,8 +16,22 @@ const MAX_SEARCH_VISITED: usize = 8000;
 /// Heavy/derived trees a code search never wants — mirrors the ZCode/rg
 /// default junk list (`.gitignore` semantics are intentionally not emulated).
 const IGNORED_DIRS: &[&str] = &[
-    ".git", ".hg", ".svn", "node_modules", "target", "dist", "build", "out",
-    ".next", ".nuxt", "__pycache__", ".venv", "venv", "vendor", ".idea", ".vscode",
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "vendor",
+    ".idea",
+    ".vscode",
 ];
 
 /// 敏感文件保护（对齐 Claude Code/ZCode 的默认敏感路径规则）：私钥、凭据
@@ -44,8 +58,10 @@ pub fn is_sensitive_path(rel: &str) -> bool {
         return true;
     }
     // 私钥与密钥库。
-    if matches!(name.as_str(), "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519")
-        || name.ends_with(".pem")
+    if matches!(
+        name.as_str(),
+        "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519"
+    ) || name.ends_with(".pem")
         || name.ends_with(".key")
         || name.ends_with(".p12")
         || name.ends_with(".pfx")
@@ -98,7 +114,9 @@ pub fn scoped_path(root: &Path, rel: &str) -> AppResult<PathBuf> {
     {
         return Err("路径必须在工作区内".into());
     }
-    let base = root.canonicalize().map_err(|_| "工作区不可用".to_string())?;
+    let base = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
     let full = if rel.is_empty() {
         base.clone()
     } else {
@@ -136,7 +154,9 @@ pub fn list_dir(root: &Path, rel: &str) -> AppResult<String> {
 /// repo_map 等只读索引器复用的文件遍历——junk-list 语义与 glob/grep 一致。
 pub(crate) fn walk_files(base: &Path, out: &mut Vec<String>) {
     fn visit(dir: &Path, base: &Path, visited: &mut usize, out: &mut Vec<String>) {
-        let Ok(read) = std::fs::read_dir(dir) else { return };
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in read.flatten() {
             if *visited >= MAX_SEARCH_VISITED {
                 return;
@@ -150,7 +170,9 @@ pub(crate) fn walk_files(base: &Path, out: &mut Vec<String>) {
                     }
                 }
                 Ok(kind) if kind.is_file() => {
-                    let Ok(canonical) = path.canonicalize() else { continue };
+                    let Ok(canonical) = path.canonicalize() else {
+                        continue;
+                    };
                     if !canonical.starts_with(base) {
                         continue;
                     }
@@ -183,12 +205,12 @@ fn glob_match(pattern: &str, path: &str) -> bool {
     fn parts_match(pats: &[&str], segs: &[&str]) -> bool {
         match (pats.first(), segs.first()) {
             (None, None) => true,
-            (Some(&"**"), _) => {
-                (0..=segs.len()).any(|skip| parts_match(&pats[1..], &segs[skip..]))
-            }
+            (Some(&"**"), _) => (0..=segs.len()).any(|skip| parts_match(&pats[1..], &segs[skip..])),
             (Some(p), Some(s)) => {
-                seg_match(&p.chars().collect::<Vec<_>>(), &s.chars().collect::<Vec<_>>())
-                    && parts_match(&pats[1..], &segs[1..])
+                seg_match(
+                    &p.chars().collect::<Vec<_>>(),
+                    &s.chars().collect::<Vec<_>>(),
+                ) && parts_match(&pats[1..], &segs[1..])
             }
             _ => false,
         }
@@ -201,7 +223,10 @@ fn glob_match(pattern: &str, path: &str) -> bool {
     if pats.len() == 1 {
         // Basename glob — `*.rs` means "any .rs file, any depth".
         return segs.last().is_some_and(|name| {
-            seg_match(&pattern.chars().collect::<Vec<_>>(), &name.chars().collect::<Vec<_>>())
+            seg_match(
+                &pattern.chars().collect::<Vec<_>>(),
+                &name.chars().collect::<Vec<_>>(),
+            )
         });
     }
     parts_match(&pats, &segs)
@@ -209,7 +234,9 @@ fn glob_match(pattern: &str, path: &str) -> bool {
 
 /// `glob_files` tool body: workspace-relative paths matching the pattern.
 pub fn glob_files(root: &Path, pattern: &str) -> AppResult<String> {
-    let base = root.canonicalize().map_err(|_| "工作区不可用".to_string())?;
+    let base = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
     let mut files = Vec::new();
     walk_files(&base, &mut files);
     let mut hits: Vec<String> = files
@@ -251,7 +278,9 @@ pub fn grep_files(
         .build()
         .map_err(|error| format!("正则表达式无效：{error}"))?;
     let context = context_lines.min(5) as usize;
-    let base = root.canonicalize().map_err(|_| "工作区不可用".to_string())?;
+    let base = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
     let mut files = Vec::new();
     walk_files(&base, &mut files);
     let mut body = String::new();
@@ -265,15 +294,21 @@ pub fn grep_files(
             }
         }
         let path = base.join(&rel);
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
         if meta.len() > MAX_FILE_BYTES {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
         if bytes.iter().take(4096).any(|b| *b == 0) {
             continue; // binary file
         }
-        let Ok(text) = String::from_utf8(bytes) else { continue };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
         let lines: Vec<&str> = text.lines().collect();
         let remaining = MAX_SEARCH_RESULTS.saturating_sub(matched);
         if remaining == 0 {
@@ -337,7 +372,9 @@ pub fn grep_files(
         body.pop();
     }
     if truncated {
-        body.push_str(&format!("\n…已截断，仅显示前 {MAX_SEARCH_RESULTS} 条匹配及其上下文"));
+        body.push_str(&format!(
+            "\n…已截断，仅显示前 {MAX_SEARCH_RESULTS} 条匹配及其上下文"
+        ));
     }
     Ok(body)
 }
@@ -355,7 +392,9 @@ pub fn read_file_lines(
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     let start = offset.unwrap_or(1).max(1) as usize;
-    let take = limit.unwrap_or(MAX_READ_LINES as u64).min(MAX_READ_LINES as u64) as usize;
+    let take = limit
+        .unwrap_or(MAX_READ_LINES as u64)
+        .min(MAX_READ_LINES as u64) as usize;
     if start > total && total > 0 {
         // 软化：模型常用越界 offset 探测总行数——如实告知行数而非报错，
         // 消灭"红墙"噪音（弱模型数行数是刚需，wc 不可用时这是唯一手段）。
@@ -366,14 +405,19 @@ pub fn read_file_lines(
     for (index, line) in lines.iter().enumerate().skip(start - 1).take(take) {
         let row = format!("{:>6}\t{}\n", index + 1, line);
         if out.len() + row.len() > MAX_TEXT_CHARS {
-            out.push_str(&format!("…输出达到字符上限（共 {total} 行，已显示 {rendered} 行）"));
+            out.push_str(&format!(
+                "…输出达到字符上限（共 {total} 行，已显示 {rendered} 行）"
+            ));
             return Ok(out);
         }
         out.push_str(&row);
         rendered += 1;
     }
     if start - 1 + rendered < total {
-        out.push_str(&format!("…还有 {} 行未显示（offset 续读）", total - start + 1 - rendered));
+        out.push_str(&format!(
+            "…还有 {} 行未显示（offset 续读）",
+            total - start + 1 - rendered
+        ));
     }
     Ok(out)
 }
@@ -450,7 +494,9 @@ pub fn scoped_write_path(root: &Path, rel: &str) -> AppResult<PathBuf> {
         return Err("路径必须在工作区内".into());
     }
     if is_maestro_config_path(rel) {
-        return Err(".maestro/ 为扩展与架构规则配置区，模型不可写入；请在扩展页或架构沙盘中调整".into());
+        return Err(
+            ".maestro/ 为扩展与架构规则配置区，模型不可写入；请在扩展页或架构沙盘中调整".into(),
+        );
     }
     let file_name = rel_path
         .file_name()
@@ -459,7 +505,9 @@ pub fn scoped_write_path(root: &Path, rel: &str) -> AppResult<PathBuf> {
             !text.is_empty() && !text.contains(['/', '\\', ':'])
         })
         .ok_or_else(|| "非法文件名".to_string())?;
-    let base = root.canonicalize().map_err(|_| "工作区不可用".to_string())?;
+    let base = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
     let parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
     let parent_full = if parent.as_os_str().is_empty() {
         base.clone()
@@ -498,7 +546,9 @@ pub fn remove_file(root: &Path, rel: &str) -> AppResult<()> {
         return Err(sensitive_denied());
     }
     let file = scoped_write_path(root, rel)?;
-    if file.is_file() { std::fs::remove_file(&file).map_err(|_| "文件删除失败".to_string())?; }
+    if file.is_file() {
+        std::fs::remove_file(&file).map_err(|_| "文件删除失败".to_string())?;
+    }
     Ok(())
 }
 
@@ -543,7 +593,10 @@ pub fn apply_patch_multi(root: &Path, rel: &str, hunks: &[(&str, &str)]) -> AppR
     if hunks.is_empty() {
         return Err("补丁为空".into());
     }
-    if hunks.iter().any(|(_, after)| after.len() > MAX_FILE_BYTES as usize) {
+    if hunks
+        .iter()
+        .any(|(_, after)| after.len() > MAX_FILE_BYTES as usize)
+    {
         return Err("内容超过 256KB 限制".into());
     }
     // Empty `before` means "create the file" — only allowed as the sole hunk.
@@ -602,7 +655,14 @@ mod tests {
     fn write_paths_stay_inside_the_workspace() {
         let base = tempfile::tempdir().unwrap();
         let root = base.path();
-        for rel in ["../escape.txt", "/abs.txt", r"C:\win.txt", "", "a/../b.txt", r"a\..\b.txt"] {
+        for rel in [
+            "../escape.txt",
+            "/abs.txt",
+            r"C:\win.txt",
+            "",
+            "a/../b.txt",
+            r"a\..\b.txt",
+        ] {
             assert!(scoped_write_path(root, rel).is_err(), "{rel}");
         }
         // Parent directories are never created implicitly.
@@ -682,7 +742,10 @@ mod tests {
 
         // 越界 offset 软化：返回行数信息而非报错——模型探测总行数不再制造红墙。
         let end = read_file_lines(root, "many.txt", Some(99999), None).unwrap();
-        assert!(end.contains("已到文件末尾") && end.contains("1400"), "{end}");
+        assert!(
+            end.contains("已到文件末尾") && end.contains("1400"),
+            "{end}"
+        );
     }
 
     #[test]

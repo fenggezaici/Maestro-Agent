@@ -221,7 +221,10 @@ impl FrameParser for AnthropicParser {
             }
             Frame::Data(value) => value,
         };
-        if let Some(usage) = value.get("usage").or_else(|| value.pointer("/message/usage")) {
+        if let Some(usage) = value
+            .get("usage")
+            .or_else(|| value.pointer("/message/usage"))
+        {
             events.push(StreamEvent::Usage {
                 input: usage.get("input_tokens").and_then(|v| v.as_u64()),
                 output: usage.get("output_tokens").and_then(|v| v.as_u64()),
@@ -237,13 +240,21 @@ impl FrameParser for AnthropicParser {
         match value.get("type").and_then(|value| value.as_str()) {
             Some("content_block_start") => {
                 let index = value.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
-                match value.pointer("/content_block/type").and_then(|t| t.as_str()) {
+                match value
+                    .pointer("/content_block/type")
+                    .and_then(|t| t.as_str())
+                {
                     Some("tool_use") => {
                         let acc = self.tool_calls.entry(index).or_default();
-                        if let Some(id) = value.pointer("/content_block/id").and_then(|v| v.as_str()) {
+                        if let Some(id) =
+                            value.pointer("/content_block/id").and_then(|v| v.as_str())
+                        {
                             acc.id = id.into();
                         }
-                        if let Some(name) = value.pointer("/content_block/name").and_then(|v| v.as_str()) {
+                        if let Some(name) = value
+                            .pointer("/content_block/name")
+                            .and_then(|v| v.as_str())
+                        {
                             acc.name = name.into();
                             // tool_use 块出现即一段可见生成输出（DSH isTokenDelta）。
                             events.push(StreamEvent::ToolCallDelta(name.to_string()));
@@ -270,7 +281,11 @@ impl FrameParser for AnthropicParser {
                     .pointer("/delta/partial_json")
                     .and_then(|text| text.as_str())
                 {
-                    self.tool_calls.entry(index).or_default().arguments.push_str(partial);
+                    self.tool_calls
+                        .entry(index)
+                        .or_default()
+                        .arguments
+                        .push_str(partial);
                     if !partial.is_empty() {
                         events.push(StreamEvent::ToolCallDelta(partial.to_string()));
                     }
@@ -285,7 +300,9 @@ impl FrameParser for AnthropicParser {
                     .filter(|text| !text.is_empty())
                 {
                     if let Some(block) = self.thinking_blocks.get_mut(&index) {
-                        if let Some(current) = block.pointer_mut("/thinking").and_then(|t| t.as_str()) {
+                        if let Some(current) =
+                            block.pointer_mut("/thinking").and_then(|t| t.as_str())
+                        {
                             let mut merged = current.to_string();
                             merged.push_str(thinking);
                             block["thinking"] = merged.into();
@@ -361,19 +378,31 @@ mod tests {
             role: "tool".into(),
             content: content.into(),
             tool_call_id: Some("toolu_1".into()),
-            name: None, tool_calls: None, images, thinking: None, is_error: false,
+            name: None,
+            tool_calls: None,
+            images,
+            thinking: None,
+            is_error: false,
         }
     }
 
     #[test]
     fn tool_result_embeds_image_blocks_natively() {
         let wire = anthropic_messages(&[tool_message(
-            Some(vec!["data:image/png;base64,AAAA".into()]), "[图像已编码注入]")]);
+            Some(vec!["data:image/png;base64,AAAA".into()]),
+            "[图像已编码注入]",
+        )]);
         let blocks = wire[0]["content"].as_array().expect("分块数组");
-        let tool_result = blocks.iter().find(|b| b["type"] == "tool_result").expect("tool_result 存在");
-        let parts = tool_result["content"].as_array().expect("图像时 content 为 block 数组");
+        let tool_result = blocks
+            .iter()
+            .find(|b| b["type"] == "tool_result")
+            .expect("tool_result 存在");
+        let parts = tool_result["content"]
+            .as_array()
+            .expect("图像时 content 为 block 数组");
         assert!(parts.iter().any(|p| p["type"] == "image"
-            && p["source"]["media_type"] == "image/png" && p["source"]["data"] == "AAAA"));
+            && p["source"]["media_type"] == "image/png"
+            && p["source"]["data"] == "AAAA"));
         assert!(parts.iter().any(|p| p["type"] == "text"));
         assert_eq!(wire.len(), 1, "不产合成消息——原生嵌入");
     }

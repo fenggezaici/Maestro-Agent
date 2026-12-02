@@ -71,7 +71,10 @@ fn parse_manifest(content: &str, fallback_name: &str) -> AppResult<PluginManifes
     }
     manifest.name = valid_skill_name(&manifest.name)
         .map_err(|_| {
-            format!("插件名 {} 必须为 kebab-case（小写字母、数字、连字符）", manifest.name)
+            format!(
+                "插件名 {} 必须为 kebab-case（小写字母、数字、连字符）",
+                manifest.name
+            )
         })?
         .to_string();
     let target = manifest.target.trim();
@@ -127,7 +130,11 @@ fn scan_root(
             Ok(manifest) => {
                 into.insert(
                     manifest.name.clone(),
-                    PluginEntry { manifest, path: path.clone(), source },
+                    PluginEntry {
+                        manifest,
+                        path: path.clone(),
+                        source,
+                    },
                 );
             }
             Err(reason) => errors.push(error_view(&path, source, &reason)),
@@ -145,7 +152,12 @@ impl PluginStore {
     pub fn scan(&self, global_dir: &Path, workspace_dir: Option<&Path>) -> Vec<PluginView> {
         let mut found = BTreeMap::new();
         let mut errors = Vec::new();
-        scan_root(&global_dir.join("plugins"), SkillSource::Global, &mut found, &mut errors);
+        scan_root(
+            &global_dir.join("plugins"),
+            SkillSource::Global,
+            &mut found,
+            &mut errors,
+        );
         if let Some(workspace) = workspace_dir {
             scan_root(
                 &workspace.join(".maestro").join("plugins"),
@@ -192,7 +204,10 @@ mod tests {
         assert_eq!(ok.tool.as_deref(), Some("query"));
         assert_eq!(ok.condition, PluginCondition::Required);
 
-        let bad = parse_manifest(r#"{"name":"s","kind":"skill","target":"doc","tool":"t"}"#, "x");
+        let bad = parse_manifest(
+            r#"{"name":"s","kind":"skill","target":"doc","tool":"t"}"#,
+            "x",
+        );
         assert!(bad.is_err());
     }
 

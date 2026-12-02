@@ -31,7 +31,11 @@ pub async fn fetch_models(config: &ChatConfig) -> AppResult<Vec<FetchedModel>> {
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| "无法初始化模型 HTTP 客户端".to_string())?;
-    let root = format!("{}{}", base.origin().ascii_serialization(), base.path().trim_end_matches('/'));
+    let root = format!(
+        "{}{}",
+        base.origin().ascii_serialization(),
+        base.path().trim_end_matches('/')
+    );
 
     if matches!(config.provider, Provider::Ollama) {
         let response = client
@@ -42,10 +46,18 @@ pub async fn fetch_models(config: &ChatConfig) -> AppResult<Vec<FetchedModel>> {
         if !response.status().is_success() {
             return Err(format!("Ollama 返回 HTTP {}", response.status().as_u16()));
         }
-        let body: serde_json::Value = response.json().await.map_err(|_| "Ollama 响应无法解析".to_string())?;
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| "Ollama 响应无法解析".to_string())?;
         let ids: Vec<String> = body["models"]
             .as_array()
-            .map(|items| items.iter().filter_map(|item| item["name"].as_str().map(str::to_string)).collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item["name"].as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut models = Vec::with_capacity(ids.len());
         for id in ids {
@@ -78,14 +90,22 @@ pub async fn fetch_models(config: &ChatConfig) -> AppResult<Vec<FetchedModel>> {
     if is_opencode_host(&config.base_url) {
         request = request.header("x-opencode-session", "maestro-model-catalog");
     }
-    if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.api_key.trim())) {
+    if let Ok(value) =
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.api_key.trim()))
+    {
         request = request.header(reqwest::header::AUTHORIZATION, value);
     }
-    let response = request.send().await.map_err(|_| "无法连接 Provider，检查 Base URL 与网络".to_string())?;
+    let response = request
+        .send()
+        .await
+        .map_err(|_| "无法连接 Provider，检查 Base URL 与网络".to_string())?;
     if !response.status().is_success() {
         return Err(format!("Provider 返回 HTTP {}", response.status().as_u16()));
     }
-    let body: serde_json::Value = response.json().await.map_err(|_| "模型列表响应无法解析".to_string())?;
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|_| "模型列表响应无法解析".to_string())?;
     Ok(body["data"]
         .as_array()
         .map(|items| {
@@ -130,9 +150,18 @@ pub async fn model_catalog() -> AppResult<Vec<CatalogModel>> {
                 for (id, meta) in entries {
                     let reasoning_levels = meta["reasoning_options"]
                         .as_array()
-                        .and_then(|options| options.iter().find(|option| option["type"].as_str() == Some("effort")))
+                        .and_then(|options| {
+                            options
+                                .iter()
+                                .find(|option| option["type"].as_str() == Some("effort"))
+                        })
                         .and_then(|option| option["values"].as_array())
-                        .map(|values| values.iter().filter_map(|value| value.as_str().map(str::to_string)).collect())
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(|value| value.as_str().map(str::to_string))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     models.push(CatalogModel {
                         id: id.clone(),

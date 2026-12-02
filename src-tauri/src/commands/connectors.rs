@@ -5,7 +5,10 @@ use tauri::{State, WebviewWindow};
 
 use crate::{
     commands::require_main,
-    domain::{AppResult, ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot, ConnectorView, OutlineDocument},
+    domain::{
+        AppResult, ConnectorConfig, ConnectorKind, ConnectorResource, ConnectorSnapshot,
+        ConnectorView, OutlineDocument,
+    },
     services::kernel::Kernel,
 };
 
@@ -34,7 +37,16 @@ pub async fn save_connector(
 ) -> AppResult<i64> {
     require_main(&window)?;
     kernel
-        .save_connector(connector_id, kind, name, enabled, poll_seconds, config, api_key, token)
+        .save_connector(
+            connector_id,
+            kind,
+            name,
+            enabled,
+            poll_seconds,
+            config,
+            api_key,
+            token,
+        )
         .await
 }
 
@@ -100,7 +112,9 @@ pub async fn get_connector_resource_snapshot(
     resource_key: String,
 ) -> AppResult<Option<ConnectorSnapshot>> {
     require_main(&window)?;
-    kernel.connector_resource_snapshot(connector_id, resource_key).await
+    kernel
+        .connector_resource_snapshot(connector_id, resource_key)
+        .await
 }
 
 /// Lazy document body fetch for the Outline reader. Bodies are cached in the

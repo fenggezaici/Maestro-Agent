@@ -89,8 +89,12 @@ fn parse_http_body(content_type: &str, body: &[u8], id: u64) -> AppResult<Value>
         let text = String::from_utf8_lossy(body);
         for block in text.split("\n\n") {
             for line in block.lines() {
-                let Some(data) = line.strip_prefix("data:") else { continue };
-                let Ok(value) = serde_json::from_str::<Value>(data.trim()) else { continue };
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
+                    continue;
+                };
                 if value.get("id").and_then(|v| v.as_u64()) == Some(id) {
                     if let Some(error) = jsonrpc_error(&value) {
                         return Err(error);
@@ -101,7 +105,8 @@ fn parse_http_body(content_type: &str, body: &[u8], id: u64) -> AppResult<Value>
         }
         Err("HTTP/SSE 响应中没有匹配的 JSON-RPC 应答".into())
     } else {
-        let value: Value = serde_json::from_slice(body).map_err(|_| "无法解析 MCP HTTP 响应".to_string())?;
+        let value: Value =
+            serde_json::from_slice(body).map_err(|_| "无法解析 MCP HTTP 响应".to_string())?;
         if let Some(error) = jsonrpc_error(&value) {
             return Err(error);
         }
@@ -111,7 +116,10 @@ fn parse_http_body(content_type: &str, body: &[u8], id: u64) -> AppResult<Value>
 
 pub(crate) fn auth_hint(status: reqwest::StatusCode) -> Option<String> {
     match status.as_u16() {
-        401 | 403 => Some("远端要求授权：请在请求头加 `Authorization: Bearer <token>`（GitHub MCP 用 PAT）".to_string()),
+        401 | 403 => Some(
+            "远端要求授权：请在请求头加 `Authorization: Bearer <token>`（GitHub MCP 用 PAT）"
+                .to_string(),
+        ),
         _ => None,
     }
 }
@@ -132,13 +140,31 @@ impl RunningServer {
         let payload = json!({
             "jsonrpc": "2.0", "id": id, "method": method, "params": params,
         });
-        if serde_json::to_string(&payload).map(|line| line.len()).unwrap_or(usize::MAX) > MAX_LINE_BYTES {
+        if serde_json::to_string(&payload)
+            .map(|line| line.len())
+            .unwrap_or(usize::MAX)
+            > MAX_LINE_BYTES
+        {
             return Err("MCP 请求过大".into());
         }
         match &self.transport {
-            Transport::Stdio { stdin, .. } => self.stdio_request(id, payload, stdin, timeout, cancel).await,
-            Transport::Http { .. } => self.http_request(id, payload, method, timeout, cancel).await,
-            Transport::Sse { client, post_url, headers, .. } => self.sse_request(id, payload, client, post_url, headers, timeout, cancel).await,
+            Transport::Stdio { stdin, .. } => {
+                self.stdio_request(id, payload, stdin, timeout, cancel)
+                    .await
+            }
+            Transport::Http { .. } => {
+                self.http_request(id, payload, method, timeout, cancel)
+                    .await
+            }
+            Transport::Sse {
+                client,
+                post_url,
+                headers,
+                ..
+            } => {
+                self.sse_request(id, payload, client, post_url, headers, timeout, cancel)
+                    .await
+            }
         }
     }
 
@@ -152,7 +178,8 @@ impl RunningServer {
     ) -> AppResult<Value> {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().replies.insert(id, tx);
-        let line = serde_json::to_string(&payload).map_err(|_| "无法序列化 MCP 请求".to_string())?;
+        let line =
+            serde_json::to_string(&payload).map_err(|_| "无法序列化 MCP 请求".to_string())?;
         {
             let mut stdin = stdin.lock().await;
             if stdin.write_all(line.as_bytes()).await.is_err()
@@ -175,19 +202,31 @@ impl RunningServer {
         &self,
         payload: &Value,
     ) -> AppResult<(reqwest::StatusCode, String, Vec<u8>)> {
-        let Transport::Http { client, url, headers, session_id } = &self.transport else {
+        let Transport::Http {
+            client,
+            url,
+            headers,
+            session_id,
+        } = &self.transport
+        else {
             unreachable!();
         };
         let mut request = client
             .post(url)
-            .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
             .header("MCP-Protocol-Version", PROTOCOL_VERSION)
             .headers(headers.clone())
             .json(payload);
         if let Some(session) = session_id.lock().await.clone() {
             request = request.header("Mcp-Session-Id", session);
         }
-        let response = request.send().await.map_err(|error| format!("MCP HTTP 请求失败：{error}"))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| format!("MCP HTTP 请求失败：{error}"))?;
         // initialize 的 session id 在响应头里，之后每个请求都要带上。
         if let Some(session) = response
             .headers()
@@ -204,7 +243,11 @@ impl RunningServer {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("application/json")
             .to_string();
-        let body = response.bytes().await.map_err(|error| format!("MCP HTTP 读取失败：{error}"))?.to_vec();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| format!("MCP HTTP 读取失败：{error}"))?
+            .to_vec();
         if body.len() > MAX_HTTP_BYTES {
             return Err("MCP HTTP 响应过大".into());
         }
@@ -226,7 +269,9 @@ impl RunningServer {
             if attempt.as_ref().map(|(status, ..)| *status) == Ok(reqwest::StatusCode::NOT_FOUND)
                 && method != "initialize"
             {
-                let Transport::Http { session_id, .. } = &self.transport else { unreachable!() };
+                let Transport::Http { session_id, .. } = &self.transport else {
+                    unreachable!()
+                };
                 *session_id.lock().await = None;
                 let init_payload = json!({
                     "jsonrpc": "2.0", "id": self.next_id.fetch_add(1, Ordering::Relaxed) + 1,
@@ -266,17 +311,27 @@ impl RunningServer {
     ) -> AppResult<Value> {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().replies.insert(id, tx);
-        let sent = client.post(post_url).headers(headers.clone()).json(&payload).send().await;
+        let sent = client
+            .post(post_url)
+            .headers(headers.clone())
+            .json(&payload)
+            .send()
+            .await;
         match sent {
             Err(error) => {
                 self.pending.lock().unwrap().replies.remove(&id);
                 return Err(format!("MCP SSE POST 失败：{error}"));
             }
-            Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED || response.status() == reqwest::StatusCode::FORBIDDEN => {
+            Ok(response)
+                if response.status() == reqwest::StatusCode::UNAUTHORIZED
+                    || response.status() == reqwest::StatusCode::FORBIDDEN =>
+            {
                 self.pending.lock().unwrap().replies.remove(&id);
                 return Err(auth_hint(response.status()).unwrap());
             }
-            Ok(response) if !response.status().is_success() && response.status().as_u16() != 202 => {
+            Ok(response)
+                if !response.status().is_success() && response.status().as_u16() != 202 =>
+            {
                 self.pending.lock().unwrap().replies.remove(&id);
                 return Err(format!("MCP SSE POST 响应 {}", response.status()));
             }
@@ -295,7 +350,8 @@ impl RunningServer {
         });
         match &self.transport {
             Transport::Stdio { stdin, .. } => {
-                let line = serde_json::to_string(&payload).map_err(|_| "无法序列化 MCP 通知".to_string())?;
+                let line = serde_json::to_string(&payload)
+                    .map_err(|_| "无法序列化 MCP 通知".to_string())?;
                 stdin
                     .lock()
                     .await
@@ -303,17 +359,29 @@ impl RunningServer {
                     .await
                     .map_err(|_| "无法写入 MCP 子进程 stdin".to_string())
             }
-            Transport::Http { client, url, headers, session_id, .. } => {
+            Transport::Http {
+                client,
+                url,
+                headers,
+                session_id,
+                ..
+            } => {
                 let mut request = client
                     .post(url)
-                    .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/json, text/event-stream",
+                    )
                     .header("MCP-Protocol-Version", PROTOCOL_VERSION)
                     .headers(headers.clone())
                     .json(&payload);
                 if let Some(session) = session_id.lock().await.clone() {
                     request = request.header("Mcp-Session-Id", session);
                 }
-                let response = request.send().await.map_err(|error| format!("MCP HTTP 通知失败：{error}"))?;
+                let response = request
+                    .send()
+                    .await
+                    .map_err(|error| format!("MCP HTTP 通知失败：{error}"))?;
                 if let Some(hint) = auth_hint(response.status()) {
                     return Err(hint);
                 }
@@ -322,7 +390,12 @@ impl RunningServer {
                 }
                 Ok(())
             }
-            Transport::Sse { client, post_url, headers, .. } => {
+            Transport::Sse {
+                client,
+                post_url,
+                headers,
+                ..
+            } => {
                 client
                     .post(post_url)
                     .headers(headers.clone())
@@ -441,10 +514,7 @@ pub async fn read_loop(
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 if line.len() > MAX_LINE_BYTES {
-                    push_diag(
-                        &diag,
-                        &format!("[丢弃超长 stdout 行：{} 字节]", line.len()),
-                    );
+                    push_diag(&diag, &format!("[丢弃超长 stdout 行：{} 字节]", line.len()));
                     break;
                 }
                 let trimmed = line.trim();
@@ -458,7 +528,10 @@ pub async fn read_loop(
                         if trimmed.len() <= 2048 {
                             push_diag(&diag, trimmed);
                         } else {
-                            push_diag(&diag, &format!("[非 JSON stdout 行：{} 字节]", trimmed.len()));
+                            push_diag(
+                                &diag,
+                                &format!("[非 JSON stdout 行：{} 字节]", trimmed.len()),
+                            );
                         }
                     }
                 }

@@ -107,7 +107,10 @@ mod tests {
 
     #[test]
     fn mcp_tool_names_split_once() {
-        assert_eq!(split_mcp_tool("mcp__fs__read_file"), Some(("fs", "read_file")));
+        assert_eq!(
+            split_mcp_tool("mcp__fs__read_file"),
+            Some(("fs", "read_file"))
+        );
         assert_eq!(split_mcp_tool("mcp__a-b_c__t"), Some(("a-b_c", "t")));
         assert_eq!(split_mcp_tool("load_skill"), None);
         assert_eq!(split_mcp_tool("mcp__fs"), None);
@@ -127,14 +130,16 @@ mod tests {
 
     #[test]
     fn tool_result_text_flattens_content_blocks() {
-        let result = json!({ "content": [{"type":"text","text":"hello"},{"type":"text","text":"world"}] });
+        let result =
+            json!({ "content": [{"type":"text","text":"hello"},{"type":"text","text":"world"}] });
         assert_eq!(tool_result_text(&result), "hello\nworld");
         let fallback = json!({ "structured": true });
         assert!(tool_result_text(&fallback).contains("structured"));
     }
 
     #[test]
-    fn parses_tools_with_read_only_annotations() {        let listed = json!({ "tools": [
+    fn parses_tools_with_read_only_annotations() {
+        let listed = json!({ "tools": [
             {"name":"read_file","description":"reads","annotations":{"readOnlyHint":true}},
             {"name":"write_file","description":"writes"},
         ]});

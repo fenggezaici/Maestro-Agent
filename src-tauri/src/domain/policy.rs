@@ -29,10 +29,14 @@ pub fn classify(tool: &str) -> AppResult<ToolEffect> {
         // task_stop 只能终止本进程拉起的后台任务，归为只读类（Plan 下也无可停任务）。
         "read_session" | "list_sessions" | "load_skill" | "list_dir" | "read_file"
         | "glob_files" | "grep_files" | "repo_map" | "task_output" | "task_stop"
-        | "update_plan" | "spawn_subagent" | "ask_user" | "list_memory" | "read_memory" => ToolEffect::ReadOnly,
+        | "update_plan" | "spawn_subagent" | "ask_user" | "list_memory" | "read_memory" => {
+            ToolEffect::ReadOnly
+        }
         // 记忆写入落在工作区外的用户数据目录，但门控矩阵与工作区写入同语义：
         // Plan 物理剥离、Code/Auto 直放、Confirm 逐项审批。
-        "apply_patch" | "write_file" | "save_memory" | "forget_memory" => ToolEffect::WorkspaceWrite,
+        "apply_patch" | "write_file" | "save_memory" | "forget_memory" => {
+            ToolEffect::WorkspaceWrite
+        }
         "run_command" => ToolEffect::ProcessExecution,
         "web_fetch" | "web_search" => ToolEffect::NetworkEgress,
         _ if tool.starts_with("mcp__") => ToolEffect::ProcessExecution,
@@ -121,17 +125,38 @@ mod tests {
         assert_eq!(classify("web_fetch").unwrap(), ToolEffect::NetworkEgress);
         // Plan 物理剥离、Code/Confirm 审批、Auto 放行——网络出口不可逆，不放只读档。
         assert_eq!(gate(Mode::Plan, ToolEffect::NetworkEgress), ToolGate::Deny);
-        assert_eq!(gate(Mode::Code, ToolEffect::NetworkEgress), ToolGate::RequireApproval);
-        assert_eq!(gate(Mode::Confirm, ToolEffect::NetworkEgress), ToolGate::RequireApproval);
+        assert_eq!(
+            gate(Mode::Code, ToolEffect::NetworkEgress),
+            ToolGate::RequireApproval
+        );
+        assert_eq!(
+            gate(Mode::Confirm, ToolEffect::NetworkEgress),
+            ToolGate::RequireApproval
+        );
         assert_eq!(gate(Mode::Auto, ToolEffect::NetworkEgress), ToolGate::Allow);
-        assert!(!spec_visible(Mode::Plan, "web_fetch", ToolEffect::NetworkEgress));
-        assert!(spec_visible(Mode::Code, "web_fetch", ToolEffect::NetworkEgress));
+        assert!(!spec_visible(
+            Mode::Plan,
+            "web_fetch",
+            ToolEffect::NetworkEgress
+        ));
+        assert!(spec_visible(
+            Mode::Code,
+            "web_fetch",
+            ToolEffect::NetworkEgress
+        ));
         assert!(authorize(Mode::Plan, "web_fetch").is_err());
     }
 
     #[test]
     fn plan_mode_denies_side_effects_and_allows_read_only_work() {
-        for tool in ["read_session", "list_sessions", "load_skill", "list_dir", "read_file", "update_plan"] {
+        for tool in [
+            "read_session",
+            "list_sessions",
+            "load_skill",
+            "list_dir",
+            "read_file",
+            "update_plan",
+        ] {
             assert_eq!(authorize(Mode::Plan, tool).unwrap(), ToolEffect::ReadOnly);
         }
         // authorize 没有参数上下文：Plan 下副作用调用一律按 Deny 处理；
@@ -146,49 +171,129 @@ mod tests {
         use ToolGate::*;
         // 白名单只读命令：直放免审批——严格 argv 解析+无 shell 执行比 read_file
         // 更安全，审批是纯摩擦。
-        for command in ["git status", "rg TODO", "cat a.txt", "ls", "node -v", "where cargo"] {
+        for command in [
+            "git status",
+            "rg TODO",
+            "cat a.txt",
+            "ls",
+            "node -v",
+            "where cargo",
+        ] {
             assert_eq!(
-                gate_call(Mode::Plan, "run_command", ToolEffect::ProcessExecution, Some(command)),
+                gate_call(
+                    Mode::Plan,
+                    "run_command",
+                    ToolEffect::ProcessExecution,
+                    Some(command)
+                ),
                 Allow,
                 "{command}"
             );
         }
         // 非白名单命令（危险/写/任意 shell 组合）在 Plan 下仍是硬拒。
-        for command in ["npm install", "git push", "del x", "cargo test", "git status && del x", "unknown_tool"] {
+        for command in [
+            "npm install",
+            "git push",
+            "del x",
+            "cargo test",
+            "git status && del x",
+            "unknown_tool",
+        ] {
             assert_eq!(
-                gate_call(Mode::Plan, "run_command", ToolEffect::ProcessExecution, Some(command)),
+                gate_call(
+                    Mode::Plan,
+                    "run_command",
+                    ToolEffect::ProcessExecution,
+                    Some(command)
+                ),
                 Deny,
                 "{command}"
             );
         }
-        assert_eq!(gate_call(Mode::Plan, "run_command", ToolEffect::ProcessExecution, None), Deny);
+        assert_eq!(
+            gate_call(
+                Mode::Plan,
+                "run_command",
+                ToolEffect::ProcessExecution,
+                None
+            ),
+            Deny
+        );
         // MCP 工具也可能自带 `command` 参数——按 tool 名消歧，不误判成可审批命令。
         assert_eq!(
-            gate_call(Mode::Plan, "mcp__sh__run", ToolEffect::ProcessExecution, Some("git status")),
+            gate_call(
+                Mode::Plan,
+                "mcp__sh__run",
+                ToolEffect::ProcessExecution,
+                Some("git status")
+            ),
             Deny
         );
         // 写操作与 readOnly 效果不受 run_command 分支影响。
-        assert_eq!(gate_call(Mode::Plan, "write_file", ToolEffect::WorkspaceWrite, Some("git status")), Deny);
-        assert_eq!(gate_call(Mode::Plan, "read_file", ToolEffect::ReadOnly, None), Allow);
+        assert_eq!(
+            gate_call(
+                Mode::Plan,
+                "write_file",
+                ToolEffect::WorkspaceWrite,
+                Some("git status")
+            ),
+            Deny
+        );
+        assert_eq!(
+            gate_call(Mode::Plan, "read_file", ToolEffect::ReadOnly, None),
+            Allow
+        );
     }
 
     #[test]
     fn spec_visible_hides_denied_tools_but_keeps_plan_run_command() {
         assert!(spec_visible(Mode::Plan, "read_file", ToolEffect::ReadOnly));
-        assert!(spec_visible(Mode::Plan, "run_command", ToolEffect::ProcessExecution));
-        assert!(!spec_visible(Mode::Plan, "write_file", ToolEffect::WorkspaceWrite));
-        assert!(!spec_visible(Mode::Plan, "apply_patch", ToolEffect::WorkspaceWrite));
-        assert!(!spec_visible(Mode::Plan, "mcp__sh__run", ToolEffect::ProcessExecution));
-        assert!(spec_visible(Mode::Plan, "mcp__wiki__search", ToolEffect::ReadOnly));
+        assert!(spec_visible(
+            Mode::Plan,
+            "run_command",
+            ToolEffect::ProcessExecution
+        ));
+        assert!(!spec_visible(
+            Mode::Plan,
+            "write_file",
+            ToolEffect::WorkspaceWrite
+        ));
+        assert!(!spec_visible(
+            Mode::Plan,
+            "apply_patch",
+            ToolEffect::WorkspaceWrite
+        ));
+        assert!(!spec_visible(
+            Mode::Plan,
+            "mcp__sh__run",
+            ToolEffect::ProcessExecution
+        ));
+        assert!(spec_visible(
+            Mode::Plan,
+            "mcp__wiki__search",
+            ToolEffect::ReadOnly
+        ));
         // 其它模式的可见性与 gate 结果一致。
-        assert!(spec_visible(Mode::Code, "run_command", ToolEffect::ProcessExecution));
-        assert!(spec_visible(Mode::Confirm, "write_file", ToolEffect::WorkspaceWrite));
+        assert!(spec_visible(
+            Mode::Code,
+            "run_command",
+            ToolEffect::ProcessExecution
+        ));
+        assert!(spec_visible(
+            Mode::Confirm,
+            "write_file",
+            ToolEffect::WorkspaceWrite
+        ));
     }
 
     #[test]
     fn gate_matrix_covers_every_mode_and_effect() {
         use ToolGate::*;
-        for effect in [ToolEffect::ReadOnly, ToolEffect::WorkspaceWrite, ToolEffect::ProcessExecution] {
+        for effect in [
+            ToolEffect::ReadOnly,
+            ToolEffect::WorkspaceWrite,
+            ToolEffect::ProcessExecution,
+        ] {
             assert_eq!(gate(Mode::Confirm, effect), RequireApproval);
             assert_eq!(gate(Mode::Auto, effect), Allow);
             assert_eq!(gate(Mode::Execute, effect), Allow);
@@ -198,17 +303,35 @@ mod tests {
         assert_eq!(gate(Mode::Plan, ToolEffect::ProcessExecution), Deny);
         assert_eq!(gate(Mode::Code, ToolEffect::ReadOnly), Allow);
         assert_eq!(gate(Mode::Code, ToolEffect::WorkspaceWrite), Allow);
-        assert_eq!(gate(Mode::Code, ToolEffect::ProcessExecution), RequireApproval);
+        assert_eq!(
+            gate(Mode::Code, ToolEffect::ProcessExecution),
+            RequireApproval
+        );
     }
 
     #[test]
     fn code_mode_gate_requires_approval_for_commands() {
-        assert_eq!(authorize(Mode::Code, "write_file").unwrap(), ToolEffect::WorkspaceWrite);
-        assert_eq!(authorize(Mode::Code, "read_file").unwrap(), ToolEffect::ReadOnly);
-        assert_eq!(gate(Mode::Code, ToolEffect::WorkspaceWrite), ToolGate::Allow);
-        assert_eq!(gate(Mode::Code, ToolEffect::ProcessExecution), ToolGate::RequireApproval);
+        assert_eq!(
+            authorize(Mode::Code, "write_file").unwrap(),
+            ToolEffect::WorkspaceWrite
+        );
+        assert_eq!(
+            authorize(Mode::Code, "read_file").unwrap(),
+            ToolEffect::ReadOnly
+        );
+        assert_eq!(
+            gate(Mode::Code, ToolEffect::WorkspaceWrite),
+            ToolGate::Allow
+        );
+        assert_eq!(
+            gate(Mode::Code, ToolEffect::ProcessExecution),
+            ToolGate::RequireApproval
+        );
         for tool in ["run_command", "mcp__fs__write_file"] {
-            assert_eq!(authorize(Mode::Code, tool).unwrap(), ToolEffect::ProcessExecution);
+            assert_eq!(
+                authorize(Mode::Code, tool).unwrap(),
+                ToolEffect::ProcessExecution
+            );
         }
     }
 
@@ -231,7 +354,12 @@ mod tests {
             "git diff --output=x",
         ] {
             assert_eq!(
-                gate_call(Mode::Code, "run_command", ToolEffect::ProcessExecution, Some(command)),
+                gate_call(
+                    Mode::Code,
+                    "run_command",
+                    ToolEffect::ProcessExecution,
+                    Some(command)
+                ),
                 Allow,
                 "{command}"
             );
@@ -250,19 +378,72 @@ mod tests {
             "cmd /C dir",
         ] {
             assert_eq!(
-                gate_call(Mode::Code, "run_command", ToolEffect::ProcessExecution, Some(command)),
+                gate_call(
+                    Mode::Code,
+                    "run_command",
+                    ToolEffect::ProcessExecution,
+                    Some(command)
+                ),
                 RequireApproval,
                 "{command}"
             );
         }
-        assert_eq!(gate_call(Mode::Code, "run_command", ToolEffect::ProcessExecution, None), RequireApproval);
+        assert_eq!(
+            gate_call(
+                Mode::Code,
+                "run_command",
+                ToolEffect::ProcessExecution,
+                None
+            ),
+            RequireApproval
+        );
         // The exemption is Code-only.
-        assert_eq!(gate_call(Mode::Confirm, "run_command", ToolEffect::ProcessExecution, Some("git status")), RequireApproval);
-        assert_eq!(gate_call(Mode::Plan, "run_command", ToolEffect::ProcessExecution, Some("git push")), Deny);
-        assert_eq!(gate_call(Mode::Auto, "run_command", ToolEffect::ProcessExecution, Some("git push")), Allow);
+        assert_eq!(
+            gate_call(
+                Mode::Confirm,
+                "run_command",
+                ToolEffect::ProcessExecution,
+                Some("git status")
+            ),
+            RequireApproval
+        );
+        assert_eq!(
+            gate_call(
+                Mode::Plan,
+                "run_command",
+                ToolEffect::ProcessExecution,
+                Some("git push")
+            ),
+            Deny
+        );
+        assert_eq!(
+            gate_call(
+                Mode::Auto,
+                "run_command",
+                ToolEffect::ProcessExecution,
+                Some("git push")
+            ),
+            Allow
+        );
         // Non-command effects keep their existing matrix.
-        assert_eq!(gate_call(Mode::Code, "write_file", ToolEffect::WorkspaceWrite, Some("git status")), Allow);
-        assert_eq!(gate_call(Mode::Plan, "write_file", ToolEffect::WorkspaceWrite, Some("git status")), Deny);
+        assert_eq!(
+            gate_call(
+                Mode::Code,
+                "write_file",
+                ToolEffect::WorkspaceWrite,
+                Some("git status")
+            ),
+            Allow
+        );
+        assert_eq!(
+            gate_call(
+                Mode::Plan,
+                "write_file",
+                ToolEffect::WorkspaceWrite,
+                Some("git status")
+            ),
+            Deny
+        );
     }
 
     #[test]

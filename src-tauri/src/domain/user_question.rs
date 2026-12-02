@@ -42,8 +42,8 @@ pub fn parse_questions(arguments: &serde_json::Value) -> AppResult<Vec<Question>
         .get("questions")
         .cloned()
         .ok_or_else(|| "ask_user 需要 questions 参数".to_string())?;
-    let questions: Vec<Question> =
-        serde_json::from_value(raw).map_err(|error| format!("ask_user 的 questions 格式无效：{error}"))?;
+    let questions: Vec<Question> = serde_json::from_value(raw)
+        .map_err(|error| format!("ask_user 的 questions 格式无效：{error}"))?;
     if questions.is_empty() || questions.len() > MAX_QUESTIONS {
         return Err(format!("ask_user 需要 1–{MAX_QUESTIONS} 个问题"));
     }
@@ -72,7 +72,11 @@ pub fn parse_questions(arguments: &serde_json::Value) -> AppResult<Vec<Question>
             }
         }
     }
-    if serde_json::to_string(&questions).map_err(|error| error.to_string())?.len() > MAX_PAYLOAD_BYTES {
+    if serde_json::to_string(&questions)
+        .map_err(|error| error.to_string())?
+        .len()
+        > MAX_PAYLOAD_BYTES
+    {
         return Err("ask_user 的问题负载超过 8KB".into());
     }
     Ok(questions)
@@ -89,11 +93,19 @@ pub fn validate_answers(questions: &[Question], answers: &[QuestionAnswer]) -> A
             return Err(format!("问题 {} 只能选择一个选项", question.id));
         }
         for selected in &answer.selected {
-            if !question.options.iter().any(|option| option.label == *selected) {
+            if !question
+                .options
+                .iter()
+                .any(|option| option.label == *selected)
+            {
                 return Err(format!("问题 {} 的选项无效：{selected}", question.id));
             }
         }
-        if answer.custom.as_deref().is_some_and(|value| value.chars().count() > 2000) {
+        if answer
+            .custom
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 2000)
+        {
             return Err("自定义回答超过 2000 字符".into());
         }
     }
@@ -104,25 +116,47 @@ pub fn validate_answers(questions: &[Question], answers: &[QuestionAnswer]) -> A
 pub fn format_answers(questions: &[Question], answers: &[QuestionAnswer]) -> String {
     let answered: Vec<&QuestionAnswer> = questions
         .iter()
-        .filter_map(|question| answers.iter().find(|answer| answer.question_id == question.id))
-        .filter(|answer| !answer.selected.is_empty() || answer.custom.as_deref().is_some_and(|value| !value.trim().is_empty()))
+        .filter_map(|question| {
+            answers
+                .iter()
+                .find(|answer| answer.question_id == question.id)
+        })
+        .filter(|answer| {
+            !answer.selected.is_empty()
+                || answer
+                    .custom
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+        })
         .collect();
     if answered.is_empty() {
         return "用户跳过了提问（未提供答案）".into();
     }
     let mut lines = vec!["【用户回答】".to_string()];
     for question in questions {
-        let Some(answer) = answers.iter().find(|answer| answer.question_id == question.id) else {
+        let Some(answer) = answers
+            .iter()
+            .find(|answer| answer.question_id == question.id)
+        else {
             continue;
         };
         let mut parts = answer.selected.clone();
-        if let Some(custom) = answer.custom.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(custom) = answer
+            .custom
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             parts.push(format!("其他：{custom}"));
         }
         if parts.is_empty() {
             continue;
         }
-        let label = question.header.as_deref().filter(|value| !value.trim().is_empty()).unwrap_or(&question.question);
+        let label = question
+            .header
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&question.question);
         lines.push(format!("- {label}: {}", parts.join("、")));
     }
     if lines.len() == 1 {
@@ -157,7 +191,8 @@ mod tests {
         assert!(parse_questions(&json!({ "questions": [] })).is_err());
         assert!(parse_questions(&json!({ "questions": [{
             "id": "x", "question": "?", "options": [{ "label": "a" }]
-        }] })).is_err());
+        }] }))
+        .is_err());
         let mut too_long = payload();
         too_long["questions"][0]["question"] = json!("x".repeat(501));
         assert!(parse_questions(&too_long).is_err());
@@ -167,14 +202,30 @@ mod tests {
     fn validates_answers_and_formats_them() {
         let questions = parse_questions(&payload()).unwrap();
         let answers = vec![
-            QuestionAnswer { question_id: "scope".into(), selected: vec!["src".into()], custom: None },
-            QuestionAnswer { question_id: "mode".into(), selected: vec!["简洁".into(), "详细".into()], custom: Some("加表格".into()) },
+            QuestionAnswer {
+                question_id: "scope".into(),
+                selected: vec!["src".into()],
+                custom: None,
+            },
+            QuestionAnswer {
+                question_id: "mode".into(),
+                selected: vec!["简洁".into(), "详细".into()],
+                custom: Some("加表格".into()),
+            },
         ];
         validate_answers(&questions, &answers).unwrap();
         let text = format_answers(&questions, &answers);
         assert!(text.contains("范围: src"));
         assert!(text.contains("简洁、详细、其他：加表格"));
         assert!(format_answers(&questions, &[]).contains("跳过"));
-        assert!(validate_answers(&questions, &[QuestionAnswer { question_id: "scope".into(), selected: vec!["nope".into()], custom: None }]).is_err());
+        assert!(validate_answers(
+            &questions,
+            &[QuestionAnswer {
+                question_id: "scope".into(),
+                selected: vec!["nope".into()],
+                custom: None
+            }]
+        )
+        .is_err());
     }
 }

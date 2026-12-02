@@ -193,9 +193,14 @@ pub fn extract(lang: Lang, source: &str) -> FileSymbols {
         }
         // JS/TS：`const f = () => {}` / `const f = function() {}` —— variable
         // declarator 的 value 是函数表达式时按函数定义收录。
-        if matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx) && node.kind() == "variable_declarator" {
+        if matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx)
+            && node.kind() == "variable_declarator"
+        {
             if let Some(value) = node.child_by_field_name("value") {
-                if matches!(value.kind(), "arrow_function" | "function" | "function_expression") {
+                if matches!(
+                    value.kind(),
+                    "arrow_function" | "function" | "function_expression"
+                ) {
                     if let Some(name) = declarator_name(node, source) {
                         out.defs.push(SymbolDef {
                             name,
@@ -220,7 +225,8 @@ pub fn extract(lang: Lang, source: &str) -> FileSymbols {
     // 嵌套定义去重（同名同行只留一份——decorated/export 包装不重复计数，
     // 因为包装节点自身不是 def_kind；但 Rust impl 内方法与 trait 内签名
     // 可能同名同行号并列，去重保持输出紧凑）。
-    out.defs.dedup_by(|a, b| a.line == b.line && a.name == b.name && a.kind == b.kind);
+    out.defs
+        .dedup_by(|a, b| a.line == b.line && a.name == b.name && a.kind == b.kind);
     out.refs = refs.into_iter().collect();
     out.refs.sort();
     out
@@ -245,7 +251,11 @@ def process(data):
 CONSTANT = 42
 "#;
         let symbols = extract(Lang::Python, source);
-        let names: Vec<_> = symbols.defs.iter().map(|d| (d.name.as_str(), d.kind.as_ref())).collect();
+        let names: Vec<_> = symbols
+            .defs
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind.as_ref()))
+            .collect();
         assert!(names.contains(&("Server", "class")), "{names:?}");
         assert!(names.contains(&("handle", "def")), "{names:?}");
         assert!(names.contains(&("process", "def")), "{names:?}");
@@ -274,17 +284,38 @@ fn helper() {}
 const LIMIT: usize = 10;
 "#;
         let symbols = extract(Lang::Rust, source);
-        let kinds: Vec<_> = symbols.defs.iter().map(|d| (d.name.as_str(), d.kind.as_ref())).collect();
+        let kinds: Vec<_> = symbols
+            .defs
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind.as_ref()))
+            .collect();
         assert!(kinds.contains(&("ToolRouter", "struct")), "{kinds:?}");
         assert!(kinds.contains(&("Mode", "enum")), "{kinds:?}");
         assert!(kinds.contains(&("Execute", "trait")), "{kinds:?}");
-        assert!(kinds.iter().any(|(n, k)| n.starts_with("impl") && *k == "impl"), "{kinds:?}");
+        assert!(
+            kinds
+                .iter()
+                .any(|(n, k)| n.starts_with("impl") && *k == "impl"),
+            "{kinds:?}"
+        );
         assert!(kinds.contains(&("execute", "fn")), "{kinds:?}");
         assert!(kinds.contains(&("helper", "fn")), "{kinds:?}");
         assert!(kinds.contains(&("LIMIT", "const")), "{kinds:?}");
-        let exec = symbols.defs.iter().find(|d| d.name == "execute" && d.kind == "fn").unwrap();
-        assert!(exec.signature.starts_with("pub fn execute"), "{}", exec.signature);
-        assert!(!exec.signature.contains("todo!"), "签名不含 body：{}", exec.signature);
+        let exec = symbols
+            .defs
+            .iter()
+            .find(|d| d.name == "execute" && d.kind == "fn")
+            .unwrap();
+        assert!(
+            exec.signature.starts_with("pub fn execute"),
+            "{}",
+            exec.signature
+        );
+        assert!(
+            !exec.signature.contains("todo!"),
+            "签名不含 body：{}",
+            exec.signature
+        );
     }
 
     #[test]
@@ -299,7 +330,11 @@ const compute = (x: number): number => x * 2;
 function legacy() {}
 "#;
         let symbols = extract(Lang::TypeScript, source);
-        let kinds: Vec<_> = symbols.defs.iter().map(|d| (d.name.as_str(), d.kind.as_ref())).collect();
+        let kinds: Vec<_> = symbols
+            .defs
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind.as_ref()))
+            .collect();
         assert!(kinds.contains(&("Props", "interface")), "{kinds:?}");
         assert!(kinds.contains(&("Handler", "type")), "{kinds:?}");
         assert!(kinds.contains(&("Panel", "class")), "{kinds:?}");
@@ -328,7 +363,10 @@ function legacy() {}
     #[test]
     fn lang_detection() {
         assert_eq!(lang_for_path("a/b.py"), Some(Lang::Python));
-        assert_eq!(lang_for_path("x.TSX".to_ascii_lowercase().as_str()), Some(Lang::Tsx));
+        assert_eq!(
+            lang_for_path("x.TSX".to_ascii_lowercase().as_str()),
+            Some(Lang::Tsx)
+        );
         assert_eq!(lang_for_path("x.jsx"), Some(Lang::JavaScript));
         assert_eq!(lang_for_path("x.rs"), Some(Lang::Rust));
         assert_eq!(lang_for_path("x.md"), None);

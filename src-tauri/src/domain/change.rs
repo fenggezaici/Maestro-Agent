@@ -12,14 +12,25 @@ pub fn line_change_counts(before: &str, after: &str) -> (i64, i64) {
     let mut dp = vec![vec![0u16; b.len() + 1]; a.len() + 1];
     for i in (0..a.len()).rev() {
         for j in (0..b.len()).rev() {
-            dp[i][j] = if a[i] == b[j] { dp[i + 1][j + 1] + 1 } else { dp[i + 1][j].max(dp[i][j + 1]) };
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
         }
     }
     let (mut i, mut j, mut added, mut removed) = (0, 0, 0i64, 0i64);
     while i < a.len() && j < b.len() {
-        if a[i] == b[j] { i += 1; j += 1; }
-        else if dp[i + 1][j] >= dp[i][j + 1] { removed += 1; i += 1; }
-        else { added += 1; j += 1; }
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            removed += 1;
+            i += 1;
+        } else {
+            added += 1;
+            j += 1;
+        }
     }
     (added + (b.len() - j) as i64, removed + (a.len() - i) as i64)
 }
@@ -102,7 +113,14 @@ mod tests {
 
     fn change(path: &str, before: &str, after: &str, at: i64) -> RunFileChange {
         let (added, removed) = line_change_counts(before, after);
-        RunFileChange { path: path.into(), added, removed, before: before.into(), after: after.into(), created_at: at }
+        RunFileChange {
+            path: path.into(),
+            added,
+            removed,
+            before: before.into(),
+            after: after.into(),
+            created_at: at,
+        }
     }
 
     #[test]
@@ -110,7 +128,7 @@ mod tests {
         // 同一文件两次写入：added/removed 必须是原始→最终的净差异，
         // 而不是每次写入 diff 的加总。
         let merged = merge_file_changes(vec![
-            change("a.cs", "x\ny", "x\na\nb\nc\ny", 1),   // +3/−0
+            change("a.cs", "x\ny", "x\na\nb\nc\ny", 1), // +3/−0
             change("a.cs", "x\na\nb\nc\ny", "x\na\nb\nc\ny\nz", 2), // +1/−0
         ]);
         assert_eq!(merged.len(), 1);

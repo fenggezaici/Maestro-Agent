@@ -24,15 +24,15 @@ use tokio::{
 };
 
 use crate::domain::{
-    AppResult, McpConfigFile, McpServerConfig, McpServerView, McpTransport, RecommendedItem, ToolSpec,
+    AppResult, McpConfigFile, McpServerConfig, McpServerView, McpTransport, RecommendedItem,
+    ToolSpec,
 };
 
-use config::{
-    load_config, save_config, valid_server_config, valid_server_name,
-};
+use config::{load_config, save_config, valid_server_config, valid_server_name};
 use tools::{call_result_text, parse_tools, split_mcp_tool};
 use transport::{
-    read_loop, sse_read_loop, Pending, RunningServer, Transport, CALL_TIMEOUT, HANDSHAKE_TIMEOUT, PROTOCOL_VERSION,
+    read_loop, sse_read_loop, Pending, RunningServer, Transport, CALL_TIMEOUT, HANDSHAKE_TIMEOUT,
+    PROTOCOL_VERSION,
 };
 
 pub use tools::split_mcp_tool as split_tool_name;
@@ -45,11 +45,20 @@ const MAX_SERVERS: usize = 32;
 /// workspace must never supply the launcher — a cloned repo could plant
 /// `npx.cmd`/`node.exe` and hijack every MCP server start.
 #[cfg(windows)]
-fn resolve_program(command: &str, path_var: Option<&std::ffi::OsStr>, workspace_root: Option<&Path>) -> (PathBuf, bool) {
+fn resolve_program(
+    command: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    workspace_root: Option<&Path>,
+) -> (PathBuf, bool) {
     let direct = PathBuf::from(command);
     let needs_shell = |path: &PathBuf| {
         path.extension()
-            .map(|ext| matches!(ext.to_string_lossy().to_ascii_lowercase().as_str(), "cmd" | "bat"))
+            .map(|ext| {
+                matches!(
+                    ext.to_string_lossy().to_ascii_lowercase().as_str(),
+                    "cmd" | "bat"
+                )
+            })
             .unwrap_or(false)
     };
     if direct.extension().is_some() {
@@ -286,8 +295,16 @@ impl McpManager {
             return Err("MCP 服务数量超过上限".into());
         }
         // Editing must not silently re-enable a server the user turned off.
-        let disabled = file.mcp_servers.get(&name).map(|server| server.disabled).unwrap_or(false);
-        let auto_start = file.mcp_servers.get(&name).map(|server| server.auto_start).unwrap_or(config.auto_start);
+        let disabled = file
+            .mcp_servers
+            .get(&name)
+            .map(|server| server.disabled)
+            .unwrap_or(false);
+        let auto_start = file
+            .mcp_servers
+            .get(&name)
+            .map(|server| server.auto_start)
+            .unwrap_or(config.auto_start);
         config.disabled = disabled;
         config.auto_start = auto_start;
         file.mcp_servers.insert(name, config);
@@ -306,8 +323,8 @@ impl McpManager {
             .canonicalize()
             .map_err(|_| "导入的 JSON 文件不存在".to_string())?;
         let content = fs::read_to_string(&source).map_err(|_| "无法读取导入文件".to_string())?;
-        let file: McpConfigFile =
-            serde_json::from_str(&content).map_err(|_| "导入文件不是有效的 MCP 配置".to_string())?;
+        let file: McpConfigFile = serde_json::from_str(&content)
+            .map_err(|_| "导入文件不是有效的 MCP 配置".to_string())?;
         if file.mcp_servers.is_empty() {
             return Err("导入文件中没有 mcpServers 条目".into());
         }
@@ -389,7 +406,10 @@ impl McpManager {
                 })
             }
             Err(error) => {
-                self.errors.lock().unwrap().insert(name.clone(), error.clone());
+                self.errors
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), error.clone());
                 Err(error)
             }
         }
@@ -406,7 +426,11 @@ impl McpManager {
     async fn spawn_stdio(&self, name: &str, config: &McpServerConfig) -> AppResult<RunningServer> {
         let path_var = std::env::var_os("PATH");
         let workspace_root = self.workspace_root.lock().unwrap().clone();
-        let (program, needs_shell) = resolve_program(config.command.trim(), path_var.as_deref(), workspace_root.as_deref());
+        let (program, needs_shell) = resolve_program(
+            config.command.trim(),
+            path_var.as_deref(),
+            workspace_root.as_deref(),
+        );
         let mut builder = if needs_shell {
             let mut command = Command::new("cmd");
             command.arg("/C").arg(&program);
@@ -511,7 +535,11 @@ impl McpManager {
         }
     }
 
-    async fn spawn_remote(&self, _name: &str, config: &McpServerConfig) -> AppResult<RunningServer> {
+    async fn spawn_remote(
+        &self,
+        _name: &str,
+        config: &McpServerConfig,
+    ) -> AppResult<RunningServer> {
         let url = config.url.clone().unwrap_or_default();
         let mut headers = reqwest::header::HeaderMap::new();
         for (key, value) in &config.headers {
@@ -549,7 +577,12 @@ impl McpManager {
                     return Err(format!("MCP SSE 响应 {}", response.status()));
                 }
                 let (endpoint_tx, endpoint_rx) = oneshot::channel();
-                let reader = tokio::spawn(sse_read_loop(response, url.clone(), pending.clone(), endpoint_tx));
+                let reader = tokio::spawn(sse_read_loop(
+                    response,
+                    url.clone(),
+                    pending.clone(),
+                    endpoint_tx,
+                ));
                 let post_url = tokio::time::timeout(HANDSHAKE_TIMEOUT, endpoint_rx)
                     .await
                     .map_err(|_| "等待 MCP SSE endpoint 超时".to_string())?
@@ -741,10 +774,13 @@ impl McpManager {
 /// 60s because a cold `npx -y` install legitimately takes tens of seconds
 /// (ZCode exposes the same per-server timeoutMs), remote keeps the 20s bound.
 fn handshake_timeout(config: &McpServerConfig) -> Duration {
-    config.timeout_ms.map(Duration::from_millis).unwrap_or(match config.transport {
-        McpTransport::Stdio => Duration::from_secs(60),
-        _ => HANDSHAKE_TIMEOUT,
-    })
+    config
+        .timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(match config.transport {
+            McpTransport::Stdio => Duration::from_secs(60),
+            _ => HANDSHAKE_TIMEOUT,
+        })
 }
 
 /// initialize → notifications/initialized → tools/list，三种传输共用。
@@ -764,32 +800,59 @@ async fn handshake(server: &RunningServer, timeout: Duration) -> AppResult<Value
     server
         .notify("notifications/initialized", json!({}))
         .await?;
-    server
-        .request("tools/list", json!({}), timeout, None)
-        .await
+    server.request("tools/list", json!({}), timeout, None).await
 }
 
 /// Built-in community recommendations; `install_payload` is a mcp.json entry.
 pub fn recommended_mcps() -> Vec<RecommendedItem> {
-    let entry = |id: &str, name: &str, description: &str, url: &str, command: &str, args: &[&str]| {
-        RecommendedItem {
-            id: id.into(),
-            kind: "mcp".into(),
-            name: name.into(),
-            description: description.into(),
-            source_url: url.into(),
-            install_payload: serde_json::to_string(&serde_json::json!({
-                "command": command,
-                "args": args,
-            }))
-            .unwrap_or_default(),
-        }
-    };
+    let entry =
+        |id: &str, name: &str, description: &str, url: &str, command: &str, args: &[&str]| {
+            RecommendedItem {
+                id: id.into(),
+                kind: "mcp".into(),
+                name: name.into(),
+                description: description.into(),
+                source_url: url.into(),
+                install_payload: serde_json::to_string(&serde_json::json!({
+                    "command": command,
+                    "args": args,
+                }))
+                .unwrap_or_default(),
+            }
+        };
     vec![
-        entry("filesystem", "FileSystem", "官方文件系统服务：受控目录内的文件读写与目录遍历。", "https://github.com/modelcontextprotocol/servers", "npx", &["-y", "@modelcontextprotocol/server-filesystem"]),
-        entry("github", "GitHub", "官方 GitHub 服务：Issue、PR、仓库内容的查询与管理。", "https://github.com/modelcontextprotocol/servers", "npx", &["-y", "@modelcontextprotocol/server-github"]),
-        entry("postgres", "PostgreSQL", "官方 PostgreSQL 服务：只读查询与 schema 检查。", "https://github.com/modelcontextprotocol/servers", "npx", &["-y", "@modelcontextprotocol/server-postgres"]),
-        entry("puppeteer", "Puppeteer", "官方浏览器自动化服务：页面导航、截图与数据抓取。", "https://github.com/modelcontextprotocol/servers", "npx", &["-y", "@modelcontextprotocol/server-puppeteer"]),
+        entry(
+            "filesystem",
+            "FileSystem",
+            "官方文件系统服务：受控目录内的文件读写与目录遍历。",
+            "https://github.com/modelcontextprotocol/servers",
+            "npx",
+            &["-y", "@modelcontextprotocol/server-filesystem"],
+        ),
+        entry(
+            "github",
+            "GitHub",
+            "官方 GitHub 服务：Issue、PR、仓库内容的查询与管理。",
+            "https://github.com/modelcontextprotocol/servers",
+            "npx",
+            &["-y", "@modelcontextprotocol/server-github"],
+        ),
+        entry(
+            "postgres",
+            "PostgreSQL",
+            "官方 PostgreSQL 服务：只读查询与 schema 检查。",
+            "https://github.com/modelcontextprotocol/servers",
+            "npx",
+            &["-y", "@modelcontextprotocol/server-postgres"],
+        ),
+        entry(
+            "puppeteer",
+            "Puppeteer",
+            "官方浏览器自动化服务：页面导航、截图与数据抓取。",
+            "https://github.com/modelcontextprotocol/servers",
+            "npx",
+            &["-y", "@modelcontextprotocol/server-puppeteer"],
+        ),
     ]
 }
 
@@ -804,7 +867,11 @@ mod tests {
         let manager = McpManager::default();
         manager.set_config_path(path);
         let source = dir.path().join("import.json");
-        fs::write(&source, r#"{"mcpServers":{"a":{"command":"node","args":["s.js"]},"b":{"command":"python"}}}"#).unwrap();
+        fs::write(
+            &source,
+            r#"{"mcpServers":{"a":{"command":"node","args":["s.js"]},"b":{"command":"python"}}}"#,
+        )
+        .unwrap();
         assert_eq!(manager.import_json(source.to_str().unwrap()).unwrap(), 2);
         let file = manager.load().unwrap();
         assert!(file.mcp_servers.contains_key("a") && file.mcp_servers.contains_key("b"));
@@ -954,13 +1021,22 @@ mod tests {
         // on_done 逐服务回调：成功的、失败的都各触发一次（失败行也要重绘
         // 显示错误）；disabled 服务连尝试都不发生，不回调。
         let done = std::sync::Mutex::new(Vec::<String>::new());
-        manager.start_enabled(&|name| done.lock().unwrap().push(name.to_string())).await;
-        assert_eq!(done.lock().unwrap().as_slice(), ["on"], "on_done 只覆盖被尝试的服务");
+        manager
+            .start_enabled(&|name| done.lock().unwrap().push(name.to_string()))
+            .await;
+        assert_eq!(
+            done.lock().unwrap().as_slice(),
+            ["on"],
+            "on_done 只覆盖被尝试的服务"
+        );
 
         let views = manager.list_servers().await.unwrap();
         let on = views.iter().find(|view| view.name == "on").unwrap();
         let off = views.iter().find(|view| view.name == "off").unwrap();
-        assert!(!on.running && on.error.is_some(), "未禁用服务应被尝试拉起且失败可见");
+        assert!(
+            !on.running && on.error.is_some(),
+            "未禁用服务应被尝试拉起且失败可见"
+        );
         assert!(!off.running && off.error.is_none(), "disabled 服务不被触碰");
     }
 
@@ -1016,7 +1092,11 @@ mod tests {
     async fn call_tool_honours_the_run_cancel_signal() {
         let manager = Arc::new(McpManager::default());
         let server = silent_server();
-        manager.running.lock().await.insert("slow".into(), server.clone());
+        manager
+            .running
+            .lock()
+            .await
+            .insert("slow".into(), server.clone());
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let call = tokio::spawn({
             let manager = manager.clone();
@@ -1079,10 +1159,12 @@ mod tests {
             .await
             .expect("stop must not wait for the in-flight call")
             .unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), worker)
-            .await
-            .expect("stopped call must return promptly")
-            .unwrap()
-            .is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+                .await
+                .expect("stopped call must return promptly")
+                .unwrap()
+                .is_err()
+        );
     }
 }

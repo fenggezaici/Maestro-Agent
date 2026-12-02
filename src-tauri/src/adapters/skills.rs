@@ -8,9 +8,7 @@ use std::{
     time::Duration,
 };
 
-use crate::domain::{
-    AppResult, RecommendedItem, SkillImportOutcome, SkillSource, SkillView,
-};
+use crate::domain::{AppResult, RecommendedItem, SkillImportOutcome, SkillSource, SkillView};
 
 const MAX_BODY_BYTES: usize = 131072;
 const MAX_DESCRIPTION_BYTES: usize = 1024;
@@ -65,13 +63,15 @@ pub fn parse_skill_md(content: &str, fallback_name: &str) -> AppResult<(String, 
     let mut body_start = 0usize;
     let trimmed = content.trim_start_matches('\u{feff}');
     if let Some(rest) = trimmed.strip_prefix("---") {
-        let fence_end = rest
-            .find("\n---")
-            .ok_or("SKILL.md frontmatter 未闭合")?;
+        let fence_end = rest.find("\n---").ok_or("SKILL.md frontmatter 未闭合")?;
         let frontmatter = &rest[..fence_end];
         for line in frontmatter.lines() {
             if let Some(value) = line.strip_prefix("name:") {
-                name = value.trim().trim_matches('"').trim_matches('\'').to_string();
+                name = value
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
             } else if let Some(value) = line.strip_prefix("description:") {
                 description = value
                     .trim()
@@ -181,7 +181,13 @@ impl SkillStore {
             .ok_or_else(|| format!("未知技能：{name}"))
     }
 
-    pub fn create_new(&self, skills_dir: &Path, name: &str, description: &str, source: SkillSource) -> AppResult<SkillView> {
+    pub fn create_new(
+        &self,
+        skills_dir: &Path,
+        name: &str,
+        description: &str,
+        source: SkillSource,
+    ) -> AppResult<SkillView> {
         let name = valid_skill_name(name)?;
         let description = description.trim();
         if description.len() > MAX_DESCRIPTION_BYTES {
@@ -243,10 +249,18 @@ impl SkillStore {
         } else {
             source.clone()
         };
-        if skill_md.file_name().map(|n| n != "SKILL.md").unwrap_or(true) || !skill_md.is_file() {
+        if skill_md
+            .file_name()
+            .map(|n| n != "SKILL.md")
+            .unwrap_or(true)
+            || !skill_md.is_file()
+        {
             let mut outcomes = self.import_children(global_dir, &source)?;
             if outcomes.is_empty() {
-                return Err("导入路径必须是包含 SKILL.md 的目录、SKILL.md 文件，或含技能子目录的父目录".into());
+                return Err(
+                    "导入路径必须是包含 SKILL.md 的目录、SKILL.md 文件，或含技能子目录的父目录"
+                        .into(),
+                );
             }
             outcomes.sort_by(|a, b| a.name.cmp(&b.name));
             return Ok(outcomes);
@@ -263,7 +277,11 @@ impl SkillStore {
 
     /// Import every direct child directory of `parent` that contains SKILL.md.
     /// Each child is independent: one bad or duplicate skill does not stop the rest.
-    fn import_children(&self, global_dir: &Path, parent: &Path) -> AppResult<Vec<SkillImportOutcome>> {
+    fn import_children(
+        &self,
+        global_dir: &Path,
+        parent: &Path,
+    ) -> AppResult<Vec<SkillImportOutcome>> {
         if !parent.is_dir() {
             return Ok(Vec::new());
         }
@@ -275,19 +293,38 @@ impl SkillStore {
                 continue;
             }
             let label = entry.file_name().to_string_lossy().into_owned();
-            outcomes.push(match self.import_single(global_dir, &skill_md, &entry.path()) {
-                Ok(view) => SkillImportOutcome { name: view.name, status: "imported".into(), error: None },
-                Err(reason) if reason.starts_with("技能") && reason.contains("已存在") => {
-                    SkillImportOutcome { name: label, status: "skipped".into(), error: Some(reason) }
-                }
-                Err(reason) => SkillImportOutcome { name: label, status: "failed".into(), error: Some(reason) },
-            });
+            outcomes.push(
+                match self.import_single(global_dir, &skill_md, &entry.path()) {
+                    Ok(view) => SkillImportOutcome {
+                        name: view.name,
+                        status: "imported".into(),
+                        error: None,
+                    },
+                    Err(reason) if reason.starts_with("技能") && reason.contains("已存在") => {
+                        SkillImportOutcome {
+                            name: label,
+                            status: "skipped".into(),
+                            error: Some(reason),
+                        }
+                    }
+                    Err(reason) => SkillImportOutcome {
+                        name: label,
+                        status: "failed".into(),
+                        error: Some(reason),
+                    },
+                },
+            );
         }
         Ok(outcomes)
     }
 
     /// Copy one SKILL.md into the global skills directory; shared by single and batch imports.
-    fn import_single(&self, global_dir: &Path, skill_md: &Path, source: &Path) -> AppResult<SkillView> {
+    fn import_single(
+        &self,
+        global_dir: &Path,
+        skill_md: &Path,
+        source: &Path,
+    ) -> AppResult<SkillView> {
         let content = fs::read_to_string(skill_md).map_err(|_| "无法读取 SKILL.md".to_string())?;
         let fallback = source
             .file_name()
@@ -317,10 +354,7 @@ impl SkillStore {
             name: name.to_string(),
             description,
             source: SkillSource::Global,
-            path: target_dir
-                .join("SKILL.md")
-                .to_string_lossy()
-                .into_owned(),
+            path: target_dir.join("SKILL.md").to_string_lossy().into_owned(),
         })
     }
 
@@ -406,10 +440,7 @@ impl SkillStore {
             name: name.to_string(),
             description,
             source: SkillSource::Global,
-            path: target_dir
-                .join("SKILL.md")
-                .to_string_lossy()
-                .into_owned(),
+            path: target_dir.join("SKILL.md").to_string_lossy().into_owned(),
         })
     }
 }
@@ -420,7 +451,8 @@ pub fn recommended_skills() -> Vec<RecommendedItem> {
             id: "superpowers".into(),
             kind: "skill".into(),
             name: "Superpowers".into(),
-            description: "社区热门技能合集：测试驱动开发、系统化调试、分支工作流等可复用工作流。".into(),
+            description: "社区热门技能合集：测试驱动开发、系统化调试、分支工作流等可复用工作流。"
+                .into(),
             source_url: "https://github.com/obra/superpowers".into(),
             install_payload: "https://github.com/obra/superpowers".into(),
         },
@@ -436,7 +468,8 @@ pub fn recommended_skills() -> Vec<RecommendedItem> {
             id: "anthropic-skills".into(),
             kind: "skill".into(),
             name: "Anthropic 官方示例".into(),
-            description: "Anthropic 发布的官方技能示例库，包含文档处理、代码审查等示范实现。".into(),
+            description: "Anthropic 发布的官方技能示例库，包含文档处理、代码审查等示范实现。"
+                .into(),
             source_url: "https://github.com/anthropics/skills".into(),
             install_payload: "https://github.com/anthropics/skills".into(),
         },
@@ -449,7 +482,8 @@ mod tests {
 
     #[test]
     fn parses_frontmatter_and_body() {
-        let content = "---\nname: pdf-tools\ndescription: Handle PDF files\n---\n\n# PDF\n\nDo the thing.\n";
+        let content =
+            "---\nname: pdf-tools\ndescription: Handle PDF files\n---\n\n# PDF\n\nDo the thing.\n";
         let (name, description, body) = parse_skill_md(content, "fallback").unwrap();
         assert_eq!(name, "pdf-tools");
         assert_eq!(description, "Handle PDF files");
@@ -469,7 +503,11 @@ mod tests {
         for bad in ["", "Bad Name", "a--b", "-lead", "trail-", &"x".repeat(65)] {
             assert!(valid_skill_name(bad).is_err());
         }
-        assert!(parse_skill_md(&format!("---\nname: ok\n---\n\n{}", "x".repeat(131073)), "ok").is_err());
+        assert!(parse_skill_md(
+            &format!("---\nname: ok\n---\n\n{}", "x".repeat(131073)),
+            "ok"
+        )
+        .is_err());
     }
 
     #[test]
@@ -479,8 +517,20 @@ mod tests {
         let workspace = base.path().join("ws");
         fs::create_dir_all(global.join("skills").join("dup")).unwrap();
         fs::create_dir_all(workspace.join(".maestro").join("skills").join("dup")).unwrap();
-        fs::write(global.join("skills").join("dup").join("SKILL.md"), "---\nname: dup\ndescription: global\n---\n\nG").unwrap();
-        fs::write(workspace.join(".maestro").join("skills").join("dup").join("SKILL.md"), "---\nname: dup\ndescription: project\n---\n\nP").unwrap();
+        fs::write(
+            global.join("skills").join("dup").join("SKILL.md"),
+            "---\nname: dup\ndescription: global\n---\n\nG",
+        )
+        .unwrap();
+        fs::write(
+            workspace
+                .join(".maestro")
+                .join("skills")
+                .join("dup")
+                .join("SKILL.md"),
+            "---\nname: dup\ndescription: project\n---\n\nP",
+        )
+        .unwrap();
         let store = SkillStore::default();
         let views = store.scan(&global, Some(&workspace));
         assert_eq!(views.len(), 1);
@@ -494,16 +544,33 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let global = base.path().join("global");
         let store = SkillStore::default();
-        let view = store.create_new(&global.join("skills"), "my-skill", "desc", SkillSource::Global).unwrap();
+        let view = store
+            .create_new(
+                &global.join("skills"),
+                "my-skill",
+                "desc",
+                SkillSource::Global,
+            )
+            .unwrap();
         assert_eq!(view.name, "my-skill");
-        assert!(store.create_new(&global.join("skills"), "my-skill", "x", SkillSource::Global).is_err());
+        assert!(store
+            .create_new(&global.join("skills"), "my-skill", "x", SkillSource::Global)
+            .is_err());
         let external = base.path().join("external");
         fs::create_dir_all(&external).unwrap();
-        fs::write(external.join("SKILL.md"), "---\nname: imported\ndescription: ext\n---\n\nB").unwrap();
-        let outcomes = store.import_from_path(&global, external.to_str().unwrap()).unwrap();
+        fs::write(
+            external.join("SKILL.md"),
+            "---\nname: imported\ndescription: ext\n---\n\nB",
+        )
+        .unwrap();
+        let outcomes = store
+            .import_from_path(&global, external.to_str().unwrap())
+            .unwrap();
         assert_eq!(outcomes[0].name, "imported");
         assert_eq!(outcomes[0].status, "imported");
-        assert!(store.import_from_path(&global, external.to_str().unwrap()).is_err());
+        assert!(store
+            .import_from_path(&global, external.to_str().unwrap())
+            .is_err());
     }
 
     #[test]
@@ -511,8 +578,12 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let skills = base.path().join("skills");
         let store = SkillStore::default();
-        store.create_new(&skills, "keep", "k", SkillSource::Global).unwrap();
-        store.create_new(&skills, "drop", "d", SkillSource::Global).unwrap();
+        store
+            .create_new(&skills, "keep", "k", SkillSource::Global)
+            .unwrap();
+        store
+            .create_new(&skills, "drop", "d", SkillSource::Global)
+            .unwrap();
         store.delete(&skills, "drop").unwrap();
         assert!(!skills.join("drop").exists());
         assert!(skills.join("keep").join("SKILL.md").is_file());
@@ -528,20 +599,38 @@ mod tests {
         let parent = base.path().join("skills-pack");
         for (dir, name, desc) in [("alpha", "alpha-skill", "a"), ("beta", "beta-skill", "b")] {
             fs::create_dir_all(parent.join(dir)).unwrap();
-            fs::write(parent.join(dir).join("SKILL.md"), format!("---\nname: {name}\ndescription: {desc}\n---\n\nB")).unwrap();
+            fs::write(
+                parent.join(dir).join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {desc}\n---\n\nB"),
+            )
+            .unwrap();
         }
         // An existing skill is skipped; a malformed child fails without stopping the rest.
         fs::create_dir_all(global.join("skills").join("alpha-skill")).unwrap();
-        fs::write(global.join("skills").join("alpha-skill").join("SKILL.md"), "---\nname: alpha-skill\n---\n\nG").unwrap();
+        fs::write(
+            global.join("skills").join("alpha-skill").join("SKILL.md"),
+            "---\nname: alpha-skill\n---\n\nG",
+        )
+        .unwrap();
         fs::create_dir_all(parent.join("broken")).unwrap();
-        fs::write(parent.join("broken").join("SKILL.md"), "---\nname: Bad Name!\n---\n\nB").unwrap();
+        fs::write(
+            parent.join("broken").join("SKILL.md"),
+            "---\nname: Bad Name!\n---\n\nB",
+        )
+        .unwrap();
         fs::create_dir_all(parent.join("not-a-skill")).unwrap();
 
-        let outcomes = store.import_from_path(&global, parent.to_str().unwrap()).unwrap();
+        let outcomes = store
+            .import_from_path(&global, parent.to_str().unwrap())
+            .unwrap();
         let by_status = |status: &str| outcomes.iter().filter(|o| o.status == status).count();
         assert_eq!(by_status("imported"), 1, "{outcomes:?}");
         assert_eq!(by_status("skipped"), 1, "{outcomes:?}");
         assert_eq!(by_status("failed"), 1, "{outcomes:?}");
-        assert!(global.join("skills").join("beta-skill").join("SKILL.md").is_file());
+        assert!(global
+            .join("skills")
+            .join("beta-skill")
+            .join("SKILL.md")
+            .is_file());
     }
 }

@@ -55,7 +55,10 @@ pub async fn pick_directory(window: WebviewWindow) -> AppResult<Option<String>> 
 }
 
 #[tauri::command]
-pub async fn pick_file(window: WebviewWindow, extensions: Vec<String>) -> AppResult<Option<String>> {
+pub async fn pick_file(
+    window: WebviewWindow,
+    extensions: Vec<String>,
+) -> AppResult<Option<String>> {
     require_main(&window)?;
     let mut dialog = rfd::FileDialog::new();
     if !extensions.is_empty() {

@@ -104,10 +104,19 @@ impl ApprovalRule {
         if !candidate.scopable {
             return None;
         }
-        if let Some(command) = candidate.command.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(command) = candidate
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             let (pattern, prefix) = match scope {
                 CommandScope::Prefix => (
-                    command.split_whitespace().next().unwrap_or(command).to_string(),
+                    command
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or(command)
+                        .to_string(),
                     true,
                 ),
                 CommandScope::Exact => (command.to_string(), false),
@@ -115,20 +124,33 @@ impl ApprovalRule {
             if pattern.chars().count() > MAX_RULE_PATTERN_CHARS {
                 return None;
             }
-            return Some(Self { tool: candidate.tool.clone(), pattern, prefix });
+            return Some(Self {
+                tool: candidate.tool.clone(),
+                pattern,
+                prefix,
+            });
         }
         let pattern = candidate.target.trim();
         if pattern.is_empty() || pattern.chars().count() > MAX_RULE_PATTERN_CHARS {
             return None;
         }
-        Some(Self { tool: candidate.tool.clone(), pattern: pattern.to_string(), prefix: false })
+        Some(Self {
+            tool: candidate.tool.clone(),
+            pattern: pattern.to_string(),
+            prefix: false,
+        })
     }
 
     pub fn matches(&self, candidate: &ApprovalCandidate) -> bool {
         if !candidate.scopable || self.tool != candidate.tool {
             return false;
         }
-        match candidate.command.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        match candidate
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             Some(command) if self.prefix => {
                 command == self.pattern || command.starts_with(&format!("{} ", self.pattern))
             }
@@ -193,7 +215,10 @@ mod tests {
         };
         let rule = ApprovalRule::from_candidate(&candidate, CommandScope::Prefix).unwrap();
         assert!(rule.matches(&candidate));
-        assert!(!rule.matches(&ApprovalCandidate { target: "src/b.ts".into(), ..candidate.clone() }));
+        assert!(!rule.matches(&ApprovalCandidate {
+            target: "src/b.ts".into(),
+            ..candidate.clone()
+        }));
     }
 
     #[test]
@@ -225,7 +250,8 @@ mod tests {
         };
         assert!(ApprovalRule::from_candidate(&empty_target, CommandScope::Exact).is_none());
         // A wide rule can never match an unbounded call either.
-        let rule = ApprovalRule::from_candidate(&command("npm run test"), CommandScope::Prefix).unwrap();
+        let rule =
+            ApprovalRule::from_candidate(&command("npm run test"), CommandScope::Prefix).unwrap();
         assert!(!rule.matches(&oversized));
     }
 }

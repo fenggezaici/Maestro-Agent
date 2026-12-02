@@ -51,7 +51,9 @@ pub async fn summarize_with_model(
     let (tx, mut rx) = mpsc::unbounded_channel();
     let streamed = tokio::time::timeout(
         Duration::from_secs(60),
-        provider.clone().stream(&summary_config, &messages, &[], cancel, tx),
+        provider
+            .clone()
+            .stream(&summary_config, &messages, &[], cancel, tx),
     )
     .await
     .ok()?

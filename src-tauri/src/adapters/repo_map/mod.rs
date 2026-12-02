@@ -103,7 +103,14 @@ pub async fn generate(
     }
 
     // 3) 排名 + 渲染。
-    Ok(render(&symbols, query, paths, budget, truncated_scan, stale_count))
+    Ok(render(
+        &symbols,
+        query,
+        paths,
+        budget,
+        truncated_scan,
+        stale_count,
+    ))
 }
 
 fn clone_symbols(symbols: &FileSymbols) -> FileSymbols {
@@ -116,7 +123,9 @@ fn clone_symbols(symbols: &FileSymbols) -> FileSymbols {
 /// 工作区内全部支持语言的源文件（workspace 相对路径 + mtime 秒）。
 /// 复用 fs 适配器的 junk-list 遍历——node_modules/target/dist 不进索引。
 fn collect_source_files(root: &Path) -> AppResult<Vec<(String, i64)>> {
-    let base = root.canonicalize().map_err(|_| "工作区不可用".to_string())?;
+    let base = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
     let mut all = Vec::new();
     crate::adapters::fs::walk_source_files(&base, &mut all);
     let mut out: Vec<(String, i64)> = all
@@ -190,7 +199,10 @@ fn render(
     let matches_query = |path: &str, file: &FileSymbols| -> bool {
         query_lower.as_ref().is_some_and(|q| {
             path.to_ascii_lowercase().contains(q.as_str())
-                || file.defs.iter().any(|def| def.name.to_ascii_lowercase().contains(q.as_str()))
+                || file
+                    .defs
+                    .iter()
+                    .any(|def| def.name.to_ascii_lowercase().contains(q.as_str()))
         })
     };
     let explicit: std::collections::HashSet<&str> = paths
@@ -206,11 +218,7 @@ fn render(
         })
         .collect();
     // forced 优先，其后按权重降序、路径升序稳定。
-    entries.sort_by(|a, b| {
-        b.3.cmp(&a.3)
-            .then(b.2.cmp(&a.2))
-            .then(a.0.cmp(b.0))
-    });
+    entries.sort_by(|a, b| b.3.cmp(&a.3).then(b.2.cmp(&a.2)).then(a.0.cmp(b.0)));
 
     let token_cap = budget * CHARS_PER_TOKEN;
     let mut used = 0usize;
@@ -236,7 +244,11 @@ fn render(
         });
         for def in defs {
             let refs = ref_counts.get(def.name.as_str()).copied().unwrap_or(0);
-            let suffix = if refs > 0 { format!("  ← {refs} refs") } else { String::new() };
+            let suffix = if refs > 0 {
+                format!("  ← {refs} refs")
+            } else {
+                String::new()
+            };
             let line = format!("  {} ({})\n", def.signature, suffix);
             if used + file_used + line.len() > token_cap && lines > 0 {
                 break;
@@ -296,10 +308,22 @@ mod tests {
     fn hot_symbols_rank_first_within_budget() {
         let mut symbols = HashMap::new();
         // hot.rs 定义 execute；a/b/c 三个文件引用它。cold.rs 无人问津。
-        symbols.insert("src/hot.rs".into(), file(vec![("execute", "fn", "pub fn execute()", 10)], vec![]));
-        symbols.insert("src/cold.rs".into(), file(vec![("unused_helper", "fn", "fn unused_helper()", 1)], vec![]));
+        symbols.insert(
+            "src/hot.rs".into(),
+            file(vec![("execute", "fn", "pub fn execute()", 10)], vec![]),
+        );
+        symbols.insert(
+            "src/cold.rs".into(),
+            file(
+                vec![("unused_helper", "fn", "fn unused_helper()", 1)],
+                vec![],
+            ),
+        );
         for user in ["src/a.rs", "src/b.rs", "src/c.rs"] {
-            symbols.insert(user.into(), file(vec![("local", "fn", "fn local()", 1)], vec!["execute"]));
+            symbols.insert(
+                user.into(),
+                file(vec![("local", "fn", "fn local()", 1)], vec!["execute"]),
+            );
         }
         let out = render(&symbols, None, None, DEFAULT_BUDGET, false, 0);
         let hot_pos = out.find("src/hot.rs").expect("hot.rs 在地图中");
@@ -314,20 +338,38 @@ mod tests {
         for index in 0..40 {
             symbols.insert(
                 format!("src/file{index:02}.rs"),
-                file(vec![("somefun", "fn", "pub fn somefun_with_long_signature(x: usize)", 1)], vec![]),
+                file(
+                    vec![(
+                        "somefun",
+                        "fn",
+                        "pub fn somefun_with_long_signature(x: usize)",
+                        1,
+                    )],
+                    vec![],
+                ),
             );
         }
         let out = render(&symbols, None, None, MIN_BUDGET, false, 0);
         assert!(out.contains("预算外省略"), "截断声明：{out}");
         // 输出规模受预算约束（字符级粗略校验——4 字符/token）。
-        assert!(out.len() < MIN_BUDGET * CHARS_PER_TOKEN + 400, "len={}", out.len());
+        assert!(
+            out.len() < MIN_BUDGET * CHARS_PER_TOKEN + 400,
+            "len={}",
+            out.len()
+        );
     }
 
     #[test]
     fn query_pulls_matching_files_forward() {
         let mut symbols = HashMap::new();
-        symbols.insert("src/unrelated.rs".into(), file(vec![("alpha", "fn", "fn alpha()", 1)], vec!["helper"]));
-        symbols.insert("src/deep/target.rs".into(), file(vec![("beta", "fn", "fn beta()", 1)], vec![]));
+        symbols.insert(
+            "src/unrelated.rs".into(),
+            file(vec![("alpha", "fn", "fn alpha()", 1)], vec!["helper"]),
+        );
+        symbols.insert(
+            "src/deep/target.rs".into(),
+            file(vec![("beta", "fn", "fn beta()", 1)], vec![]),
+        );
         let out = render(&symbols, Some("target"), None, DEFAULT_BUDGET, false, 0);
         let target_pos = out.find("src/deep/target.rs").expect("query 命中文件在列");
         let unrelated_pos = out.find("src/unrelated.rs").expect("未命中文件在列");
@@ -348,26 +390,36 @@ mod tests {
 def bootstrap():
     return Engine()
 ",
-        ).unwrap();
+        )
+        .unwrap();
         std::fs::write(
             dir.path().join("src/lib.rs"),
             "pub fn execute() -> bool { true }
 fn hidden() {}
 ",
-        ).unwrap();
+        )
+        .unwrap();
         // 不支持的语言与 node_modules 不进来。
         std::fs::write(dir.path().join("README.md"), "# nothing").unwrap();
         std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
-        std::fs::write(dir.path().join("node_modules/pkg/index.js"), "function noise() {}").unwrap();
+        std::fs::write(
+            dir.path().join("node_modules/pkg/index.js"),
+            "function noise() {}",
+        )
+        .unwrap();
 
-        let out = generate(None, dir.path(), None, None, DEFAULT_BUDGET).await.unwrap();
+        let out = generate(None, dir.path(), None, None, DEFAULT_BUDGET)
+            .await
+            .unwrap();
         assert!(out.contains("Engine"), "python class 入图：{out}");
         assert!(out.contains("bootstrap"), "python fn 入图：{out}");
         assert!(out.contains("execute"), "rust fn 入图：{out}");
         assert!(!out.contains("noise"), "node_modules 不入索引：{out}");
         assert!(out.contains("仓库地图"), "头部统计：{out}");
         // query 过滤链路。
-        let filtered = generate(None, dir.path(), Some("lib.rs"), None, DEFAULT_BUDGET).await.unwrap();
+        let filtered = generate(None, dir.path(), Some("lib.rs"), None, DEFAULT_BUDGET)
+            .await
+            .unwrap();
         let lib_pos = filtered.find("src/lib.rs").expect("query 命中在列");
         let core_pos = filtered.find("src/core.py").expect("未命中也在列");
         assert!(lib_pos < core_pos);

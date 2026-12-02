@@ -4,9 +4,7 @@ use tauri::{State, WebviewWindow};
 
 use crate::{
     commands::require_main,
-    domain::{
-        AppResult, PlanCard, PlanDecision, ProjectView, SessionDetail, SessionView,
-    },
+    domain::{AppResult, PlanCard, PlanDecision, ProjectView, SessionDetail, SessionView},
     services::kernel::Kernel,
 };
 

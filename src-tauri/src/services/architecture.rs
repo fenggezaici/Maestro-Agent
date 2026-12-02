@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::domain::{
-    validate_graph, AppResult, ArchitectureGraph, RULES_FILE_NAME,
-};
+use crate::domain::{validate_graph, AppResult, ArchitectureGraph, RULES_FILE_NAME};
 
 /// 规则作用域：项目 `<workspace>/.maestro/graph_rules.json` 优先，
 /// 不存在时回退全局 `~/.maestro/graph_rules.json`。
@@ -94,7 +92,10 @@ pub fn load_path(path: &Path) -> (Option<ArchitectureGraph>, Option<String>) {
 }
 
 /// 生效路径：项目文件存在则项目，否则全局文件存在则全局。
-pub fn effective_path(maestro_dir: &Path, workspace: Option<&Path>) -> Option<(GraphScope, PathBuf)> {
+pub fn effective_path(
+    maestro_dir: &Path,
+    workspace: Option<&Path>,
+) -> Option<(GraphScope, PathBuf)> {
     if let Some(root) = workspace {
         let project = root.join(".maestro").join(RULES_FILE_NAME);
         if project.is_file() {
@@ -111,7 +112,8 @@ pub fn view_for(
     maestro_dir: &Path,
     workspace: Option<&Path>,
 ) -> AppResult<ArchitectureGraphView> {
-    let effective_scope = effective_path(maestro_dir, workspace).map(|(scope, _)| scope.as_str().to_string());
+    let effective_scope =
+        effective_path(maestro_dir, workspace).map(|(scope, _)| scope.as_str().to_string());
     // 运行时两图合并求值——标注另一作用域是否也有规则文件一并生效。
     let other_scope = match scope {
         GraphScope::Project => GraphScope::Global,
@@ -178,7 +180,8 @@ pub fn save(
         path: path.to_string_lossy().into_owned(),
         scope: scope.as_str().to_string(),
         removed,
-        effective_scope: effective_path(maestro_dir, workspace).map(|(scope, _)| scope.as_str().to_string()),
+        effective_scope: effective_path(maestro_dir, workspace)
+            .map(|(scope, _)| scope.as_str().to_string()),
     })
 }
 
@@ -206,11 +209,26 @@ mod tests {
         assert!(effective_path(&global, Some(&ws)).is_none());
         let graph = graph_json();
         save(GraphScope::Global, &global, Some(&ws), &graph).unwrap();
-        assert_eq!(effective_path(&global, Some(&ws)).unwrap().0, GraphScope::Global);
+        assert_eq!(
+            effective_path(&global, Some(&ws)).unwrap().0,
+            GraphScope::Global
+        );
         save(GraphScope::Project, &global, Some(&ws), &graph).unwrap();
-        assert_eq!(effective_path(&global, Some(&ws)).unwrap().0, GraphScope::Project);
-        save(GraphScope::Project, &global, Some(&ws), &ArchitectureGraph::default()).unwrap();
-        assert_eq!(effective_path(&global, Some(&ws)).unwrap().0, GraphScope::Global);
+        assert_eq!(
+            effective_path(&global, Some(&ws)).unwrap().0,
+            GraphScope::Project
+        );
+        save(
+            GraphScope::Project,
+            &global,
+            Some(&ws),
+            &ArchitectureGraph::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            effective_path(&global, Some(&ws)).unwrap().0,
+            GraphScope::Global
+        );
     }
 
     #[test]
@@ -225,8 +243,17 @@ mod tests {
         assert!(ws.join(".maestro").join(RULES_FILE_NAME).is_file());
         let (loaded, error) = load_path(&ws.join(".maestro").join(RULES_FILE_NAME));
         assert!(error.is_none() && loaded.is_some());
-        assert_eq!(effective_path(&global, Some(&ws)).unwrap().0, GraphScope::Project);
-        let removed = save(GraphScope::Project, &global, Some(&ws), &ArchitectureGraph::default()).unwrap();
+        assert_eq!(
+            effective_path(&global, Some(&ws)).unwrap().0,
+            GraphScope::Project
+        );
+        let removed = save(
+            GraphScope::Project,
+            &global,
+            Some(&ws),
+            &ArchitectureGraph::default(),
+        )
+        .unwrap();
         assert!(removed.removed);
         assert!(!ws.join(".maestro").join(RULES_FILE_NAME).exists());
     }

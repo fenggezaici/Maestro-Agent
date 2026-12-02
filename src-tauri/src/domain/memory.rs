@@ -108,7 +108,10 @@ pub fn render_memory_file(entry: &MemoryEntry) -> String {
 /// 从 markdown 容错解析 frontmatter 三元组——索引重建与 manifest 扫描用。
 /// 用户手改的文件可能缺字段或格式松散：name 缺失时回退文件名（调用方传入），
 /// type 缺失时为 None（索引行仍可生成，只是少了类型信息）。
-pub fn parse_memory_file(content: &str, fallback_name: &str) -> (String, String, Option<MemoryType>) {
+pub fn parse_memory_file(
+    content: &str,
+    fallback_name: &str,
+) -> (String, String, Option<MemoryType>) {
     let trimmed = content.trim_start_matches('\u{feff}');
     let mut name = fallback_name.trim_end_matches(".md").to_string();
     let mut description = String::new();
@@ -128,13 +131,22 @@ pub fn parse_memory_file(content: &str, fallback_name: &str) -> (String, String,
                 }
                 if let Some(value) = indentless.strip_prefix("name:") {
                     if !in_metadata {
-                        name = value.trim().trim_matches('"').trim_matches('\'').to_string();
+                        name = value
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .to_string();
                     }
                 } else if let Some(value) = indentless.strip_prefix("description:") {
-                    description = value.trim().trim_matches('"').trim_matches('\'').to_string();
+                    description = value
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_string();
                 } else if in_metadata {
                     if let Some(value) = indentless.strip_prefix("type:") {
-                        memory_type = MemoryType::parse(value.trim().trim_matches('"').trim_matches('\''));
+                        memory_type =
+                            MemoryType::parse(value.trim().trim_matches('"').trim_matches('\''));
                     }
                 }
             }
@@ -155,7 +167,11 @@ pub fn memory_body(content: &str) -> String {
             } else {
                 body_start = trimmed.len();
             }
-            return trimmed.get(body_start..).unwrap_or_default().trim().to_string();
+            return trimmed
+                .get(body_start..)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
         }
     }
     trimmed.trim().to_string()
@@ -237,7 +253,8 @@ mod tests {
 
     #[test]
     fn parse_tolerates_missing_frontmatter_and_missing_type() {
-        let (name, description, memory_type) = parse_memory_file("随手记的内容，没有 frontmatter", "loose-note.md");
+        let (name, description, memory_type) =
+            parse_memory_file("随手记的内容，没有 frontmatter", "loose-note.md");
         assert_eq!(name, "loose-note");
         assert!(description.is_empty());
         assert_eq!(memory_type, None);
@@ -250,7 +267,19 @@ mod tests {
 
     #[test]
     fn name_validation_rejects_path_traversal_and_bad_charset() {
-        for bad in ["../escape", "a/b", "a\\b", "A-upper", "with space", "两点", "-lead", "tail-", "double--dash", "", "x".repeat(65).as_str()] {
+        for bad in [
+            "../escape",
+            "a/b",
+            "a\\b",
+            "A-upper",
+            "with space",
+            "两点",
+            "-lead",
+            "tail-",
+            "double--dash",
+            "",
+            "x".repeat(65).as_str(),
+        ] {
             assert!(validate_memory_name(bad).is_err(), "{bad}");
         }
         for good in ["pnpm-only", "a", "x9", "0-1-2"] {
@@ -274,7 +303,10 @@ mod tests {
 
     #[test]
     fn index_truncation_caps_lines_and_chars() {
-        let long_lines = (0..250).map(|i| format!("- [m{i}](m{i}.md) — desc")).collect::<Vec<_>>().join("\n");
+        let long_lines = (0..250)
+            .map(|i| format!("- [m{i}](m{i}.md) — desc"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let truncated = truncate_index(&long_lines);
         assert!(truncated.lines().count() <= INDEX_MAX_LINES + 1);
         assert!(truncated.contains("索引已截断"));

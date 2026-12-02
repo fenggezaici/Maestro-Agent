@@ -7,10 +7,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::domain::{
     ActivityDay, ActivitySnapshot, AppResult, ConnectorKind, ConnectorStatus, ConnectorView,
-    ContextCompaction, ModelTrendDay, ModelUsage, RunChangeSummary, RunFileChange, Mode, PlanCard,
-    RunMessage,
-    PlanDecision, PlanDraft, PlanStatus, ProjectView, RunMetrics, RunStatus, RunView, SessionDetail,
-    SessionView, SubagentStatus, SubagentView, ToolCallView,
+    ContextCompaction, Mode, ModelTrendDay, ModelUsage, PlanCard, PlanDecision, PlanDraft,
+    PlanStatus, ProjectView, RunChangeSummary, RunFileChange, RunMessage, RunMetrics, RunStatus,
+    RunView, SessionDetail, SessionView, SubagentStatus, SubagentView, ToolCallView,
 };
 
 /// Seed id for the project that owns sessions migrated from pre-v4 databases.
@@ -92,7 +91,8 @@ impl Database {
     #[cfg(test)]
     pub async fn create_run(&self, prompt: String, mode: Mode) -> AppResult<i64> {
         let session = self.create_session().await?;
-        self.create_run_in_session(session.id, prompt, mode, Vec::new()).await
+        self.create_run_in_session(session.id, prompt, mode, Vec::new())
+            .await
     }
 
     #[cfg(test)]
@@ -149,11 +149,7 @@ impl Database {
         .await
     }
 
-    pub async fn rename_session(
-        &self,
-        session_id: i64,
-        title: String,
-    ) -> AppResult<SessionView> {
+    pub async fn rename_session(&self, session_id: i64, title: String) -> AppResult<SessionView> {
         let title = title.trim().to_string();
         if title.is_empty() || title.chars().count() > 200 {
             return Err("Session title must contain 1–200 characters".into());
@@ -318,7 +314,10 @@ impl Database {
         }
         self.call(move |connection| {
             let changed = connection
-                .execute("UPDATE projects SET name = ?1 WHERE id = ?2", params![name, project_id])
+                .execute(
+                    "UPDATE projects SET name = ?1 WHERE id = ?2",
+                    params![name, project_id],
+                )
                 .map_err(db_error)?;
             if changed == 0 {
                 return Err("项目不存在".into());
@@ -335,7 +334,10 @@ impl Database {
         }
         self.call(move |connection| {
             let changed = connection
-                .execute("UPDATE projects SET path = ?1 WHERE id = ?2", params![path, project_id])
+                .execute(
+                    "UPDATE projects SET path = ?1 WHERE id = ?2",
+                    params![path, project_id],
+                )
                 .map_err(db_error)?;
             if changed == 0 {
                 return Err("项目不存在".into());
@@ -384,7 +386,9 @@ impl Database {
                  (SELECT id FROM sessions WHERE project_id = ?1)",
                 "DELETE FROM sessions WHERE project_id = ?1",
             ] {
-                transaction.execute(statement, [project_id]).map_err(db_error)?;
+                transaction
+                    .execute(statement, [project_id])
+                    .map_err(db_error)?;
             }
             let changed = transaction
                 .execute("DELETE FROM projects WHERE id = ?1", [project_id])
@@ -514,7 +518,10 @@ impl Database {
 
     /// Persisted "always allow" rules for one project — seeded into a
     /// session's rule set on first use.
-    pub async fn approval_rules_for_project(&self, project_id: i64) -> AppResult<Vec<crate::domain::ApprovalRule>> {
+    pub async fn approval_rules_for_project(
+        &self,
+        project_id: i64,
+    ) -> AppResult<Vec<crate::domain::ApprovalRule>> {
         self.call(move |connection| {
             let mut statement = connection
                 .prepare("SELECT tool, pattern, prefix FROM approval_rules WHERE project_id = ?1 ORDER BY created_at")
@@ -533,7 +540,11 @@ impl Database {
         .await
     }
 
-    pub async fn save_approval_rule(&self, project_id: i64, rule: &crate::domain::ApprovalRule) -> AppResult<()> {
+    pub async fn save_approval_rule(
+        &self,
+        project_id: i64,
+        rule: &crate::domain::ApprovalRule,
+    ) -> AppResult<()> {
         let rule = rule.clone();
         self.call(move |connection| {
             connection
@@ -547,7 +558,11 @@ impl Database {
         .await
     }
 
-    pub async fn delete_approval_rule(&self, project_id: i64, rule: &crate::domain::ApprovalRule) -> AppResult<()> {
+    pub async fn delete_approval_rule(
+        &self,
+        project_id: i64,
+        rule: &crate::domain::ApprovalRule,
+    ) -> AppResult<()> {
         let rule = rule.clone();
         self.call(move |connection| {
             connection
@@ -605,7 +620,8 @@ impl Database {
                 .map_err(db_error)?;
             let rows = statement.query_map([], session_row).map_err(db_error)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
-        }).await
+        })
+        .await
     }
 
     pub async fn project_path_for_session(&self, session_id: i64) -> AppResult<Option<String>> {
@@ -990,11 +1006,19 @@ impl Database {
     }
 
     /// Persist one run's reasoning bursts (called once when the run finishes).
-    pub async fn save_run_reasoning(&self, run_id: i64, segments: &[crate::domain::ReasoningSegment]) -> AppResult<()> {
-        let json = serde_json::to_string(segments).map_err(|_| "reasoning serialize failed".to_string())?;
+    pub async fn save_run_reasoning(
+        &self,
+        run_id: i64,
+        segments: &[crate::domain::ReasoningSegment],
+    ) -> AppResult<()> {
+        let json = serde_json::to_string(segments)
+            .map_err(|_| "reasoning serialize failed".to_string())?;
         self.call(move |connection| {
             connection
-                .execute("UPDATE runs SET reasoning_json = ?1 WHERE id = ?2", params![json, run_id])
+                .execute(
+                    "UPDATE runs SET reasoning_json = ?1 WHERE id = ?2",
+                    params![json, run_id],
+                )
                 .map_err(db_error)?;
             Ok(())
         })
@@ -1002,7 +1026,11 @@ impl Database {
     }
 
     /// Persist one run's ordered timeline parts (called once when it finishes).
-    pub async fn save_run_parts(&self, run_id: i64, parts: &[crate::domain::RunPart]) -> AppResult<()> {
+    pub async fn save_run_parts(
+        &self,
+        run_id: i64,
+        parts: &[crate::domain::RunPart],
+    ) -> AppResult<()> {
         let rows: Vec<RunPartRow> = parts
             .iter()
             .enumerate()
@@ -1066,7 +1094,12 @@ impl Database {
 
     /// 异常取证：运行期不可归类于工具门禁的异常事件（如模型空轮），
     /// 以独立 action 写入 audit，事后可直接查证。
-    pub async fn record_anomaly(&self, run_id: i64, action: String, detail: String) -> AppResult<()> {
+    pub async fn record_anomaly(
+        &self,
+        run_id: i64,
+        action: String,
+        detail: String,
+    ) -> AppResult<()> {
         self.call(move |connection| {
             connection
                 .execute(
@@ -1163,14 +1196,14 @@ impl Database {
         }).await
     }
 
-
     /// repo map 缓存读取：workspace 作用域内全部行的 mtime + 符号。
     /// 行损坏（JSON 反序列化失败）静默跳过——下次扫描会以 mtime 未变为由
     /// 复用坏行；宁可跳过强制重解析，也不让一行坏数据哑掉整个地图。
     pub async fn repo_map_cache(
         &self,
         workspace_root: &str,
-    ) -> AppResult<std::collections::HashMap<String, (i64, crate::adapters::repo_map::FileSymbols)>> {
+    ) -> AppResult<std::collections::HashMap<String, (i64, crate::adapters::repo_map::FileSymbols)>>
+    {
         let root = workspace_root.to_string();
         self.call(move |connection| {
             let mut statement = connection
@@ -1225,17 +1258,29 @@ impl Database {
         let live_json = serde_json::to_string(live).map_err(|error| error.to_string())?;
         self.call(move |connection| {
             // json_each 反 join：不在 live 列表内的行删除。
-            connection.execute(
-                "DELETE FROM repo_symbols WHERE workspace_root = ?1
+            connection
+                .execute(
+                    "DELETE FROM repo_symbols WHERE workspace_root = ?1
                  AND path NOT IN (SELECT value FROM json_each(?2))",
-                params![root, live_json],
-            ).map_err(db_error)?;
+                    params![root, live_json],
+                )
+                .map_err(db_error)?;
             Ok(())
-        }).await
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn record_file_change(&self, run_id: i64, session_id: i64, path: String, added: i64, removed: i64, before: String, after: String) -> AppResult<()> {
+    pub async fn record_file_change(
+        &self,
+        run_id: i64,
+        session_id: i64,
+        path: String,
+        added: i64,
+        removed: i64,
+        before: String,
+        after: String,
+    ) -> AppResult<()> {
         self.call(move |connection| {
             let rows = connection.execute(
                 "INSERT INTO run_file_changes (run_id, session_id, project_id, path, added, removed, before, after)
@@ -1399,7 +1444,8 @@ impl Database {
                 .query_map([], |row| {
                     Ok(ConnectorView {
                         id: row.get(0)?,
-                        kind: ConnectorKind::from_db(&row.get::<_, String>(1)?).unwrap_or(ConnectorKind::Trello),
+                        kind: ConnectorKind::from_db(&row.get::<_, String>(1)?)
+                            .unwrap_or(ConnectorKind::Trello),
                         name: row.get(2)?,
                         enabled: row.get::<_, i64>(3)? != 0,
                         status: ConnectorStatus::from_db(&row.get::<_, String>(4)?),
@@ -1412,10 +1458,17 @@ impl Database {
                         syncing: false,
                         config: row
                             .get::<_, Option<String>>(11)?
-                            .and_then(|json| serde_json::from_str::<crate::domain::ConnectorConfig>(&json).ok())
-                            .unwrap_or_else(|| crate::domain::ConnectorConfig::for_kind(
-                                ConnectorKind::from_db(&row.get::<_, String>(1).unwrap_or_default()).unwrap_or(ConnectorKind::Trello),
-                            )),
+                            .and_then(|json| {
+                                serde_json::from_str::<crate::domain::ConnectorConfig>(&json).ok()
+                            })
+                            .unwrap_or_else(|| {
+                                crate::domain::ConnectorConfig::for_kind(
+                                    ConnectorKind::from_db(
+                                        &row.get::<_, String>(1).unwrap_or_default(),
+                                    )
+                                    .unwrap_or(ConnectorKind::Trello),
+                                )
+                            }),
                     })
                 })
                 .map_err(db_error)?;
@@ -1424,13 +1477,26 @@ impl Database {
         .await
     }
 
-    pub async fn create_connector(&self, kind: ConnectorKind, name: String, enabled: bool, poll_seconds: u64, config_json: Option<String>) -> AppResult<i64> {
+    pub async fn create_connector(
+        &self,
+        kind: ConnectorKind,
+        name: String,
+        enabled: bool,
+        poll_seconds: u64,
+        config_json: Option<String>,
+    ) -> AppResult<i64> {
         self.call(move |connection| {
             connection
                 .execute(
                     "INSERT INTO connectors(kind, name, enabled, status, poll_seconds, config_json)
                      VALUES (?1, ?2, ?3, 'disconnected', ?4, ?5)",
-                    params![kind.as_str(), name, enabled as i64, poll_seconds as i64, config_json],
+                    params![
+                        kind.as_str(),
+                        name,
+                        enabled as i64,
+                        poll_seconds as i64,
+                        config_json
+                    ],
                 )
                 .map_err(db_error)?;
             Ok(connection.last_insert_rowid())
@@ -1438,7 +1504,14 @@ impl Database {
         .await
     }
 
-    pub async fn update_connector(&self, id: i64, name: String, enabled: bool, poll_seconds: u64, config_json: Option<String>) -> AppResult<bool> {
+    pub async fn update_connector(
+        &self,
+        id: i64,
+        name: String,
+        enabled: bool,
+        poll_seconds: u64,
+        config_json: Option<String>,
+    ) -> AppResult<bool> {
         self.call(move |connection| {
             connection
                 .execute(
@@ -1451,21 +1524,31 @@ impl Database {
         .await
     }
 
-    pub async fn connector_config(&self, id: i64) -> AppResult<Option<crate::domain::ConnectorConfig>> {
+    pub async fn connector_config(
+        &self,
+        id: i64,
+    ) -> AppResult<Option<crate::domain::ConnectorConfig>> {
         self.call(move |connection| {
             connection
-                .query_row("SELECT kind, config_json FROM connectors WHERE id=?1", [id], |row| {
-                    Ok((
-                        ConnectorKind::from_db(&row.get::<_, String>(0)?).unwrap_or(ConnectorKind::Trello),
-                        row.get::<_, Option<String>>(1)?,
-                    ))
-                })
+                .query_row(
+                    "SELECT kind, config_json FROM connectors WHERE id=?1",
+                    [id],
+                    |row| {
+                        Ok((
+                            ConnectorKind::from_db(&row.get::<_, String>(0)?)
+                                .unwrap_or(ConnectorKind::Trello),
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
                 .optional()
                 .map_err(db_error)
                 .map(|row| {
                     row.map(|(kind, json)| {
-                        json.and_then(|value| serde_json::from_str::<crate::domain::ConnectorConfig>(&value).ok())
-                            .unwrap_or_else(|| crate::domain::ConnectorConfig::for_kind(kind))
+                        json.and_then(|value| {
+                            serde_json::from_str::<crate::domain::ConnectorConfig>(&value).ok()
+                        })
+                        .unwrap_or_else(|| crate::domain::ConnectorConfig::for_kind(kind))
                     })
                 })
         })
@@ -1476,7 +1559,10 @@ impl Database {
         self.call(move |connection| {
             let transaction = connection.transaction().map_err(db_error)?;
             transaction
-                .execute("DELETE FROM connector_resources WHERE connector_id=?1", [id])
+                .execute(
+                    "DELETE FROM connector_resources WHERE connector_id=?1",
+                    [id],
+                )
                 .map_err(db_error)?;
             let changed = transaction
                 .execute("DELETE FROM connectors WHERE id=?1", [id])
@@ -1490,14 +1576,23 @@ impl Database {
     pub async fn set_connector_enabled(&self, id: i64, enabled: bool) -> AppResult<bool> {
         self.call(move |connection| {
             connection
-                .execute("UPDATE connectors SET enabled=?2, updated_at=unixepoch() WHERE id=?1", params![id, enabled as i64])
+                .execute(
+                    "UPDATE connectors SET enabled=?2, updated_at=unixepoch() WHERE id=?1",
+                    params![id, enabled as i64],
+                )
                 .map_err(db_error)
                 .map(|changed| changed > 0)
         })
         .await
     }
 
-    pub async fn set_connector_state(&self, id: i64, status: ConnectorStatus, error: Option<String>, synced: bool) -> AppResult<()> {
+    pub async fn set_connector_state(
+        &self,
+        id: i64,
+        status: ConnectorStatus,
+        error: Option<String>,
+        synced: bool,
+    ) -> AppResult<()> {
         self.call(move |connection| {
             connection
                 .execute(
@@ -1515,7 +1610,9 @@ impl Database {
     pub async fn connector_count(&self) -> AppResult<usize> {
         self.call(|connection| {
             connection
-                .query_row("SELECT COUNT(*) FROM connectors", [], |row| row.get::<_, i64>(0))
+                .query_row("SELECT COUNT(*) FROM connectors", [], |row| {
+                    row.get::<_, i64>(0)
+                })
                 .map(|count| count.max(0) as usize)
                 .map_err(db_error)
         })
@@ -1525,20 +1622,29 @@ impl Database {
     pub async fn connector_basics(&self, id: i64) -> AppResult<Option<(ConnectorKind, bool, u64)>> {
         self.call(move |connection| {
             connection
-                .query_row("SELECT kind, enabled, poll_seconds FROM connectors WHERE id=?1", [id], |row| {
-                    Ok((
-                        ConnectorKind::from_db(&row.get::<_, String>(0)?).unwrap_or(ConnectorKind::Trello),
-                        row.get::<_, i64>(1)? != 0,
-                        row.get::<_, i64>(2)?.max(0) as u64,
-                    ))
-                })
+                .query_row(
+                    "SELECT kind, enabled, poll_seconds FROM connectors WHERE id=?1",
+                    [id],
+                    |row| {
+                        Ok((
+                            ConnectorKind::from_db(&row.get::<_, String>(0)?)
+                                .unwrap_or(ConnectorKind::Trello),
+                            row.get::<_, i64>(1)? != 0,
+                            row.get::<_, i64>(2)?.max(0) as u64,
+                        ))
+                    },
+                )
                 .optional()
                 .map_err(db_error)
         })
         .await
     }
 
-    pub async fn selected_resource_keys(&self, connector_id: i64, resource_type: &'static str) -> AppResult<Vec<String>> {
+    pub async fn selected_resource_keys(
+        &self,
+        connector_id: i64,
+        resource_type: &'static str,
+    ) -> AppResult<Vec<String>> {
         self.call(move |connection| {
             let mut statement = connection
                 .prepare("SELECT resource_key FROM connector_resources WHERE connector_id=?1 AND resource_type=?2 AND selected=1 ORDER BY resource_key")
@@ -1552,7 +1658,12 @@ impl Database {
     /// Replace the resource selection atomically. New rows are placeholders;
     /// the snapshot writer intentionally only UPDATEs existing selected rows
     /// so a resource deselected while a fetch is in flight cannot be resurrected.
-    pub async fn set_resource_selection(&self, connector_id: i64, resource_type: &'static str, resources: Vec<(String, String, String)>) -> AppResult<()> {
+    pub async fn set_resource_selection(
+        &self,
+        connector_id: i64,
+        resource_type: &'static str,
+        resources: Vec<(String, String, String)>,
+    ) -> AppResult<()> {
         self.call(move |connection| {
             let transaction = connection.transaction().map_err(db_error)?;
             let existing: Vec<String> = {
@@ -1596,7 +1707,17 @@ impl Database {
     /// database; serialization and hashing happen in the kernel so this stays
     /// kind-agnostic.
     #[allow(clippy::too_many_arguments)]
-    pub async fn save_resource_snapshot(&self, connector_id: i64, resource_type: &'static str, resource_key: String, name: String, url: String, payload: String, cursor: Option<String>, partial: bool) -> AppResult<bool> {
+    pub async fn save_resource_snapshot(
+        &self,
+        connector_id: i64,
+        resource_type: &'static str,
+        resource_key: String,
+        name: String,
+        url: String,
+        payload: String,
+        cursor: Option<String>,
+        partial: bool,
+    ) -> AppResult<bool> {
         self.call(move |connection| {
             connection
                 .execute(
@@ -1622,7 +1743,12 @@ impl Database {
 
     /// Raw snapshot payload. Deserialization is the caller's job because the
     /// shape depends on the connector kind.
-    pub async fn resource_data_json(&self, connector_id: i64, resource_type: &'static str, resource_key: String) -> AppResult<Option<String>> {
+    pub async fn resource_data_json(
+        &self,
+        connector_id: i64,
+        resource_type: &'static str,
+        resource_key: String,
+    ) -> AppResult<Option<String>> {
         self.call(move |connection| {
             connection
                 .query_row(
@@ -1637,8 +1763,11 @@ impl Database {
         .await
     }
 
-
-    pub async fn selected_resource_rows(&self, connector_id: i64, resource_type: &'static str) -> AppResult<Vec<(String, String, String)>> {
+    pub async fn selected_resource_rows(
+        &self,
+        connector_id: i64,
+        resource_type: &'static str,
+    ) -> AppResult<Vec<(String, String, String)>> {
         self.call(move |connection| {
             let mut statement = connection
                 .prepare("SELECT resource_key, name, url FROM connector_resources WHERE connector_id=?1 AND resource_type=?2 AND selected=1 ORDER BY name")
@@ -1651,7 +1780,12 @@ impl Database {
         .await
     }
 
-    pub async fn resource_action_cursor(&self, connector_id: i64, resource_type: &'static str, resource_key: String) -> AppResult<Option<String>> {
+    pub async fn resource_action_cursor(
+        &self,
+        connector_id: i64,
+        resource_type: &'static str,
+        resource_key: String,
+    ) -> AppResult<Option<String>> {
         self.call(move |connection| {
             connection
                 .query_row(
@@ -1671,7 +1805,9 @@ impl Database {
             let mut statement = connection
                 .prepare("SELECT id FROM connectors WHERE enabled=1 ORDER BY id")
                 .map_err(db_error)?;
-            let rows = statement.query_map([], |row| row.get(0)).map_err(db_error)?;
+            let rows = statement
+                .query_map([], |row| row.get(0))
+                .map_err(db_error)?;
             rows.collect::<Result<Vec<i64>, _>>().map_err(db_error)
         })
         .await
@@ -1720,7 +1856,11 @@ fn read_metrics(connection: &Connection, session_id: i64) -> AppResult<Vec<RunMe
             let first = number(row, 8)?;
             let output = number(row, 5)?;
             let stored_attempts = number(row, 11)?.unwrap_or(0) as u32;
-            let attempts = if stored_attempts == 0 && first.is_some() { 1 } else { stored_attempts };
+            let attempts = if stored_attempts == 0 && first.is_some() {
+                1
+            } else {
+                stored_attempts
+            };
             let stored_ttft = number(row, 16)?.unwrap_or(0) as u32;
             let stored_decode_ms = number(row, 17)?.unwrap_or(0);
             let stored_decode_tokens = number(row, 18)?.unwrap_or(0);
@@ -1742,7 +1882,9 @@ fn read_metrics(connection: &Connection, session_id: i64) -> AppResult<Vec<RunMe
                 attempts,
                 last_input_tokens: number(row, 12)?.or(number(row, 4)?),
                 last_output_tokens: number(row, 13)?.or(output),
-                last_elapsed_ms: number(row, 14)?.filter(|value| *value > 0).unwrap_or(elapsed),
+                last_elapsed_ms: number(row, 14)?
+                    .filter(|value| *value > 0)
+                    .unwrap_or(elapsed),
                 last_first_token_ms: number(row, 15)?.or(first),
                 ttft_steps: if legacy { attempts } else { stored_ttft },
                 decode_ms: if legacy && output.is_some() {
@@ -1750,7 +1892,11 @@ fn read_metrics(connection: &Connection, session_id: i64) -> AppResult<Vec<RunMe
                 } else {
                     stored_decode_ms
                 },
-                decode_tokens: if legacy { output.unwrap_or(0) } else { stored_decode_tokens },
+                decode_tokens: if legacy {
+                    output.unwrap_or(0)
+                } else {
+                    stored_decode_tokens
+                },
                 tool_ms: number(row, 19)?.unwrap_or(0),
                 live_surface_tokens: None,
             })
@@ -2457,8 +2603,14 @@ mod tests {
             }],
             refs: vec!["execute".into(), "helper".into()],
         };
-        database.repo_map_upsert(root, "src/a.rs", 1000, &symbols).await.unwrap();
-        database.repo_map_upsert(root, "src/b.rs", 2000, &symbols).await.unwrap();
+        database
+            .repo_map_upsert(root, "src/a.rs", 1000, &symbols)
+            .await
+            .unwrap();
+        database
+            .repo_map_upsert(root, "src/b.rs", 2000, &symbols)
+            .await
+            .unwrap();
         // 读取还原。
         let cache = database.repo_map_cache(root).await.unwrap();
         assert_eq!(cache.len(), 2);
@@ -2468,12 +2620,31 @@ mod tests {
         assert_eq!(restored.defs[0].line, 10);
         assert_eq!(restored.refs.len(), 2);
         // workspace 隔离：别的 root 看不到。
-        assert!(database.repo_map_cache("D:/other").await.unwrap().is_empty());
+        assert!(database
+            .repo_map_cache("D:/other")
+            .await
+            .unwrap()
+            .is_empty());
         // upsert 覆盖同键。
-        database.repo_map_upsert(root, "src/a.rs", 1001, &symbols).await.unwrap();
-        assert_eq!(database.repo_map_cache(root).await.unwrap().get("src/a.rs").unwrap().0, 1001);
+        database
+            .repo_map_upsert(root, "src/a.rs", 1001, &symbols)
+            .await
+            .unwrap();
+        assert_eq!(
+            database
+                .repo_map_cache(root)
+                .await
+                .unwrap()
+                .get("src/a.rs")
+                .unwrap()
+                .0,
+            1001
+        );
         // prune：b.rs 消失后只剩 a.rs。
-        database.repo_map_prune(root, &["src/a.rs".to_string()]).await.unwrap();
+        database
+            .repo_map_prune(root, &["src/a.rs".to_string()])
+            .await
+            .unwrap();
         let after = database.repo_map_cache(root).await.unwrap();
         assert_eq!(after.len(), 1);
         assert!(after.contains_key("src/a.rs"));
@@ -2635,8 +2806,16 @@ mod tests {
             })
             .await
             .unwrap();
-        for column in ["reasoning_tokens", "first_token_ms", "elapsed_ms", "last_input_tokens"] {
-            assert!(columns.iter().any(|name| name == column), "missing {column}");
+        for column in [
+            "reasoning_tokens",
+            "first_token_ms",
+            "elapsed_ms",
+            "last_input_tokens",
+        ] {
+            assert!(
+                columns.iter().any(|name| name == column),
+                "missing {column}"
+            );
         }
         assert_eq!(version, 23);
         reopened.shutdown().await.unwrap();
@@ -2694,7 +2873,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(has_parts, 1, "run_parts must be created when upgrading from v12");
+        assert_eq!(
+            has_parts, 1,
+            "run_parts must be created when upgrading from v12"
+        );
         assert_eq!(version, 23);
         reopened.shutdown().await.unwrap();
     }
@@ -2926,10 +3108,7 @@ mod tests {
         assert_eq!(moved.project_id, project.id);
         assert!(database.create_project("  ".into(), None).await.is_err());
         assert!(database
-            .create_project(
-                "bad".into(),
-                Some("C:/definitely/missing/path".into())
-            )
+            .create_project("bad".into(), Some("C:/definitely/missing/path".into()))
             .await
             .is_err());
 
@@ -2943,16 +3122,20 @@ mod tests {
             .rename_session(session.id, "   ".into())
             .await
             .is_err());
-        assert!(database
-            .set_session_archived(moved.id, true)
-            .await
-            .unwrap()
-            .archived);
-        assert!(!database
-            .set_session_archived(moved.id, false)
-            .await
-            .unwrap()
-            .archived);
+        assert!(
+            database
+                .set_session_archived(moved.id, true)
+                .await
+                .unwrap()
+                .archived
+        );
+        assert!(
+            !database
+                .set_session_archived(moved.id, false)
+                .await
+                .unwrap()
+                .archived
+        );
 
         // Archived projects reject new sessions.
         database
@@ -2987,10 +3170,7 @@ mod tests {
             .await
             .unwrap();
         assert!(database.delete_project(project.id).await.is_err());
-        assert!(database
-            .set_session_archived(moved.id, true)
-            .await
-            .is_err());
+        assert!(database.set_session_archived(moved.id, true).await.is_err());
         database
             .finish_run(RunView {
                 id: run_id,
@@ -3114,7 +3294,10 @@ mod tests {
                 session.id,
                 "看图".into(),
                 Mode::Code,
-                vec!["data:image/webp;base64,AAA".into(), "data:image/webp;base64,BBB".into()],
+                vec![
+                    "data:image/webp;base64,AAA".into(),
+                    "data:image/webp;base64,BBB".into(),
+                ],
             )
             .await
             .unwrap();
@@ -3125,10 +3308,16 @@ mod tests {
         let detail = database.session_detail(session.id).await.unwrap();
         assert_eq!(
             detail.run_images.get(&with_images),
-            Some(&vec!["data:image/webp;base64,AAA".to_string(), "data:image/webp;base64,BBB".to_string()]),
+            Some(&vec![
+                "data:image/webp;base64,AAA".to_string(),
+                "data:image/webp;base64,BBB".to_string()
+            ]),
             "含图 run 的 images 应原样读回"
         );
-        assert!(!detail.run_images.contains_key(&without_images), "无图 run 不应出现在 map 中");
+        assert!(
+            !detail.run_images.contains_key(&without_images),
+            "无图 run 不应出现在 map 中"
+        );
     }
 
     #[tokio::test]
@@ -3207,12 +3396,23 @@ mod tests {
         assert_eq!(listed[0].tool_count, 1);
         assert_eq!(listed[0].input_tokens, Some(3));
         assert_eq!(listed[0].tools[0].subagent_id.as_deref(), Some("sa-1-1"));
-        assert_eq!(database.recent_subagent_reports(session.id, 6).await.unwrap().len(), 1);
+        assert_eq!(
+            database
+                .recent_subagent_reports(session.id, 6)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         database.shutdown().await.unwrap();
         let database = Database::open(path).await.unwrap();
         database.delete_session(session.id).await.unwrap();
-        assert!(database.list_subagent_traces(session.id).await.unwrap().is_empty());
+        assert!(database
+            .list_subagent_traces(session.id)
+            .await
+            .unwrap()
+            .is_empty());
         database.shutdown().await.unwrap();
     }
 
@@ -3259,7 +3459,11 @@ mod tests {
         let database = Database::open(path).await.unwrap();
         let listed = database.list_subagent_traces(session.id).await.unwrap();
         assert_eq!(listed[0].status, SubagentStatus::Failed);
-        assert!(listed[0].error.as_deref().unwrap_or_default().contains("Application exited"));
+        assert!(listed[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Application exited"));
         database.shutdown().await.unwrap();
     }
 
@@ -3275,7 +3479,10 @@ mod tests {
             .set_project_archived(DEFAULT_PROJECT_ID, true)
             .await
             .unwrap();
-        assert_eq!(database.first_active_project_id().await.unwrap(), Some(side.id));
+        assert_eq!(
+            database.first_active_project_id().await.unwrap(),
+            Some(side.id)
+        );
         database.set_project_archived(side.id, true).await.unwrap();
         assert_eq!(database.first_active_project_id().await.unwrap(), None);
         database.shutdown().await.unwrap();
@@ -3311,14 +3518,19 @@ mod tests {
         assert!(sessions
             .iter()
             .all(|session| session.project_id == DEFAULT_PROJECT_ID && !session.archived));
-        assert_eq!(database.session_detail(1).await.unwrap().runs[0].output, "answer");
+        assert_eq!(
+            database.session_detail(1).await.unwrap().runs[0].output,
+            "answer"
+        );
         database.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn run_change_summary_tracks_files_and_reverted_state() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(directory.path().join("changes.sqlite3")).await.unwrap();
+        let database = Database::open(directory.path().join("changes.sqlite3"))
+            .await
+            .unwrap();
         database
             .call(|connection| {
                 connection
@@ -3341,7 +3553,10 @@ mod tests {
             .mark_run_changes_reverted(1, &["a.ts".to_string()])
             .await
             .unwrap();
-        assert_eq!(database.run_change_summary(1).await.unwrap().state, "reverted");
+        assert_eq!(
+            database.run_change_summary(1).await.unwrap().state,
+            "reverted"
+        );
         assert_eq!(database.run_changes(1).await.unwrap()[0].before, "old");
         database.shutdown().await.unwrap();
     }
@@ -3349,7 +3564,9 @@ mod tests {
     #[tokio::test]
     async fn activity_snapshot_tokens_and_null_project_scope() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(directory.path().join("activity.sqlite3")).await.unwrap();
+        let database = Database::open(directory.path().join("activity.sqlite3"))
+            .await
+            .unwrap();
         database
             .call(|connection| {
                 connection
@@ -3383,7 +3600,11 @@ mod tests {
         assert_eq!(project.longest_run_ms, 1);
         // 按模型聚合沿用 provider 口径：claude=run1+run3，gpt=run2。
         assert_eq!(
-            project.models.iter().map(|m| (m.model.as_str(), m.tokens, m.runs)).collect::<Vec<_>>(),
+            project
+                .models
+                .iter()
+                .map(|m| (m.model.as_str(), m.tokens, m.runs))
+                .collect::<Vec<_>>(),
             vec![("claude", 1375, 2), ("gpt", 150, 1)],
         );
         assert_eq!(project.model_trend.len(), 2);
@@ -3404,7 +3625,9 @@ mod tests {
     #[tokio::test]
     async fn record_file_change_rejects_a_missing_session() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(directory.path().join("changes.sqlite3")).await.unwrap();
+        let database = Database::open(directory.path().join("changes.sqlite3"))
+            .await
+            .unwrap();
         // INSERT ... SELECT 对缺失 session 静默插 0 行——必须显式报错。
         assert!(database
             .record_file_change(1, 999, "a.ts".into(), 1, 0, "x".into(), "y".into())
@@ -3416,43 +3639,112 @@ mod tests {
     #[tokio::test]
     async fn connector_schema_selection_and_conditional_snapshot_update() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::open(directory.path().join("connectors.sqlite3")).await.unwrap();
+        let database = Database::open(directory.path().join("connectors.sqlite3"))
+            .await
+            .unwrap();
         let id = database
-            .create_connector(crate::domain::ConnectorKind::Trello, "Trello".into(), true, 30, None)
+            .create_connector(
+                crate::domain::ConnectorKind::Trello,
+                "Trello".into(),
+                true,
+                30,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(database.connector_count().await.unwrap(), 1);
         database
-            .set_resource_selection(id, "trello_board", vec![("b1".into(), "Board".into(), "https://trello.com/b/b1".into())])
+            .set_resource_selection(
+                id,
+                "trello_board",
+                vec![(
+                    "b1".into(),
+                    "Board".into(),
+                    "https://trello.com/b/b1".into(),
+                )],
+            )
             .await
             .unwrap();
-        assert_eq!(database.selected_resource_keys(id, "trello_board").await.unwrap(), vec!["b1"]);
+        assert_eq!(
+            database
+                .selected_resource_keys(id, "trello_board")
+                .await
+                .unwrap(),
+            vec!["b1"]
+        );
 
         let payload = serde_json::to_string(&serde_json::json!({
             "formatVersion": 2, "boardId": "b1", "name": "Board", "url": "https://trello.com/b/b1",
             "syncedAt": 1, "partial": false, "lists": [], "labels": [], "members": [],
-        })).unwrap();
-        let write = |payload: String, cursor: &str| database.save_resource_snapshot(
-            id, "trello_board", "b1".into(), "Board".into(), "https://trello.com/b/b1".into(), payload, Some(cursor.into()), false,
-        );
+        }))
+        .unwrap();
+        let write = |payload: String, cursor: &str| {
+            database.save_resource_snapshot(
+                id,
+                "trello_board",
+                "b1".into(),
+                "Board".into(),
+                "https://trello.com/b/b1".into(),
+                payload,
+                Some(cursor.into()),
+                false,
+            )
+        };
         assert!(write(payload.clone(), "cursor-1").await.unwrap());
-        assert_eq!(database.resource_action_cursor(id, "trello_board", "b1".into()).await.unwrap().as_deref(), Some("cursor-1"));
-        assert!(database.resource_data_json(id, "trello_board", "b1".into()).await.unwrap().unwrap().contains("b1"));
+        assert_eq!(
+            database
+                .resource_action_cursor(id, "trello_board", "b1".into())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("cursor-1")
+        );
+        assert!(database
+            .resource_data_json(id, "trello_board", "b1".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("b1"));
 
         // 未变化的看板在保存选择时必须保留快照和 cursor，避免每次保存都全量重取。
         database
-            .set_resource_selection(id, "trello_board", vec![("b1".into(), "Board".into(), "https://trello.com/b/b1".into())])
+            .set_resource_selection(
+                id,
+                "trello_board",
+                vec![(
+                    "b1".into(),
+                    "Board".into(),
+                    "https://trello.com/b/b1".into(),
+                )],
+            )
             .await
             .unwrap();
-        assert!(database.resource_data_json(id, "trello_board", "b1".into()).await.unwrap().is_some());
-        assert_eq!(database.resource_action_cursor(id, "trello_board", "b1".into()).await.unwrap().as_deref(), Some("cursor-1"));
+        assert!(database
+            .resource_data_json(id, "trello_board", "b1".into())
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            database
+                .resource_action_cursor(id, "trello_board", "b1".into())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("cursor-1")
+        );
 
         // 取消选择会删除占位行；迟到的快照写入必须命中 0 行，不能复活看板。
-        database.set_resource_selection(id, "trello_board", vec![]).await.unwrap();
+        database
+            .set_resource_selection(id, "trello_board", vec![])
+            .await
+            .unwrap();
         assert!(!write(payload, "cursor-2").await.unwrap());
-        assert!(database.resource_data_json(id, "trello_board", "b1".into()).await.unwrap().is_none());
+        assert!(database
+            .resource_data_json(id, "trello_board", "b1".into())
+            .await
+            .unwrap()
+            .is_none());
         assert!(database.delete_connector(id).await.unwrap());
         database.shutdown().await.unwrap();
     }
-
 }

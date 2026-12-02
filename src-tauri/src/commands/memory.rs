@@ -16,7 +16,9 @@ pub async fn list_project_memories(
     kernel: State<'_, Arc<Kernel>>,
 ) -> AppResult<Vec<ProjectMemoryWorkspaceView>> {
     require_main(&window)?;
-    Ok(crate::adapters::memory::list_workspaces(&kernel.maestro_dir()))
+    Ok(crate::adapters::memory::list_workspaces(
+        &kernel.maestro_dir(),
+    ))
 }
 
 #[tauri::command(rename_all = "snake_case")]

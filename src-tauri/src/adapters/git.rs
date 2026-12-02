@@ -110,7 +110,9 @@ async fn run_git(cwd: &Path, args: &[&str], cap: usize) -> Result<Vec<u8>, Strin
 /// 仓库探测：非 repo 返回 None（占位渲染）；git 缺失经错误冒泡。
 pub async fn detect_root(cwd: &Path) -> Result<Option<String>, String> {
     match run_git(cwd, &["rev-parse", "--show-toplevel"], 64 * 1024).await {
-        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).trim().replace('\\', "/"))),
+        Ok(bytes) => Ok(Some(
+            String::from_utf8_lossy(&bytes).trim().replace('\\', "/"),
+        )),
         Err(error) if error == "git-missing" => Err(error),
         Err(_) => Ok(None),
     }
@@ -146,7 +148,12 @@ pub async fn summary(cwd: &Path) -> Result<GitSummary, String> {
     out.repo = true;
     out.root = Some(root.clone());
     let root_path = Path::new(&root);
-    let bytes = run_git(root_path, &["status", "--porcelain=v2", "--branch", "-z"], OUTPUT_CAP_BYTES).await?;
+    let bytes = run_git(
+        root_path,
+        &["status", "--porcelain=v2", "--branch", "-z"],
+        OUTPUT_CAP_BYTES,
+    )
+    .await?;
     let status = parse_porcelain(&bytes);
     let (branch, upstream, ahead, behind) = parse_branch_headers(&bytes);
     out.branch = branch;
@@ -177,11 +184,24 @@ pub async fn status(cwd: &Path) -> Result<Option<GitStatus>, String> {
         return Ok(None);
     };
     let root_path = Path::new(&root);
-    let bytes = run_git(root_path, &["status", "--porcelain=v2", "--branch", "-z"], OUTPUT_CAP_BYTES).await?;
+    let bytes = run_git(
+        root_path,
+        &["status", "--porcelain=v2", "--branch", "-z"],
+        OUTPUT_CAP_BYTES,
+    )
+    .await?;
     let mut parsed = parse_porcelain(&bytes);
     // numstat 补行级增删：unstaged 对 working tree、staged 对 index。
-    let unstaged_numstat = run_git(root_path, &["diff", "--numstat", "-z"], OUTPUT_CAP_BYTES).await.unwrap_or_default();
-    let staged_numstat = run_git(root_path, &["diff", "--cached", "--numstat", "-z"], OUTPUT_CAP_BYTES).await.unwrap_or_default();
+    let unstaged_numstat = run_git(root_path, &["diff", "--numstat", "-z"], OUTPUT_CAP_BYTES)
+        .await
+        .unwrap_or_default();
+    let staged_numstat = run_git(
+        root_path,
+        &["diff", "--cached", "--numstat", "-z"],
+        OUTPUT_CAP_BYTES,
+    )
+    .await
+    .unwrap_or_default();
     apply_numstat(&mut parsed.unstaged, &parse_numstat(&unstaged_numstat));
     apply_numstat(&mut parsed.staged, &parse_numstat(&staged_numstat));
     Ok(Some(parsed))
@@ -198,7 +218,12 @@ pub async fn diff(cwd: &Path, path: &str, source: &str) -> Result<Option<GitDiff
         "staged" => vec!["diff".into(), "--cached".into()],
         other if other.starts_with("commit:") => {
             let hash = other.trim_start_matches("commit:");
-            vec!["show".into(), "--format=".into(), "--patch".into(), hash.into()]
+            vec![
+                "show".into(),
+                "--format=".into(),
+                "--patch".into(),
+                hash.into(),
+            ]
         }
         other if other.starts_with("branch:") => {
             let base = other.trim_start_matches("branch:");
@@ -211,11 +236,17 @@ pub async fn diff(cwd: &Path, path: &str, source: &str) -> Result<Option<GitDiff
         args.push(path.to_string());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let bytes = run_git(root_path, &refs, DIFF_CAP_BYTES + 1).await.unwrap_or_default();
+    let bytes = run_git(root_path, &refs, DIFF_CAP_BYTES + 1)
+        .await
+        .unwrap_or_default();
     let binary = bytes.windows(6).any(|window| window == b"Binary");
     let truncated = bytes.len() > DIFF_CAP_BYTES;
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(DIFF_CAP_BYTES)]).into_owned();
-    Ok(Some(GitDiff { diff: text, truncated, binary }))
+    Ok(Some(GitDiff {
+        diff: text,
+        truncated,
+        binary,
+    }))
 }
 
 /// branch 对比 / commit 详情的逐文件清单：letter 来自 --name-status、行数来自 --numstat。
@@ -249,14 +280,20 @@ pub async fn files_of(cwd: &Path, source: &str) -> Result<Option<Vec<GitFileEntr
     let numstat_args = build("--numstat");
     let status_refs: Vec<&str> = status_args.iter().map(String::as_str).collect();
     let numstat_refs: Vec<&str> = numstat_args.iter().map(String::as_str).collect();
-    let names = run_git(root_path, &status_refs, OUTPUT_CAP_BYTES).await.unwrap_or_default();
-    let nums = run_git(root_path, &numstat_refs, OUTPUT_CAP_BYTES).await.unwrap_or_default();
+    let names = run_git(root_path, &status_refs, OUTPUT_CAP_BYTES)
+        .await
+        .unwrap_or_default();
+    let nums = run_git(root_path, &numstat_refs, OUTPUT_CAP_BYTES)
+        .await
+        .unwrap_or_default();
     let stats = parse_numstat(&nums);
     let mut entries: Vec<GitFileEntry> = parse_name_status(&names)
         .into_iter()
         .map(|(path, letter, orig)| {
             let mut item = entry(&path, &letter, orig);
-            if let Some((_, added, removed)) = stats.iter().find(|(stat_path, _, _)| stat_path == &path) {
+            if let Some((_, added, removed)) =
+                stats.iter().find(|(stat_path, _, _)| stat_path == &path)
+            {
                 item.added = *added;
                 item.removed = *removed;
             }
@@ -275,7 +312,12 @@ pub async fn log(cwd: &Path, limit: usize, skip: usize) -> Result<Option<Vec<Git
     let format = "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D%x1e";
     let skip_arg = format!("--skip={skip}");
     let limit_arg = format!("--max-count={limit}");
-    let bytes = run_git(Path::new(&root), &["log", format, &limit_arg, &skip_arg], OUTPUT_CAP_BYTES).await?;
+    let bytes = run_git(
+        Path::new(&root),
+        &["log", format, &limit_arg, &skip_arg],
+        OUTPUT_CAP_BYTES,
+    )
+    .await?;
     Ok(Some(parse_log(&bytes)))
 }
 
@@ -284,7 +326,10 @@ pub async fn log(cwd: &Path, limit: usize, skip: usize) -> Result<Option<Vec<Git
 /// porcelain v2 -z 解析：记录 NUL 分隔；rename（type 2）的下一条记录是原始路径。
 pub fn parse_porcelain(bytes: &[u8]) -> GitStatus {
     let mut out = GitStatus::default();
-    let records: Vec<&[u8]> = bytes.split(|byte| *byte == 0).filter(|record| !record.is_empty()).collect();
+    let records: Vec<&[u8]> = bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .collect();
     let mut index = 0;
     while index < records.len() {
         let record = records[index];
@@ -323,7 +368,9 @@ pub fn parse_porcelain(bytes: &[u8]) -> GitStatus {
             // —— 共 9 字段；type 2 记录后紧跟 orig path 记录（-z 模式）。
             let parts: Vec<&str> = rest.splitn(9, ' ').collect();
             if parts.len() == 9 {
-                let orig = records.get(index).map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+                let orig = records
+                    .get(index)
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
                 if orig.is_some() {
                     index += 1;
                 }
@@ -336,7 +383,13 @@ pub fn parse_porcelain(bytes: &[u8]) -> GitStatus {
 }
 
 fn entry(path: &str, xy: &str, orig_path: Option<String>) -> GitFileEntry {
-    GitFileEntry { path: path.to_string(), xy: xy.to_string(), orig_path, added: None, removed: None }
+    GitFileEntry {
+        path: path.to_string(),
+        xy: xy.to_string(),
+        orig_path,
+        added: None,
+        removed: None,
+    }
 }
 
 /// X=index（staged 列）Y=worktree（unstaged 列）；'.' 表示无变化。
@@ -377,7 +430,10 @@ fn parse_branch_headers(bytes: &[u8]) -> (Option<String>, Option<String>, i64, i
 /// name-status -z 解析：普通条目 `<letter>\0<path>\0`；rename/copy 是
 /// `<R|C 带分数>\0<orig>\0<new>\0` 三条记录。产出 (path, letter, orig_path)。
 pub fn parse_name_status(bytes: &[u8]) -> Vec<(String, String, Option<String>)> {
-    let records: Vec<&[u8]> = bytes.split(|byte| *byte == 0).filter(|record| !record.is_empty()).collect();
+    let records: Vec<&[u8]> = bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .collect();
     let mut out = Vec::new();
     let mut index = 0;
     while index < records.len() {
@@ -549,7 +605,11 @@ mod tests {
     /// 端到端：tempdir 真实 git repo 验证 CLI 链路（git 缺失时跳过）。
     #[tokio::test]
     async fn real_repo_roundtrip() {
-        if std::process::Command::new("git").arg("--version").output().is_err() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             return;
         }
         let directory = tempfile::tempdir().unwrap();
@@ -560,7 +620,12 @@ mod tests {
                 .current_dir(root)
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         git(&["init", "-b", "main"]);
         git(&["config", "user.name", "测试"]);
@@ -588,7 +653,10 @@ mod tests {
         assert_eq!(status_view.unstaged[0].added, Some(1));
         assert_eq!(status_view.untracked[0].path, "untracked.txt");
 
-        let diff_view = diff(root, "tracked.txt", "unstaged").await.unwrap().unwrap();
+        let diff_view = diff(root, "tracked.txt", "unstaged")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(diff_view.diff.contains("+v2"), "{}", diff_view.diff);
         assert!(!diff_view.binary);
 
@@ -598,9 +666,18 @@ mod tests {
         assert_eq!(commits[0].author, "测试");
 
         // files_of：commit 详情应列出该提交触碰的文件并带行数。
-        let commit_files = files_of(root, &format!("commit:{}", commits[0].hash)).await.unwrap().unwrap();
-        assert!(commit_files.iter().any(|file| file.path == "tracked.txt"), "{commit_files:?}");
-        let tracked_entry = commit_files.iter().find(|file| file.path == "tracked.txt").unwrap();
+        let commit_files = files_of(root, &format!("commit:{}", commits[0].hash))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            commit_files.iter().any(|file| file.path == "tracked.txt"),
+            "{commit_files:?}"
+        );
+        let tracked_entry = commit_files
+            .iter()
+            .find(|file| file.path == "tracked.txt")
+            .unwrap();
         assert_eq!(tracked_entry.xy, "A");
         assert_eq!(tracked_entry.added, Some(1));
         // unstaged/staged 不由此查询。
@@ -610,7 +687,10 @@ mod tests {
         let plain = tempfile::tempdir().unwrap();
         assert!(!summary(plain.path()).await.unwrap().repo);
         assert!(status(plain.path()).await.unwrap().is_none());
-        assert!(files_of(plain.path(), "commit:abc").await.unwrap().is_none());
+        assert!(files_of(plain.path(), "commit:abc")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[test]

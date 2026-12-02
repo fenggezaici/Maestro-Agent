@@ -32,13 +32,18 @@ enum LoadError {
 impl CredentialStore {
     pub fn open(dir: &Path) -> AppResult<Self> {
         std::fs::create_dir_all(dir).map_err(|_| "无法创建凭据目录".to_string())?;
-        Ok(Self { path: dir.join("credentials.bin") })
+        Ok(Self {
+            path: dir.join("credentials.bin"),
+        })
     }
 
     pub fn save(&self, provider: &str, api_key: &str) -> AppResult<()> {
         let provider = validate_provider(provider)?;
         let key = api_key.trim();
-        if key.is_empty() || key.chars().count() > MAX_KEY_CHARS || key.chars().any(char::is_control) {
+        if key.is_empty()
+            || key.chars().count() > MAX_KEY_CHARS
+            || key.chars().any(char::is_control)
+        {
             return Err("API Key 无效".into());
         }
         let mut entries = match self.read_entries() {
@@ -71,7 +76,9 @@ impl CredentialStore {
     /// Providers that currently have a stored key. A store that cannot be
     /// decrypted reports nothing rather than failing the whole settings page.
     pub fn status(&self) -> Vec<String> {
-        self.load().map(|entries| entries.into_keys().collect()).unwrap_or_default()
+        self.load()
+            .map(|entries| entries.into_keys().collect())
+            .unwrap_or_default()
     }
 
     fn load(&self) -> AppResult<BTreeMap<String, String>> {
@@ -89,7 +96,9 @@ impl CredentialStore {
     fn read_entries(&self) -> Result<BTreeMap<String, String>, LoadError> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(LoadError::Missing),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(LoadError::Missing)
+            }
             Err(_) => return Err(LoadError::Io),
         };
         let plain = unprotect(&bytes).map_err(|_| LoadError::Corrupt)?;
@@ -104,7 +113,10 @@ impl CredentialStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
             .unwrap_or_default();
-        let _ = std::fs::rename(&self.path, self.path.with_extension(format!("corrupt-{stamp}")));
+        let _ = std::fs::rename(
+            &self.path,
+            self.path.with_extension(format!("corrupt-{stamp}")),
+        );
     }
 
     fn store(&self, entries: &BTreeMap<String, String>) -> AppResult<()> {
@@ -121,7 +133,9 @@ fn validate_provider(provider: &str) -> AppResult<String> {
     let trimmed = provider.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_PROVIDER_CHARS
-        || !trimmed.chars().all(|value| value.is_ascii_alphanumeric() || matches!(value, '-' | '_'))
+        || !trimmed
+            .chars()
+            .all(|value| value.is_ascii_alphanumeric() || matches!(value, '-' | '_'))
     {
         return Err("未知 Provider".into());
     }
@@ -139,7 +153,10 @@ fn protect(data: &[u8]) -> AppResult<Vec<u8>> {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
-        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
         let ok = CryptProtectData(
             &input,
             std::ptr::null(),
@@ -169,7 +186,10 @@ fn unprotect(data: &[u8]) -> AppResult<Vec<u8>> {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
-        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
         let ok = CryptUnprotectData(
             &input,
             std::ptr::null_mut(),
@@ -223,17 +243,24 @@ mod tests {
         assert!(store.get("openai").unwrap().is_none());
 
         store.save("openai", "sk-secret-value").unwrap();
-        assert_eq!(store.get("openai").unwrap().as_deref(), Some("sk-secret-value"));
+        assert_eq!(
+            store.get("openai").unwrap().as_deref(),
+            Some("sk-secret-value")
+        );
         assert_eq!(store.status(), vec!["openai".to_string()]);
 
         let raw = std::fs::read(dir.path().join("credentials.bin")).unwrap();
         assert!(
-            !raw.windows("sk-secret-value".len()).any(|window| window == b"sk-secret-value"),
+            !raw.windows("sk-secret-value".len())
+                .any(|window| window == b"sk-secret-value"),
             "the key must not be stored in clear text"
         );
 
         store.save("deepseek", "sk-second").unwrap();
-        assert_eq!(store.status(), vec!["deepseek".to_string(), "openai".to_string()]);
+        assert_eq!(
+            store.status(),
+            vec!["deepseek".to_string(), "openai".to_string()]
+        );
 
         store.clear("openai").unwrap();
         assert!(store.get("openai").unwrap().is_none());
@@ -264,7 +291,10 @@ mod tests {
 
         // …and the next save keeps the bad blob for inspection, then succeeds.
         store.save("openai", "sk-recovered").unwrap();
-        assert_eq!(store.get("openai").unwrap().as_deref(), Some("sk-recovered"));
+        assert_eq!(
+            store.get("openai").unwrap().as_deref(),
+            Some("sk-recovered")
+        );
         let quarantined = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|entry| entry.ok())

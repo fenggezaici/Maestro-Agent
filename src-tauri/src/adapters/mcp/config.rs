@@ -90,7 +90,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.json");
         assert!(load_config(&path).unwrap().mcp_servers.is_empty());
-        fs::write(&path, r#"{"mcpServers":{"fs":{"command":"npx","args":["-y","server-fs"]}}}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"mcpServers":{"fs":{"command":"npx","args":["-y","server-fs"]}}}"#,
+        )
+        .unwrap();
         let file = load_config(&path).unwrap();
         assert_eq!(file.mcp_servers["fs"].args.len(), 2);
         fs::write(&path, "not json").unwrap();
@@ -101,12 +105,12 @@ mod tests {
 
     #[test]
     fn timeout_ms_roundtrips_camel_case_and_is_bounded() {
-        let mut server: McpServerConfig = serde_json::from_str(
-            r#"{"command":"npx","timeoutMs":45000}"#,
-        )
-        .unwrap();
+        let mut server: McpServerConfig =
+            serde_json::from_str(r#"{"command":"npx","timeoutMs":45000}"#).unwrap();
         assert_eq!(server.timeout_ms, Some(45_000));
-        assert!(serde_json::to_string(&server).unwrap().contains("timeoutMs"));
+        assert!(serde_json::to_string(&server)
+            .unwrap()
+            .contains("timeoutMs"));
         assert!(valid_server_config("fs", &server).is_ok());
         server.timeout_ms = Some(500);
         assert!(valid_server_config("fs", &server).is_err());

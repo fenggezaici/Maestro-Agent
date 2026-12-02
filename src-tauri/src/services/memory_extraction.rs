@@ -106,7 +106,10 @@ pub fn schedule(kernel: &Arc<Kernel>, state: &Arc<SharedExtractionState>, job: E
             if let Some((failures, reason)) = failure_audit {
                 // 审计而非日志：用户无感，但事后可查（含熔断瞬间）。
                 kernel
-                    .audit_memory_extraction(current.run_id, format!("抽取失败（连续 {failures} 次）：{reason}"))
+                    .audit_memory_extraction(
+                        current.run_id,
+                        format!("抽取失败（连续 {failures} 次）：{reason}"),
+                    )
                     .await;
             }
             match next {
@@ -135,10 +138,9 @@ fn has_substance(text: &str) -> bool {
 /// 本轮主 Agent 是否已直接操作过记忆工具——是则跳过抽取（对齐 ZCode 的
 /// direct-memory-write 短路：对话内已处理，不重复提炼）。
 fn used_memory_tools(detail: &SessionDetail, run_id: i64) -> bool {
-    detail
-        .tools
-        .iter()
-        .any(|call| call.run_id == run_id && matches!(call.tool.as_str(), "save_memory" | "forget_memory"))
+    detail.tools.iter().any(|call| {
+        call.run_id == run_id && matches!(call.tool.as_str(), "save_memory" | "forget_memory")
+    })
 }
 
 fn transcript_of(detail: &SessionDetail, run_id: i64) -> Option<String> {
@@ -151,12 +153,19 @@ fn transcript_of(detail: &SessionDetail, run_id: i64) -> Option<String> {
     }
     let truncate = |text: &str| -> String {
         if text.chars().count() > TRANSCRIPT_SECTION_CHARS {
-            text.chars().take(TRANSCRIPT_SECTION_CHARS).collect::<String>() + "\n…（截断）"
+            text.chars()
+                .take(TRANSCRIPT_SECTION_CHARS)
+                .collect::<String>()
+                + "\n…（截断）"
         } else {
             text.to_string()
         }
     };
-    let tools: Vec<_> = detail.tools.iter().filter(|call| call.run_id == run_id).collect();
+    let tools: Vec<_> = detail
+        .tools
+        .iter()
+        .filter(|call| call.run_id == run_id)
+        .collect();
     let start = tools.len().saturating_sub(12);
     let tool_lines = tools[start..]
         .iter()
@@ -164,7 +173,11 @@ fn transcript_of(detail: &SessionDetail, run_id: i64) -> Option<String> {
             format!(
                 "- {} · {}",
                 call.tool,
-                call.detail.replace(['\n', '\r'], " ").chars().take(120).collect::<String>()
+                call.detail
+                    .replace(['\n', '\r'], " ")
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
             )
         })
         .collect::<Vec<_>>()
@@ -173,7 +186,11 @@ fn transcript_of(detail: &SessionDetail, run_id: i64) -> Option<String> {
         "用户：{}\n\n助手：{}\n\n执行过的工具：\n{}",
         truncate(&run.prompt),
         truncate(&run.output),
-        if tool_lines.is_empty() { "（无）".into() } else { tool_lines }
+        if tool_lines.is_empty() {
+            "（无）".into()
+        } else {
+            tool_lines
+        }
     ))
 }
 
@@ -224,14 +241,29 @@ fn parse_extraction_output(text: &str) -> ParsedExtraction {
     let mut ops = Vec::new();
     for value in array.into_iter().take(MAX_OPS_PER_EXTRACTION) {
         let op = value.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        let name = value.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let name = value
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         match op {
             "upsert" => ops.push(MemoryOp {
                 upsert: true,
                 name,
-                memory_type: value.get("type").and_then(|v| v.as_str()).and_then(MemoryType::parse),
-                description: value.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                body: value.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                memory_type: value
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .and_then(MemoryType::parse),
+                description: value
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                body: value
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             }),
             "delete" => ops.push(MemoryOp {
                 upsert: false,
@@ -256,7 +288,8 @@ async fn run_extraction(kernel: &Arc<Kernel>, job: &ExtractionJob) -> Result<(),
         // 无实质输入或本轮已直接操作记忆——正常跳过，不算失败。
         return Ok(());
     };
-    let memory_dir = crate::adapters::memory::project_memory_dir(&kernel.maestro_dir(), &job.workspace_root);
+    let memory_dir =
+        crate::adapters::memory::project_memory_dir(&kernel.maestro_dir(), &job.workspace_root);
     let existing = crate::adapters::memory::manifest(&memory_dir, MEMORY_BODY_BUDGET);
     let messages = vec![
         ChatMessage::text("system", EXTRACTION_SYSTEM),
@@ -282,7 +315,9 @@ async fn run_extraction(kernel: &Arc<Kernel>, job: &ExtractionJob) -> Result<(),
     let mut cancel = watch::channel(false).1;
     let streamed = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        provider.clone().stream(&config, &messages, &[], &mut cancel, tx),
+        provider
+            .clone()
+            .stream(&config, &messages, &[], &mut cancel, tx),
     )
     .await
     .map_err(|_| "抽取请求超时".to_string())?
@@ -306,7 +341,10 @@ async fn run_extraction(kernel: &Arc<Kernel>, job: &ExtractionJob) -> Result<(),
             if ops.is_empty() {
                 return Ok(());
             }
-            let dir = crate::adapters::memory::ensure_project_dir(&kernel.maestro_dir(), &job.workspace_root)?;
+            let dir = crate::adapters::memory::ensure_project_dir(
+                &kernel.maestro_dir(),
+                &job.workspace_root,
+            )?;
             let mut applied = 0usize;
             let mut rejected = 0usize;
             for op in ops {
@@ -334,7 +372,10 @@ async fn run_extraction(kernel: &Arc<Kernel>, job: &ExtractionJob) -> Result<(),
             }
             if applied > 0 {
                 kernel
-                    .audit_memory_extraction(job.run_id, format!("已写入 {applied} 条记忆操作（拒绝 {rejected} 条）"))
+                    .audit_memory_extraction(
+                        job.run_id,
+                        format!("已写入 {applied} 条记忆操作（拒绝 {rejected} 条）"),
+                    )
                     .await;
             }
             Ok(())
@@ -368,7 +409,11 @@ mod tests {
 
     #[test]
     fn settle_success_resets_failures_and_dequeues_pending() {
-        let mut state = ExtractionState { running: true, pending: Some(job(2)), failures: 2 };
+        let mut state = ExtractionState {
+            running: true,
+            pending: Some(job(2)),
+            failures: 2,
+        };
         let (audit, next) = settle(&mut state, Ok(()));
         assert!(audit.is_none());
         assert_eq!(state.failures, 0);
@@ -379,14 +424,22 @@ mod tests {
     #[test]
     fn settle_failure_counts_and_breaker_trips_at_limit() {
         // 前两次失败：未熔断，pending 仍出队。
-        let mut state = ExtractionState { running: true, pending: Some(job(2)), failures: 0 };
+        let mut state = ExtractionState {
+            running: true,
+            pending: Some(job(2)),
+            failures: 0,
+        };
         let (audit, next) = settle(&mut state, Err("boom".into()));
         assert_eq!(audit, Some((1, "boom".to_string())));
         assert!(next.is_some());
         assert_eq!(state.failures, 1);
 
         // 连续失败达到熔断上限：pending 清空、循环终止、running 复位。
-        let mut state = ExtractionState { running: true, pending: Some(job(3)), failures: FAILURE_BREAKER - 1 };
+        let mut state = ExtractionState {
+            running: true,
+            pending: Some(job(3)),
+            failures: FAILURE_BREAKER - 1,
+        };
         let (audit, next) = settle(&mut state, Err("boom".into()));
         assert_eq!(audit.map(|(count, _)| count), Some(FAILURE_BREAKER));
         assert!(next.is_none());
@@ -427,10 +480,19 @@ mod tests {
 
     #[test]
     fn parse_output_nothing_and_malformed() {
-        assert!(matches!(parse_extraction_output("Nothing to save."), ParsedExtraction::Nothing));
+        assert!(matches!(
+            parse_extraction_output("Nothing to save."),
+            ParsedExtraction::Nothing
+        ));
         // 无数组的唠叨按 Nothing 处理（不烧熔断额度）。
-        assert!(matches!(parse_extraction_output("我觉得没什么可记的"), ParsedExtraction::Nothing));
-        assert!(matches!(parse_extraction_output("[{broken json]"), ParsedExtraction::Malformed));
+        assert!(matches!(
+            parse_extraction_output("我觉得没什么可记的"),
+            ParsedExtraction::Nothing
+        ));
+        assert!(matches!(
+            parse_extraction_output("[{broken json]"),
+            ParsedExtraction::Malformed
+        ));
         // 空数组 = 合法但无操作。
         match parse_extraction_output("[]") {
             ParsedExtraction::Ops(ops) => assert!(ops.is_empty()),

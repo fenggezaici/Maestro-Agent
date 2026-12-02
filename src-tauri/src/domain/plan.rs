@@ -158,11 +158,7 @@ mod tests {
 
     #[test]
     fn task_plan_steps_are_bounded_and_unique() {
-        validate_plan_steps(&[
-            step("1", "read"),
-            step("2", "edit"),
-        ])
-        .unwrap();
+        validate_plan_steps(&[step("1", "read"), step("2", "edit")]).unwrap();
         assert!(validate_plan_steps(&[]).is_err());
         assert!(validate_plan_steps(&[step("", "read")]).is_err());
         assert!(validate_plan_steps(&[step("1", "  ")]).is_err());

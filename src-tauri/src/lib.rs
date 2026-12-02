@@ -34,14 +34,21 @@ fn try_merge_stream_event(into: &mut KernelEvent, next: &mut KernelEvent) -> boo
     let sequence = next.sequence;
     let merged = match (&mut into.data, &mut next.data) {
         (
-            EventData::Content { run_id: into_run, token: into_token, .. },
+            EventData::Content {
+                run_id: into_run,
+                token: into_token,
+                ..
+            },
             EventData::Content { run_id, token, .. },
         ) if *into_run == *run_id => {
             into_token.push_str(token);
             true
         }
         (
-            EventData::Reasoning { run_id: into_run, token: into_token },
+            EventData::Reasoning {
+                run_id: into_run,
+                token: into_token,
+            },
             EventData::Reasoning { run_id, token },
         ) if *into_run == *run_id => {
             into_token.push_str(token);
@@ -75,10 +82,7 @@ fn try_merge_stream_event(into: &mut KernelEvent, next: &mut KernelEvent) -> boo
 /// Drain `rx` for up to the burst window, merging adjacent same-key stream
 /// events into `out`. Event order is preserved: only adjacent same-key token
 /// events collapse into one emission.
-async fn collect_events(
-    rx: &mut mpsc::UnboundedReceiver<KernelEvent>,
-    out: &mut Vec<KernelEvent>,
-) {
+async fn collect_events(rx: &mut mpsc::UnboundedReceiver<KernelEvent>, out: &mut Vec<KernelEvent>) {
     let deadline = Instant::now() + EVENT_FLUSH_WINDOW;
     loop {
         if out.len() >= EVENT_BATCH_LIMIT {
@@ -182,6 +186,7 @@ pub fn run() {
             commands::activity::revert_run_changes,
             commands::kernel::set_mode,
             commands::kernel::cancel_agent,
+            commands::kernel::steer_run,
             commands::kernel::abort_chat,
             commands::kernel::resolve_tool_approval,
             commands::kernel::list_approval_rules,
@@ -299,13 +304,20 @@ mod tests {
     }
 
     fn content(run_id: i64, token: &str) -> EventData {
-        EventData::Content { run_id, session_id: 1, token: token.into() }
+        EventData::Content {
+            run_id,
+            session_id: 1,
+            token: token.into(),
+        }
     }
 
     #[test]
     fn adjacent_content_tokens_merge_and_keep_the_later_sequence() {
         let mut first = event(1, content(7, "Hello"));
-        assert!(try_merge_stream_event(&mut first, &mut event(2, content(7, " world"))));
+        assert!(try_merge_stream_event(
+            &mut first,
+            &mut event(2, content(7, " world"))
+        ));
         match &first.data {
             EventData::Content { token, run_id, .. } => {
                 assert_eq!(token, "Hello world");
@@ -319,10 +331,19 @@ mod tests {
     #[test]
     fn different_targets_and_kinds_do_not_merge() {
         let mut base = event(1, content(7, "a"));
-        assert!(!try_merge_stream_event(&mut base.clone(), &mut event(2, content(8, "b"))));
+        assert!(!try_merge_stream_event(
+            &mut base.clone(),
+            &mut event(2, content(8, "b"))
+        ));
         assert!(!try_merge_stream_event(
             &mut base,
-            &mut event(2, EventData::Reasoning { run_id: 7, token: "r".into() }),
+            &mut event(
+                2,
+                EventData::Reasoning {
+                    run_id: 7,
+                    token: "r".into()
+                }
+            ),
         ));
         assert!(!try_merge_stream_event(
             &mut event(

@@ -14,9 +14,14 @@ const MAX_CHARS_CEILING: usize = 32_000;
 pub async fn fetch_page(url: &str, max_chars: Option<usize>) -> Result<String, String> {
     let parsed = reqwest::Url::parse(url).map_err(|error| format!("无效 URL：{error}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!("仅支持 http/https URL，收到 {} 协议", parsed.scheme()));
+        return Err(format!(
+            "仅支持 http/https URL，收到 {} 协议",
+            parsed.scheme()
+        ));
     }
-    let ceiling = max_chars.unwrap_or(DEFAULT_MAX_CHARS).clamp(200, MAX_CHARS_CEILING);
+    let ceiling = max_chars
+        .unwrap_or(DEFAULT_MAX_CHARS)
+        .clamp(200, MAX_CHARS_CEILING);
     let client = reqwest::Client::builder()
         .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -51,7 +56,9 @@ pub async fn fetch_page(url: &str, max_chars: Option<usize>) -> Result<String, S
         || mime == "text/xml"
         || mime.is_empty();
     if !allowed {
-        return Err(format!("不支持的 content-type：{mime}（仅支持 html/文本/json/markdown/xml）"));
+        return Err(format!(
+            "不支持的 content-type：{mime}（仅支持 html/文本/json/markdown/xml）"
+        ));
     }
     // 流式收集并硬截断——大页面不能撑爆内存。
     let mut body: Vec<u8> = Vec::new();
@@ -67,7 +74,11 @@ pub async fn fetch_page(url: &str, max_chars: Option<usize>) -> Result<String, S
     }
     let truncated_bytes = body.len() >= MAX_BODY_BYTES;
     let text = String::from_utf8_lossy(&body);
-    let extracted = if is_html { html_to_text(&text) } else { text.into_owned() };
+    let extracted = if is_html {
+        html_to_text(&text)
+    } else {
+        text.into_owned()
+    };
     let mut output = extracted;
     if output.chars().count() > ceiling {
         output = output.chars().take(ceiling).collect();
@@ -104,7 +115,7 @@ fn html_to_text(html: &str) -> String {
 }
 
 fn collect_text(element: scraper::ElementRef<'_>, out: &mut String) {
-        for child in element.children() {
+    for child in element.children() {
         match child.value() {
             scraper::node::Node::Text(text) => {
                 out.push_str(text.text.as_ref());
@@ -112,15 +123,49 @@ fn collect_text(element: scraper::ElementRef<'_>, out: &mut String) {
             }
             scraper::node::Node::Element(element_node) => {
                 let tag = element_node.name();
-                if matches!(tag, "script" | "style" | "head" | "noscript" | "template" | "svg") {
+                if matches!(
+                    tag,
+                    "script" | "style" | "head" | "noscript" | "template" | "svg"
+                ) {
                     continue;
                 }
                 if let Some(element_ref) = scraper::ElementRef::wrap(child) {
-                    if matches!(tag, "p" | "div" | "br" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "section" | "article" | "blockquote" | "pre") {
+                    if matches!(
+                        tag,
+                        "p" | "div"
+                            | "br"
+                            | "li"
+                            | "tr"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "section"
+                            | "article"
+                            | "blockquote"
+                            | "pre"
+                    ) {
                         out.push('\n');
                     }
                     collect_text(element_ref, out);
-                    if matches!(tag, "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "section" | "article" | "blockquote" | "pre") {
+                    if matches!(
+                        tag,
+                        "p" | "div"
+                            | "li"
+                            | "tr"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "section"
+                            | "article"
+                            | "blockquote"
+                            | "pre"
+                    ) {
                         out.push('\n');
                     }
                 }
@@ -149,7 +194,6 @@ fn collapse_whitespace(input: &str) -> String {
     out
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,7 +212,10 @@ mod tests {
 
     #[test]
     fn non_http_schemes_are_rejected() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         for url in ["file:///etc/passwd", "ftp://host/x", "javascript:alert(1)"] {
             let error = runtime.block_on(fetch_page(url, None)).unwrap_err();
             assert!(error.contains("http"), "{url}: {error}");
@@ -177,7 +224,10 @@ mod tests {
 
     #[test]
     fn invalid_urls_error_instead_of_panicking() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         assert!(runtime.block_on(fetch_page("not a url", None)).is_err());
     }
 }

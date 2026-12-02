@@ -47,7 +47,10 @@ pub fn error_message(error: &OutlineError) -> String {
 
 impl OutlineClient {
     pub fn new(base_url: String, token: String) -> Result<Self, String> {
-        if token.trim().is_empty() || token.chars().count() > 1024 || token.chars().any(char::is_control) {
+        if token.trim().is_empty()
+            || token.chars().count() > 1024
+            || token.chars().any(char::is_control)
+        {
             return Err("Outline API Key 格式无效".to_string());
         }
         if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
@@ -64,12 +67,19 @@ impl OutlineClient {
         })
     }
 
-    async fn post<T: for<'de> Deserialize<'de>>(&self, method: &str, body: serde_json::Value) -> Result<T, OutlineError> {
+    async fn post<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        body: serde_json::Value,
+    ) -> Result<T, OutlineError> {
         let url = format!("{}/api/{method}", self.base_url);
         let response = self
             .client
             .post(url)
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", self.token),
+            )
             .header(reqwest::header::ACCEPT, "application/json")
             .json(&body)
             .send()
@@ -88,9 +98,16 @@ impl OutlineClient {
             .await
             .map_err(|_| OutlineError::new(OutlineFailureKind::Network, "读取 Outline 响应失败"))?;
         if !status.is_success() {
-            let detail = text.replace(&self.token, "[redacted]").chars().take(240).collect::<String>();
+            let detail = text
+                .replace(&self.token, "[redacted]")
+                .chars()
+                .take(240)
+                .collect::<String>();
             let (kind, prefix) = match status.as_u16() {
-                401 | 403 => (OutlineFailureKind::Unauthorized, "Outline 凭据无效或权限不足"),
+                401 | 403 => (
+                    OutlineFailureKind::Unauthorized,
+                    "Outline 凭据无效或权限不足",
+                ),
                 404 => (OutlineFailureKind::NotFound, "Outline 资源不存在或无权访问"),
                 429 => (OutlineFailureKind::RateLimited, "Outline 请求过于频繁"),
                 _ => (OutlineFailureKind::Api, "Outline API 请求失败"),
@@ -100,11 +117,16 @@ impl OutlineClient {
                 format!(
                     "{prefix}（HTTP {}）{}",
                     status.as_u16(),
-                    if detail.is_empty() { String::new() } else { format!("：{detail}") }
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{detail}")
+                    }
                 ),
             ));
         }
-        serde_json::from_str(&text).map_err(|_| OutlineError::new(OutlineFailureKind::Api, "Outline 返回了无法解析的数据"))
+        serde_json::from_str(&text)
+            .map_err(|_| OutlineError::new(OutlineFailureKind::Api, "Outline 返回了无法解析的数据"))
     }
 
     /// Credential validation: `auth.info` is the lightest authenticated method.
@@ -118,7 +140,10 @@ impl OutlineClient {
         let mut offset = 0usize;
         loop {
             let page: RpcPage<RpcCollection> = self
-                .post("collections.list", serde_json::json!({ "offset": offset, "limit": 25 }))
+                .post(
+                    "collections.list",
+                    serde_json::json!({ "offset": offset, "limit": 25 }),
+                )
                 .await?;
             let count = page.data.len();
             for collection in page.data {
@@ -142,15 +167,29 @@ impl OutlineClient {
     /// Collection snapshot: the document tree is flattened depth-first into a
     /// parent-linked list. Bodies are not included — they are fetched lazily
     /// per document because a full wiki can be arbitrarily large.
-    pub async fn collection_snapshot(&self, collection_id: &str) -> Result<OutlineCollectionSnapshot, OutlineError> {
+    pub async fn collection_snapshot(
+        &self,
+        collection_id: &str,
+    ) -> Result<OutlineCollectionSnapshot, OutlineError> {
         if collection_id.is_empty() || collection_id.chars().count() > 100 {
-            return Err(OutlineError::new(OutlineFailureKind::Api, "Outline 集合 ID 无效"));
+            return Err(OutlineError::new(
+                OutlineFailureKind::Api,
+                "Outline 集合 ID 无效",
+            ));
         }
         let response: RpcData<Vec<RpcTreeDocument>> = self
-            .post("collections.documents", serde_json::json!({ "id": collection_id }))
+            .post(
+                "collections.documents",
+                serde_json::json!({ "id": collection_id }),
+            )
             .await?;
         let mut documents = Vec::new();
-        let mut stack: Vec<(Option<String>, RpcTreeDocument)> = response.data.into_iter().rev().map(|node| (None, node)).collect();
+        let mut stack: Vec<(Option<String>, RpcTreeDocument)> = response
+            .data
+            .into_iter()
+            .rev()
+            .map(|node| (None, node))
+            .collect();
         while let Some((parent_id, node)) = stack.pop() {
             let id_valid = !node.id.is_empty() && node.id.chars().count() <= 100;
             if !id_valid {
@@ -187,7 +226,10 @@ impl OutlineClient {
     /// Lazy document body fetch for the reader view.
     pub async fn document(&self, document_id: &str) -> Result<OutlineDocument, OutlineError> {
         if document_id.is_empty() || document_id.chars().count() > 100 {
-            return Err(OutlineError::new(OutlineFailureKind::Api, "Outline 文档 ID 无效"));
+            return Err(OutlineError::new(
+                OutlineFailureKind::Api,
+                "Outline 文档 ID 无效",
+            ));
         }
         let response: RpcData<RpcDocument> = self
             .post("documents.info", serde_json::json!({ "id": document_id }))

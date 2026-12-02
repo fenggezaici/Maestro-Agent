@@ -89,7 +89,9 @@ pub fn validate_messages(messages: &[ChatMessage]) -> AppResult<(String, Vec<Str
             .sum::<usize>()
             > 25_165_824
     {
-        return Err("聊天消息为空、过大、包含不支持的 role（仅 user/assistant），或图片超限".into());
+        return Err(
+            "聊天消息为空、过大、包含不支持的 role（仅 user/assistant），或图片超限".into(),
+        );
     }
     let last = messages.last().ok_or("缺少用户消息")?;
     if last.role != "user" || last.content.trim().is_empty() || last.content.trim().len() > 8192 {
@@ -97,5 +99,8 @@ pub fn validate_messages(messages: &[ChatMessage]) -> AppResult<(String, Vec<Str
     }
     // 图片随用户轮次上行：此前校验后只返回文本，附件在交接处被静默丢弃——
     // 视觉门控放行的 dataURL 必须真正抵达 wire 层才有意义。
-    Ok((last.content.trim().to_string(), last.images.clone().unwrap_or_default()))
+    Ok((
+        last.content.trim().to_string(),
+        last.images.clone().unwrap_or_default(),
+    ))
 }

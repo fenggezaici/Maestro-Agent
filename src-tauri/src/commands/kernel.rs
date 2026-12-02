@@ -3,9 +3,15 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::{
-    adapters::{fs::workspace::WorkspaceService, llm::{ChatConfig, Provider}},
+    adapters::{
+        fs::workspace::WorkspaceService,
+        llm::{ChatConfig, Provider},
+    },
     commands::require_main,
-    domain::{AppResult, ApprovalDecision, ApprovalRule, ChatMessage, CommandScope, Mode, QuestionAnswer, RunView, Snapshot, SubagentView},
+    domain::{
+        AppResult, ApprovalDecision, ApprovalRule, ChatMessage, CommandScope, Mode, QuestionAnswer,
+        RunView, Snapshot, SubagentView,
+    },
     services::kernel::Kernel,
 };
 
@@ -57,7 +63,11 @@ pub async fn stream_chat(
     // The key is resolved from the OS-protected store, never from the request.
     let api_key = kernel
         .credentials()
-        .get(credential_provider.as_deref().unwrap_or_else(|| provider.name()))?
+        .get(
+            credential_provider
+                .as_deref()
+                .unwrap_or_else(|| provider.name()),
+        )?
         .unwrap_or_default();
     let config = ChatConfig {
         api_key,
@@ -74,10 +84,11 @@ pub async fn stream_chat(
         // 设置页「工作区记忆」开关随 run 下发；缺省按关闭处理（不注入不抽取）。
         memory_enabled: memory_enabled.unwrap_or(false),
     };
+    kernel.set_workspace_root(workspace.current_root()).await;
     kernel
-        .set_workspace_root(workspace.current_root())
-        .await;
-    kernel.inner().start_chat(session_id, messages, config).await
+        .inner()
+        .start_chat(session_id, messages, config)
+        .await
 }
 
 /// Whether the live workspace carries untrusted `.maestro/` assets — the
@@ -116,6 +127,19 @@ pub async fn cancel_agent(
     kernel.cancel(run_id).await
 }
 
+/// 运行中插话：run 活动期提交即时指令，agent 循环下一轮以【用户插话】
+/// 接收。仅活动 run 可插话；已结束/收尾中的运行报错而非静默丢弃。
+#[tauri::command]
+pub async fn steer_run(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    run_id: i64,
+    text: String,
+) -> AppResult<()> {
+    require_main(&window)?;
+    kernel.steer_run(run_id, &text).await
+}
+
 /// Hard-stop an in-flight run: cancels the watch channel so the provider's
 /// SSE loop and the event relay both break immediately.
 #[tauri::command]
@@ -142,7 +166,12 @@ pub async fn resolve_tool_approval(
 ) -> AppResult<()> {
     require_main(&window)?;
     kernel
-        .resolve_approval(run_id, decision, command_scope.unwrap_or_default(), feedback)
+        .resolve_approval(
+            run_id,
+            decision,
+            command_scope.unwrap_or_default(),
+            feedback,
+        )
         .await
 }
 
@@ -170,7 +199,14 @@ pub async fn revoke_approval_rule(
 ) -> AppResult<bool> {
     require_main(&window)?;
     kernel
-        .revoke_approval_rule(run_id, &ApprovalRule { tool, pattern, prefix })
+        .revoke_approval_rule(
+            run_id,
+            &ApprovalRule {
+                tool,
+                pattern,
+                prefix,
+            },
+        )
         .await
 }
 
@@ -213,7 +249,9 @@ pub async fn answer_user_question(
     answers: Vec<QuestionAnswer>,
 ) -> AppResult<()> {
     require_main(&window)?;
-    kernel.answer_user_question(run_id, &request_id, answers).await
+    kernel
+        .answer_user_question(run_id, &request_id, answers)
+        .await
 }
 
 #[tauri::command]
@@ -231,7 +269,11 @@ pub async fn compact_session(
     let provider = provider.unwrap_or_default();
     let api_key = kernel
         .credentials()
-        .get(credential_provider.as_deref().unwrap_or_else(|| provider.name()))?
+        .get(
+            credential_provider
+                .as_deref()
+                .unwrap_or_else(|| provider.name()),
+        )?
         .unwrap_or_default();
     let config = ChatConfig {
         api_key,

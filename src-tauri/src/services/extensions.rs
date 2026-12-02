@@ -42,7 +42,8 @@ impl ExtensionManager {
     pub async fn tool_specs(&self) -> Vec<ToolSpec> {
         let mut tools = vec![ToolSpec {
             name: "load_skill".into(),
-            description: "加载指定名称的技能(SKILL.md)完整指令内容。当任务匹配某个已安装技能时调用。".into(),
+            description:
+                "加载指定名称的技能(SKILL.md)完整指令内容。当任务匹配某个已安装技能时调用。".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {

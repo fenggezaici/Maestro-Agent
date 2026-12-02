@@ -40,7 +40,10 @@ pub fn metadata(bytes: &[u8]) -> Result<String, String> {
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "无法识别图像格式".to_string())?;
-    let format = reader.format().map(|f| format!("{f:?}")).unwrap_or_else(|| "未知".into());
+    let format = reader
+        .format()
+        .map(|f| format!("{f:?}"))
+        .unwrap_or_else(|| "未知".into());
     let (width, height) = reader
         .into_dimensions()
         .map_err(|error| format!("无法读取图像尺寸：{error}"))?;
@@ -61,7 +64,9 @@ pub fn process(bytes: &[u8]) -> Result<ProcessedImage, String> {
         .with_guessed_format()
         .map_err(|_| "无法识别图像格式（magic bytes 与已知类型不匹配）".to_string())?;
     // load 走 ImageReader 默认资源限制——解压炸弹在解码边界被拒。
-    let decoded = reader.decode().map_err(|error| format!("图像解码失败：{error}"))?;
+    let decoded = reader
+        .decode()
+        .map_err(|error| format!("图像解码失败：{error}"))?;
     let (mut width, mut height) = (decoded.width(), decoded.height());
     let has_alpha = decoded.color().has_alpha();
     let scaled: DynamicImage = if width.max(height) > IMAGE_MAX_EDGE {
@@ -112,10 +117,12 @@ mod tests {
         let mut buf = Vec::new();
         if alpha {
             let img = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 128]));
-            img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
+            img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
         } else {
             let img = image::RgbImage::from_pixel(width, height, image::Rgb([200, 100, 50]));
-            img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
+            img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
         }
         buf
     }

@@ -380,8 +380,8 @@ pub struct GraphDecision {
 // ---- 校验 ---------------------------------------------------------------------
 
 pub fn parse_graph(json: &str) -> AppResult<ArchitectureGraph> {
-    let graph: ArchitectureGraph = serde_json::from_str(json)
-        .map_err(|error| format!("规则 JSON 无法解析：{error}"))?;
+    let graph: ArchitectureGraph =
+        serde_json::from_str(json).map_err(|error| format!("规则 JSON 无法解析：{error}"))?;
     validate_graph(&graph)?;
     Ok(graph)
 }
@@ -492,12 +492,18 @@ pub fn validate_graph(graph: &ArchitectureGraph) -> AppResult<()> {
             }
             NodeKind::Requirement | NodeKind::Restriction => {
                 if !matches!(handle, None | Some("pass") | Some("fail")) {
-                    return Err(format!("条件节点出边只能使用 pass/fail Handle（边 {}）", edge.id));
+                    return Err(format!(
+                        "条件节点出边只能使用 pass/fail Handle（边 {}）",
+                        edge.id
+                    ));
                 }
             }
             NodeKind::Extension => {
                 if !matches!(handle, None | Some("pass") | Some("fail")) {
-                    return Err(format!("扩展节点出边只能使用 pass/fail Handle（边 {}）", edge.id));
+                    return Err(format!(
+                        "扩展节点出边只能使用 pass/fail Handle（边 {}）",
+                        edge.id
+                    ));
                 }
                 if optional_extension && matches!(handle, Some("fail")) {
                     return Err(format!("可选扩展节点 {} 不允许 fail 出边", source.id));
@@ -520,7 +526,10 @@ fn has_cycle(nodes: &[GraphNode], edges: &[GraphEdge]) -> bool {
     let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in edges {
         *indegree.entry(edge.target.as_str()).or_default() += 1;
-        outgoing.entry(edge.source.as_str()).or_default().push(edge.target.as_str());
+        outgoing
+            .entry(edge.source.as_str())
+            .or_default()
+            .push(edge.target.as_str());
     }
     let mut queue: Vec<&str> = indegree
         .iter()
@@ -551,12 +560,20 @@ fn validate_squads(graph: &ArchitectureGraph) -> AppResult<()> {
         if NodeKind::parse(&node.node_type) != Some(NodeKind::Squad) {
             continue;
         }
-        let name = node.data.squad.as_deref().map(str::trim).unwrap_or_default();
+        let name = node
+            .data
+            .squad
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
         if !squad_node_names.insert(name.to_string()) {
             return Err(format!("Squad 节点重名：{name}"));
         }
         if !graph.squads.contains_key(name) {
-            return Err(format!("Squad 节点 {} 引用的军团 {name} 不存在于 squads", node.id));
+            return Err(format!(
+                "Squad 节点 {} 引用的军团 {name} 不存在于 squads",
+                node.id
+            ));
         }
     }
     for (name, squad) in &graph.squads {
@@ -586,7 +603,10 @@ fn validate_squad(name: &str, squad: &SquadGraph) -> AppResult<()> {
         let kind = NodeKind::parse(&node.node_type)
             .ok_or_else(|| format!("军团 {name} 存在未知节点类型：{}", node.node_type))?;
         if !matches!(kind, NodeKind::Subagent | NodeKind::Extension) {
-            return Err(format!("军团 {name} 只允许 子智能体/扩展 节点（{} 非法）", node.node_type));
+            return Err(format!(
+                "军团 {name} 只允许 子智能体/扩展 节点（{} 非法）",
+                node.node_type
+            ));
         }
         if kind == NodeKind::Subagent {
             members += 1;
@@ -619,22 +639,45 @@ fn validate_squad(name: &str, squad: &SquadGraph) -> AppResult<()> {
         let source_kind = NodeKind::parse(&source.node_type).unwrap();
         let target_kind = NodeKind::parse(&target.node_type).unwrap();
         if target_kind != NodeKind::Subagent {
-            return Err(format!("军团 {name} 内扩展/成员只能指向子智能体成员（边 {}）", edge.id));
+            return Err(format!(
+                "军团 {name} 内扩展/成员只能指向子智能体成员（边 {}）",
+                edge.id
+            ));
         }
-        if edge.target_handle.as_deref().is_some_and(|handle| handle != "in") {
-            return Err(format!("军团 {name} 边 {} 的 targetHandle 只能为 in", edge.id));
+        if edge
+            .target_handle
+            .as_deref()
+            .is_some_and(|handle| handle != "in")
+        {
+            return Err(format!(
+                "军团 {name} 边 {} 的 targetHandle 只能为 in",
+                edge.id
+            ));
         }
         match source_kind {
             NodeKind::Extension => {
-                if edge.source_handle.as_deref().is_some_and(|handle| handle != "pass") {
-                    return Err(format!("军团 {name} 内扩展 → 成员只能使用 pass 出口（边 {}）", edge.id));
+                if edge
+                    .source_handle
+                    .as_deref()
+                    .is_some_and(|handle| handle != "pass")
+                {
+                    return Err(format!(
+                        "军团 {name} 内扩展 → 成员只能使用 pass 出口（边 {}）",
+                        edge.id
+                    ));
                 }
             }
             NodeKind::Subagent => {
                 if edge.source_handle.as_deref() != Some("dispatch") {
-                    return Err(format!("军团 {name} 内成员的调度出边必须使用 dispatch 出口（边 {}）", edge.id));
+                    return Err(format!(
+                        "军团 {name} 内成员的调度出边必须使用 dispatch 出口（边 {}）",
+                        edge.id
+                    ));
                 }
-                if coordinator.replace(source.id.as_str()).is_some_and(|prev| prev != source.id) {
+                if coordinator
+                    .replace(source.id.as_str())
+                    .is_some_and(|prev| prev != source.id)
+                {
                     return Err(format!("军团 {name} 至多允许一个指挥（dispatch 出边源）"));
                 }
                 dispatch_targets.insert(target.id.as_str());
@@ -672,7 +715,10 @@ fn validate_node_data(kind: NodeKind, node: &GraphNode, effective_after: bool) -
             return Err(format!("{} 的 scope=each 仅对前置要求/扩展有效", node.id));
         }
         if effective_after {
-            return Err(format!("{} 是事后关卡，scope=each 无意义（欠账天然按触发欠账）", node.id));
+            return Err(format!(
+                "{} 是事后关卡，scope=each 无意义（欠账天然按触发欠账）",
+                node.id
+            ));
         }
     }
     match kind {
@@ -682,21 +728,39 @@ fn validate_node_data(kind: NodeKind, node: &GraphNode, effective_after: bool) -
             }
         }
         NodeKind::Requirement => {
-            if data.tool_name.is_none() && data.target_file.is_none() && data.update_plan != Some(true) {
-                return Err(format!("Requirement {} 需要 toolName、targetFile 或 updatePlan", node.id));
+            if data.tool_name.is_none()
+                && data.target_file.is_none()
+                && data.update_plan != Some(true)
+            {
+                return Err(format!(
+                    "Requirement {} 需要 toolName、targetFile 或 updatePlan",
+                    node.id
+                ));
             }
             if data.mode.is_some() && !effective_after {
-                return Err(format!("Requirement {} 的 mode 仅在事后关卡上有效", node.id));
+                return Err(format!(
+                    "Requirement {} 的 mode 仅在事后关卡上有效",
+                    node.id
+                ));
             }
         }
         NodeKind::Restriction => {
-            if data.deny_rule.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if data
+                .deny_rule
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
                 return Err(format!("Restriction {} 需要非空 denyRule", node.id));
             }
         }
         NodeKind::Action => {
             if data.result.is_none() {
-                return Err(format!("Action {} 缺少 result（block/warn/remind）", node.id));
+                return Err(format!(
+                    "Action {} 缺少 result（block/warn/remind）",
+                    node.id
+                ));
             }
         }
         NodeKind::Subagent => {
@@ -708,9 +772,14 @@ fn validate_node_data(kind: NodeKind, node: &GraphNode, effective_after: bool) -
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| format!("Subagent {} 缺少 agent 类型名", node.id))?;
             if name.chars().count() > 64
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             {
-                return Err(format!("Subagent {} 的 agent 名必须为字母/数字/-/_", node.id));
+                return Err(format!(
+                    "Subagent {} 的 agent 名必须为字母/数字/-/_",
+                    node.id
+                ));
             }
         }
         NodeKind::Squad => {
@@ -721,7 +790,9 @@ fn validate_node_data(kind: NodeKind, node: &GraphNode, effective_after: bool) -
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| format!("Squad {} 缺少 squad 军团名", node.id))?;
             if name.chars().count() > 64
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             {
                 return Err(format!("Squad {} 的军团名必须为字母/数字/-/_", node.id));
             }
@@ -731,10 +802,7 @@ fn validate_node_data(kind: NodeKind, node: &GraphNode, effective_after: bool) -
                 .extension
                 .as_ref()
                 .ok_or_else(|| format!("Extension {} 缺少 extension 配置", node.id))?;
-            for (value, what) in [
-                (&ext.name, "name"),
-                (&ext.target, "target"),
-            ] {
+            for (value, what) in [(&ext.name, "name"), (&ext.target, "target")] {
                 let text = value
                     .as_deref()
                     .map(str::trim)
@@ -745,13 +813,19 @@ fn validate_node_data(kind: NodeKind, node: &GraphNode, effective_after: bool) -
                 }
             }
             if ext.kind.is_none() {
-                return Err(format!("Extension {} 缺少 kind（skill/mcp/plugin）", node.id));
+                return Err(format!(
+                    "Extension {} 缺少 kind（skill/mcp/plugin）",
+                    node.id
+                ));
             }
             if ext.kind == Some(ExtensionKind::Skill) && ext.tool.is_some() {
                 return Err(format!("Extension {}（skill）不允许 tool 字段", node.id));
             }
             if ext.params.len() > MAX_PARAMS {
-                return Err(format!("Extension {} 的 params 超过 {MAX_PARAMS} 项", node.id));
+                return Err(format!(
+                    "Extension {} 的 params 超过 {MAX_PARAMS} 项",
+                    node.id
+                ));
             }
             if ext.mode.is_some() && !effective_after {
                 return Err(format!("Extension {} 的 mode 仅在事后关卡上有效", node.id));
@@ -772,7 +846,15 @@ fn validate_node_data(kind: NodeKind, node: &GraphNode, effective_after: bool) -
 // ---- 求值 ---------------------------------------------------------------------
 
 const WRITE_TOOLS: &[&str] = &["write_file", "apply_patch"];
-const READ_TOOLS: &[&str] = &["read_file", "list_dir", "glob_files", "grep_files", "repo_map", "read_session", "task_output"];
+const READ_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "glob_files",
+    "grep_files",
+    "repo_map",
+    "read_session",
+    "task_output",
+];
 const PATH_READ_TOOLS: &[&str] = &["read_file", "list_dir"];
 const COMMAND_TOOLS: &[&str] = &["run_command", "task_stop"];
 const PLAN_TOOLS: &[&str] = &["update_plan", "ask_user"];
@@ -780,8 +862,16 @@ const NETWORK_TOOLS: &[&str] = &["web_fetch", "web_search"];
 /// 验收欠账期间的无害放行集：查看/规划/提问/加载技能都不构成实质动作，
 /// 不满足验收也不拦截（满足验收的调用另有 satisfies 判定放行）。
 const POST_EXEMPT: &[&str] = &[
-    "read_file", "list_dir", "glob_files", "grep_files", "repo_map", "read_session", "task_output",
-    "update_plan", "ask_user", "load_skill",
+    "read_file",
+    "list_dir",
+    "glob_files",
+    "grep_files",
+    "repo_map",
+    "read_session",
+    "task_output",
+    "update_plan",
+    "ask_user",
+    "load_skill",
 ];
 
 /// 规范化路径：`\`→`/`、去 `./` 前缀与结尾 `/`。
@@ -829,21 +919,31 @@ fn scope_hits(scope: SatisfyScope, entry: &HistoryEntry, run_id: i64) -> bool {
 }
 
 fn trigger_matches(data: &GraphNodeData, call: &PendingCall, user_message: &str) -> bool {
-    let dir = data.target_dir.as_deref().map(normalize_rel).unwrap_or_default();
+    let dir = data
+        .target_dir
+        .as_deref()
+        .map(normalize_rel)
+        .unwrap_or_default();
     match data.action.unwrap_or(TriggerAction::Modify) {
-        TriggerAction::Modify => WRITE_TOOLS.contains(&call.tool.as_str()) && path_matches(&dir, &call.target),
+        TriggerAction::Modify => {
+            WRITE_TOOLS.contains(&call.tool.as_str()) && path_matches(&dir, &call.target)
+        }
         TriggerAction::Read => {
             if !READ_TOOLS.contains(&call.tool.as_str()) {
                 return false;
             }
             // 只有带路径参数的读工具可以做目录约束；glob/grep 等只匹配空目录条件。
-            dir.is_empty() || (PATH_READ_TOOLS.contains(&call.tool.as_str()) && path_matches(&dir, &call.target))
+            dir.is_empty()
+                || (PATH_READ_TOOLS.contains(&call.tool.as_str())
+                    && path_matches(&dir, &call.target))
         }
         TriggerAction::Command => {
-            COMMAND_TOOLS.contains(&call.tool.as_str()) && (dir.is_empty() || call.target.contains(&dir))
+            COMMAND_TOOLS.contains(&call.tool.as_str())
+                && (dir.is_empty() || call.target.contains(&dir))
         }
         TriggerAction::Network => {
-            NETWORK_TOOLS.contains(&call.tool.as_str()) && (dir.is_empty() || call.target.contains(&dir))
+            NETWORK_TOOLS.contains(&call.tool.as_str())
+                && (dir.is_empty() || call.target.contains(&dir))
         }
         TriggerAction::Plan => PLAN_TOOLS.contains(&call.tool.as_str()),
         TriggerAction::Any => {
@@ -907,7 +1007,12 @@ struct Eval<'a> {
 /// （用户把验收 Skill 挂在事后关卡下的直觉语义）。显式 timing=before 可钉住为事前；
 /// Restriction 不传播（不是时机载体）。
 pub fn effective_after_set(graph: &ArchitectureGraph) -> HashSet<String> {
-    let is_gate = |node: &GraphNode| matches!(NodeKind::parse(&node.node_type), Some(NodeKind::Requirement | NodeKind::Extension));
+    let is_gate = |node: &GraphNode| {
+        matches!(
+            NodeKind::parse(&node.node_type),
+            Some(NodeKind::Requirement | NodeKind::Extension)
+        )
+    };
     let raw_timing = |node: &GraphNode| -> Option<GateTiming> {
         if NodeKind::parse(&node.node_type) == Some(NodeKind::Extension) {
             node.data.extension.as_ref().and_then(|ext| ext.timing)
@@ -991,7 +1096,10 @@ impl<'a> Eval<'a> {
         match node_scope(node) {
             SatisfyScope::Session => (0, false),
             SatisfyScope::Run => (0, true),
-            SatisfyScope::Each => (self.last_trigger_hit(node).map(|i| i + 1).unwrap_or(0), false),
+            SatisfyScope::Each => (
+                self.last_trigger_hit(node).map(|i| i + 1).unwrap_or(0),
+                false,
+            ),
         }
     }
 
@@ -999,16 +1107,29 @@ impl<'a> Eval<'a> {
     fn last_trigger_hit(&self, node: &GraphNode) -> Option<usize> {
         let ancestors = self.triggers.get(node.id.as_str())?;
         self.history.iter().rposition(|entry| {
-            let call = PendingCall { tool: entry.tool.clone(), target: entry.target.clone(), content: None };
-            ancestors.iter().any(|data| trigger_matches(data, &call, self.user_message))
+            let call = PendingCall {
+                tool: entry.tool.clone(),
+                target: entry.target.clone(),
+                content: None,
+            };
+            ancestors
+                .iter()
+                .any(|data| trigger_matches(data, &call, self.user_message))
         })
     }
 
-    fn history_has(&self, window: (usize, bool), tool_match: impl Fn(&str) -> bool, target_match: impl Fn(&str) -> bool) -> bool {
-        self.history
-            .iter()
-            .enumerate()
-            .any(|(index, entry)| index >= window.0 && (!window.1 || entry.run_id == self.run_id) && tool_match(&entry.tool) && target_match(&entry.target))
+    fn history_has(
+        &self,
+        window: (usize, bool),
+        tool_match: impl Fn(&str) -> bool,
+        target_match: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.history.iter().enumerate().any(|(index, entry)| {
+            index >= window.0
+                && (!window.1 || entry.run_id == self.run_id)
+                && tool_match(&entry.tool)
+                && target_match(&entry.target)
+        })
     }
 
     fn requirement_met(&self, node: &GraphNode) -> bool {
@@ -1029,7 +1150,11 @@ impl<'a> Eval<'a> {
                 }
             }
             (Some(tool), None) => self.history_has(window, |t| t == tool, |_| true),
-            (None, Some(file)) => self.history_has(window, |t| t == "read_file", |target| path_matches(file, target)),
+            (None, Some(file)) => self.history_has(
+                window,
+                |t| t == "read_file",
+                |target| path_matches(file, target),
+            ),
             (None, None) => false,
         }
     }
@@ -1045,7 +1170,11 @@ impl<'a> Eval<'a> {
                 None => ExtState::Missing(format!("插件 {target} 未安装或已失效")),
                 Some(resolved) => match resolved.kind {
                     ExtensionKind::Skill => self.skill_state(&resolved.target, window),
-                    ExtensionKind::Mcp => self.mcp_state(&resolved.target, resolved.tool.as_deref().or(ext.tool.as_deref()), window),
+                    ExtensionKind::Mcp => self.mcp_state(
+                        &resolved.target,
+                        resolved.tool.as_deref().or(ext.tool.as_deref()),
+                        window,
+                    ),
                     ExtensionKind::Plugin => ExtState::Missing(format!("插件 {target} 目标非法")),
                 },
             },
@@ -1072,7 +1201,9 @@ impl<'a> Eval<'a> {
         }
         let prefix = format!("mcp__{server}__");
         let used = match tool {
-            Some(tool) => self.history_has(window, |name| name == format!("{prefix}{tool}"), |_| true),
+            Some(tool) => {
+                self.history_has(window, |name| name == format!("{prefix}{tool}"), |_| true)
+            }
             None => self.history_has(window, |name| name.starts_with(&prefix), |_| true),
         };
         if used {
@@ -1101,7 +1232,9 @@ impl<'a> Eval<'a> {
                             }
                     }
                     (Some(tool), None) => call.tool == tool,
-                    (None, Some(file)) => call.tool == "read_file" && path_matches(file, &call.target),
+                    (None, Some(file)) => {
+                        call.tool == "read_file" && path_matches(file, &call.target)
+                    }
                     (None, None) => false,
                 }
             }
@@ -1248,14 +1381,20 @@ impl<'a> Eval<'a> {
     fn check(&self, node: &GraphNode) -> (bool, TraceStatus, String) {
         let data = &node.data;
         match NodeKind::parse(&node.node_type).unwrap() {
-            NodeKind::Requirement | NodeKind::Extension if self.after.contains(node.id.as_str()) => {
+            NodeKind::Requirement | NodeKind::Extension
+                if self.after.contains(node.id.as_str()) =>
+            {
                 self.check_postcondition(node)
             }
             NodeKind::Requirement => {
                 let met = self.requirement_met(node);
                 (
                     met,
-                    if met { TraceStatus::Passed } else { TraceStatus::Failed },
+                    if met {
+                        TraceStatus::Passed
+                    } else {
+                        TraceStatus::Failed
+                    },
                     format!("必须先满足前置要求：{}", describe_requirement(data)),
                 )
             }
@@ -1268,7 +1407,11 @@ impl<'a> Eval<'a> {
                     .is_some_and(|content| deny_hit(rule, content));
                 (
                     !violated,
-                    if violated { TraceStatus::Failed } else { TraceStatus::Passed },
+                    if violated {
+                        TraceStatus::Failed
+                    } else {
+                        TraceStatus::Passed
+                    },
                     format!("违反架构限制：禁止 {rule}"),
                 )
             }
@@ -1305,7 +1448,10 @@ impl<'a> Eval<'a> {
         let mut trace = Vec::new();
         let result = match kind {
             NodeKind::Trigger => {
-                trace.push(TraceStep { node_id: id.into(), status: TraceStatus::Matched });
+                trace.push(TraceStep {
+                    node_id: id.into(),
+                    status: TraceStatus::Matched,
+                });
                 self.walk_children(id, "out", trace)
             }
             NodeKind::Action => {
@@ -1320,10 +1466,16 @@ impl<'a> Eval<'a> {
                     .map(str::to_string);
                 if result == ActionResult::Remind {
                     // 放行+附言：非阻断消息仅出自此分支（evaluate 据此归入 reminder）。
-                    trace.push(TraceStep { node_id: id.into(), status: TraceStatus::Reminded });
+                    trace.push(TraceStep {
+                        node_id: id.into(),
+                        status: TraceStatus::Reminded,
+                    });
                     return (false, false, message, trace);
                 }
-                trace.push(TraceStep { node_id: id.into(), status: TraceStatus::Blocked });
+                trace.push(TraceStep {
+                    node_id: id.into(),
+                    status: TraceStatus::Blocked,
+                });
                 let warn = result == ActionResult::Warn;
                 (true, warn, message, trace)
             }
@@ -1344,10 +1496,16 @@ impl<'a> Eval<'a> {
                         ) || (self.call.tool == "spawn_subagent"
                             && path_matches(&name, &self.call.target));
                         if spawned {
-                            trace.push(TraceStep { node_id: id.into(), status: TraceStatus::Passed });
+                            trace.push(TraceStep {
+                                node_id: id.into(),
+                                status: TraceStatus::Passed,
+                            });
                             (false, false, None, trace)
                         } else {
-                            trace.push(TraceStep { node_id: id.into(), status: TraceStatus::Failed });
+                            trace.push(TraceStep {
+                                node_id: id.into(),
+                                status: TraceStatus::Failed,
+                            });
                             let message = node
                                 .data
                                 .message
@@ -1355,7 +1513,9 @@ impl<'a> Eval<'a> {
                                 .map(str::trim)
                                 .filter(|text| !text.is_empty())
                                 .map(str::to_string)
-                                .unwrap_or_else(|| format!("先派发{label} {name} 完成调研，再继续当前操作"));
+                                .unwrap_or_else(|| {
+                                    format!("先派发{label} {name} 完成调研，再继续当前操作")
+                                });
                             (true, false, Some(message), trace)
                         }
                     }
@@ -1363,7 +1523,10 @@ impl<'a> Eval<'a> {
             }
             NodeKind::Requirement | NodeKind::Restriction | NodeKind::Extension => {
                 let (passed, status, default_message) = self.check(node);
-                trace.push(TraceStep { node_id: id.into(), status });
+                trace.push(TraceStep {
+                    node_id: id.into(),
+                    status,
+                });
                 if passed {
                     let children = self.children(id, "pass");
                     if children.is_empty() {
@@ -1387,7 +1550,12 @@ impl<'a> Eval<'a> {
 
     /// 访问某个 Handle 下的全部子节点（AND 语义：任一分支拦截即整体拦截，
     /// trace 合并所有已评估路径）。非阻断消息（Remind 动作）一并向上传递。
-    fn walk_children(&mut self, id: &str, handle: &str, mut trace: Vec<TraceStep>) -> (bool, bool, Option<String>, Vec<TraceStep>) {
+    fn walk_children(
+        &mut self,
+        id: &str,
+        handle: &str,
+        mut trace: Vec<TraceStep>,
+    ) -> (bool, bool, Option<String>, Vec<TraceStep>) {
         // merge 聚合：同一 handle 下全部阻断分支的消息收集为清单（不再只报第一条）。
         let mut blockers: Vec<(bool, Option<String>)> = Vec::new();
         let mut reminders: Vec<String> = Vec::new();
@@ -1395,7 +1563,11 @@ impl<'a> Eval<'a> {
         // 先取出父节点避免闭包借用与 walk 的可变借用冲突。
         let parent = self.by_id.get(id).copied();
         let render = |m: Option<String>| {
-            m.map(|text| parent.map(|node| render_message(&text, node)).unwrap_or(text))
+            m.map(|text| {
+                parent
+                    .map(|node| render_message(&text, node))
+                    .unwrap_or(text)
+            })
         };
         for child in self.children(id, handle) {
             let child_is_action = self
@@ -1419,7 +1591,12 @@ impl<'a> Eval<'a> {
             }
         }
         if blockers.is_empty() {
-            return (false, false, (!reminders.is_empty()).then(|| reminders.join("\n")), trace);
+            return (
+                false,
+                false,
+                (!reminders.is_empty()).then(|| reminders.join("\n")),
+                trace,
+            );
         }
         // warn 聚合：任一 block 分支即整体 block；全部 warn 才是 warn。
         let warn = blockers.iter().all(|(w, _)| *w);
@@ -1459,7 +1636,9 @@ fn default_extension_message(ext: &ExtensionData) -> String {
             Some(tool) => format!("你必须先调用 mcp__{target}__{tool} 才能继续。{params_hint}"),
             None => format!("你必须先调用 MCP 服务 {target} 的任意工具才能继续。{params_hint}"),
         },
-        ExtensionKind::Plugin => format!("你必须先完成插件 {target} 要求的调用才能继续。{params_hint}"),
+        ExtensionKind::Plugin => {
+            format!("你必须先完成插件 {target} 要求的调用才能继续。{params_hint}")
+        }
     }
 }
 
@@ -1496,7 +1675,10 @@ pub fn describe_obligation(node: &GraphNode) -> String {
 }
 
 fn default_after_message(node: &GraphNode) -> String {
-    format!("验收未完成前不能进行其他操作：请先{}", describe_obligation(node))
+    format!(
+        "验收未完成前不能进行其他操作：请先{}",
+        describe_obligation(node)
+    )
 }
 
 // ---- 子智能体装配（Extension → Subagent 绑定查询，不参与求值） -------------------
@@ -1523,8 +1705,18 @@ fn resolve_ext(
     let target = ext.target.as_deref().unwrap_or_default();
     match ext.kind.unwrap_or(ExtensionKind::Skill) {
         ExtensionKind::Plugin => match plugins.get(target) {
-            Some(plugin) => (plugin.kind, plugin.target.clone(), plugin.tool.clone().or(ext.tool.clone()), None),
-            None => (ExtensionKind::Plugin, target.to_string(), None, Some(format!("插件 {target} 未安装或清单损坏"))),
+            Some(plugin) => (
+                plugin.kind,
+                plugin.target.clone(),
+                plugin.tool.clone().or(ext.tool.clone()),
+                None,
+            ),
+            None => (
+                ExtensionKind::Plugin,
+                target.to_string(),
+                None,
+                Some(format!("插件 {target} 未安装或清单损坏")),
+            ),
         },
         kind => (kind, target.to_string(), ext.tool.clone(), None),
     }
@@ -1549,22 +1741,34 @@ fn collect_bound(
         if !target_ids.contains(edge.target.as_str()) {
             continue;
         }
-        let Some(source) = by_id.get(edge.source.as_str()) else { continue };
+        let Some(source) = by_id.get(edge.source.as_str()) else {
+            continue;
+        };
         if NodeKind::parse(&source.node_type) != Some(NodeKind::Extension) {
             continue;
         }
-        let Some(ext) = source.data.extension.as_ref() else { continue };
+        let Some(ext) = source.data.extension.as_ref() else {
+            continue;
+        };
         let required = ext.is_required();
         let (kind, target, tool, missing) = resolve_ext(ext, plugins);
         // 去重键不含 required：同名绑定合并为更严格的 required。
         let key = (kind, target.clone(), tool.clone());
-        if let Some(existing) = out.iter_mut().find(|item| {
-            item.kind == key.0 && item.target == key.1 && item.tool == key.2
-        }) {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|item| item.kind == key.0 && item.target == key.1 && item.tool == key.2)
+        {
             existing.required |= required;
             continue;
         }
-        out.push(BoundExtension { kind: key.0, target: key.1, tool: key.2, required, params: ext.params.clone(), missing });
+        out.push(BoundExtension {
+            kind: key.0,
+            target: key.1,
+            tool: key.2,
+            required,
+            params: ext.params.clone(),
+            missing,
+        });
     }
     out
 }
@@ -1653,7 +1857,10 @@ pub fn squad_plan(
         squad
             .edges
             .iter()
-            .filter(|edge| edge.source_handle.as_deref() == Some("dispatch") && edge.source == coordinator_id.unwrap())
+            .filter(|edge| {
+                edge.source_handle.as_deref() == Some("dispatch")
+                    && edge.source == coordinator_id.unwrap()
+            })
             .map(|edge| edge.target.as_str())
             .collect()
     } else {
@@ -1664,7 +1871,9 @@ pub fn squad_plan(
             .map(|node| node.id.as_str())
             .collect()
     };
-    let coordinator = coordinator_node.and_then(|node| node.data.agent.as_deref()).map(|agent| agent.trim().to_string());
+    let coordinator = coordinator_node
+        .and_then(|node| node.data.agent.as_deref())
+        .map(|agent| agent.trim().to_string());
     let members = squad
         .nodes
         .iter()
@@ -1673,7 +1882,13 @@ pub fn squad_plan(
                 && NodeKind::parse(&node.node_type) == Some(NodeKind::Subagent)
         })
         .map(|node| SquadMember {
-            agent: node.data.agent.as_deref().unwrap_or_default().trim().to_string(),
+            agent: node
+                .data
+                .agent
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             required: node.data.requirement != Some(ExtensionRequirement::Optional),
             grants: collect_bound(
                 &squad.nodes,
@@ -1730,9 +1945,12 @@ fn render_message(text: &str, node: &GraphNode) -> String {
         .and_then(|e| e.tool.as_deref())
         .or(data.tool_name.as_deref())
         .unwrap_or_default();
-    let name = ext.and_then(|e| e.name.as_deref()).unwrap_or(node.id.as_str());
+    let name = ext
+        .and_then(|e| e.name.as_deref())
+        .unwrap_or(node.id.as_str());
     let kind = match NodeKind::parse(&node.node_type) {
-        Some(NodeKind::Extension) => match ext.and_then(|e| e.kind).unwrap_or(ExtensionKind::Skill) {
+        Some(NodeKind::Extension) => match ext.and_then(|e| e.kind).unwrap_or(ExtensionKind::Skill)
+        {
             ExtensionKind::Skill => "Skill",
             ExtensionKind::Mcp => "MCP",
             ExtensionKind::Plugin => "插件",
@@ -1774,7 +1992,10 @@ fn default_gate_message(node: &GraphNode, warn: bool) -> String {
 fn default_remind_message(node: &GraphNode) -> String {
     match NodeKind::parse(&node.node_type) {
         Some(NodeKind::Requirement) | Some(NodeKind::Extension) => {
-            format!("架构提醒：与{}相关的约束仍在生效。", describe_obligation(node))
+            format!(
+                "架构提醒：与{}相关的约束仍在生效。",
+                describe_obligation(node)
+            )
         }
         Some(NodeKind::Restriction) => format!(
             "架构提醒：注意架构限制「{}」。",
@@ -1797,7 +2018,10 @@ fn obligation_required(node: &GraphNode) -> bool {
 /// 收集图中全部有效事后关卡（Requirement/Extension 且 effective-after：
 /// 显式 after + 沿 pass 边继承）。祖先 Trigger 决定何时欠账；
 /// fail 分支直连的 Action 决定拦截文案。
-fn collect_obligations<'a>(graph: &'a ArchitectureGraph, after: &HashSet<String>) -> Vec<Obligation<'a>> {
+fn collect_obligations<'a>(
+    graph: &'a ArchitectureGraph,
+    after: &HashSet<String>,
+) -> Vec<Obligation<'a>> {
     let nodes = &graph.nodes;
     nodes
         .iter()
@@ -1878,13 +2102,21 @@ pub fn evaluate(
         history,
         run_id,
         ext: extensions,
-        by_id: graph.nodes.iter().map(|node| (node.id.as_str(), node)).collect(),
+        by_id: graph
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect(),
         out_edges: graph.edges.iter().fold(HashMap::new(), |mut map, edge| {
-            map.entry(edge.source.as_str()).or_insert_with(Vec::new).push(edge);
+            map.entry(edge.source.as_str())
+                .or_insert_with(Vec::new)
+                .push(edge);
             map
         }),
         in_edges: graph.edges.iter().fold(HashMap::new(), |mut map, edge| {
-            map.entry(edge.target.as_str()).or_insert_with(Vec::new).push(edge);
+            map.entry(edge.target.as_str())
+                .or_insert_with(Vec::new)
+                .push(edge);
             map
         }),
         memo: HashMap::new(),
@@ -1909,11 +2141,17 @@ pub fn evaluate(
         .iter()
         .filter(|obligation| eval.obligation_armed(obligation, user_message))
         .collect();
-    eval.armed = armed.iter().map(|obligation| obligation.node.id.as_str()).collect();
+    eval.armed = armed
+        .iter()
+        .map(|obligation| obligation.node.id.as_str())
+        .collect();
 
     // Layer-B 欠账门禁（optional 义务不拦调用）：满足任一欠账、豁免工具、
     // 或欠账全是 batch 且本调用同属其触发域（re-arm 累积）→ 放行；否则拦截。
-    let armed_required: Vec<&&Obligation> = armed.iter().filter(|o| obligation_required(o.node)).collect();
+    let armed_required: Vec<&&Obligation> = armed
+        .iter()
+        .filter(|o| obligation_required(o.node))
+        .collect();
     if !armed_required.is_empty() && !POST_EXEMPT.contains(&call.tool.as_str()) {
         let satisfies_any = armed_required
             .iter()
@@ -1924,7 +2162,11 @@ pub fn evaluate(
                     .iter()
                     .any(|data| trigger_matches(data, call, user_message))
         };
-        let blockers: Vec<&&Obligation> = armed_required.iter().filter(|o| !is_rearm(o)).copied().collect();
+        let blockers: Vec<&&Obligation> = armed_required
+            .iter()
+            .filter(|o| !is_rearm(o))
+            .copied()
+            .collect();
         if !satisfies_any && !blockers.is_empty() {
             decision.matched = true;
             decision.blocked = true;
@@ -1941,7 +2183,10 @@ pub fn evaluate(
                 if blockers.len() > 5 {
                     lines.push(format!("等 {} 项", blockers.len()));
                 }
-                format!("验收未完成前不能进行其他操作，请先完成以下验收：\n{}", lines.join("\n"))
+                format!(
+                    "验收未完成前不能进行其他操作，请先完成以下验收：\n{}",
+                    lines.join("\n")
+                )
             });
             // trace：全部欠账义务亮 Pending，首笔的 Action 标 Blocked。
             for blocker in &blockers {
@@ -1996,7 +2241,11 @@ pub fn evaluate(
         if armed_required.len() > 3 {
             items.push(format!("等 {} 项", armed_required.len()));
         }
-        reminders.push(format!("【架构提醒】尚有 {} 项事后验收未完成：{}", armed_required.len(), items.join("；")));
+        reminders.push(format!(
+            "【架构提醒】尚有 {} 项事后验收未完成：{}",
+            armed_required.len(),
+            items.join("；")
+        ));
     }
     if !reminders.is_empty() {
         decision.reminder = Some(reminders.join("\n"));
@@ -2012,7 +2261,10 @@ pub fn evaluate(
 pub fn trigger_ancestors(graph: &ArchitectureGraph, node_id: &str) -> Vec<GraphNodeData> {
     let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in &graph.edges {
-        incoming.entry(edge.target.as_str()).or_default().push(edge.source.as_str());
+        incoming
+            .entry(edge.target.as_str())
+            .or_default()
+            .push(edge.source.as_str());
     }
     let mut out = Vec::new();
     let mut visited = HashSet::new();
@@ -2034,7 +2286,10 @@ pub fn trigger_ancestors(graph: &ArchitectureGraph, node_id: &str) -> Vec<GraphN
 
 /// 派发义务的上游触发上下文：只沿「非扩展来源」入边回溯——
 /// extension→终点 是授权边，其上游触发器不属于派发义务语境。
-pub fn obligation_trigger_ancestors(graph: &ArchitectureGraph, node_id: &str) -> Vec<GraphNodeData> {
+pub fn obligation_trigger_ancestors(
+    graph: &ArchitectureGraph,
+    node_id: &str,
+) -> Vec<GraphNodeData> {
     let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in &graph.edges {
         if let Some(source) = graph.nodes.iter().find(|node| node.id == edge.source) {
@@ -2042,7 +2297,10 @@ pub fn obligation_trigger_ancestors(graph: &ArchitectureGraph, node_id: &str) ->
                 continue;
             }
         }
-        incoming.entry(edge.target.as_str()).or_default().push(edge.source.as_str());
+        incoming
+            .entry(edge.target.as_str())
+            .or_default()
+            .push(edge.source.as_str());
     }
     let mut out = Vec::new();
     let mut visited = HashSet::new();
@@ -2092,14 +2350,17 @@ pub fn merge_graphs(global: ArchitectureGraph, project: ArchitectureGraph) -> Ar
         .collect();
     nodes.extend(project.nodes);
     let node_ids: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
-    let project_edge_ids: HashSet<&str> = project.edges.iter().map(|edge| edge.id.as_str()).collect();
+    let project_edge_ids: HashSet<&str> =
+        project.edges.iter().map(|edge| edge.id.as_str()).collect();
     let mut edges: Vec<GraphEdge> = global
         .edges
         .into_iter()
         .filter(|edge| !project_edge_ids.contains(edge.id.as_str()))
         .collect();
     edges.extend(project.edges);
-    edges.retain(|edge| node_ids.contains(edge.source.as_str()) && node_ids.contains(edge.target.as_str()));
+    edges.retain(|edge| {
+        node_ids.contains(edge.source.as_str()) && node_ids.contains(edge.target.as_str())
+    });
     let mut squads = global.squads;
     squads.extend(project.squads);
     ArchitectureGraph {
@@ -2147,21 +2408,38 @@ mod tests {
         serde_json::from_value(json!({ "version": 1, "nodes": nodes, "edges": edges })).unwrap()
     }
     fn write_call(target: &str, content: &str) -> PendingCall {
-        PendingCall { tool: "write_file".into(), target: target.into(), content: Some(content.into()) }
+        PendingCall {
+            tool: "write_file".into(),
+            target: target.into(),
+            content: Some(content.into()),
+        }
     }
     fn skill_ext(id: &str, name: &str, required: &str) -> serde_json::Value {
-        node(id, "extension", json!({ "extension": {
+        node(
+            id,
+            "extension",
+            json!({ "extension": {
             "kind": "skill", "name": name, "target": name, "requirement": required
-        } }))
+        } }),
+        )
     }
     fn history(tool: &str, target: &str, run_id: i64) -> HistoryEntry {
-        HistoryEntry { tool: tool.into(), target: target.into(), run_id }
+        HistoryEntry {
+            tool: tool.into(),
+            target: target.into(),
+            run_id,
+        }
     }
     fn snapshot() -> ExtensionSnapshot {
         ExtensionSnapshot {
             skills: ["ui-guidelines".into()].into_iter().collect(),
             mcp_configured: ["pg".into()].into_iter().collect(),
-            mcp_tools: [("pg".to_string(), ["query".to_string()].into_iter().collect())].into_iter().collect(),
+            mcp_tools: [(
+                "pg".to_string(),
+                ["query".to_string()].into_iter().collect(),
+            )]
+            .into_iter()
+            .collect(),
             plugins: BTreeMap::new(),
         }
     }
@@ -2169,13 +2447,22 @@ mod tests {
     #[test]
     fn validate_rejects_cycle_and_bad_handles() {
         let cyclic = graph(
-            vec![node("a", "requirement", json!({"toolName":"read_file"})), node("b", "requirement", json!({"toolName":"read_file"}))],
-            vec![edge("e1", "a", "b", Some("pass")), edge("e2", "b", "a", Some("pass"))],
+            vec![
+                node("a", "requirement", json!({"toolName":"read_file"})),
+                node("b", "requirement", json!({"toolName":"read_file"})),
+            ],
+            vec![
+                edge("e1", "a", "b", Some("pass")),
+                edge("e2", "b", "a", Some("pass")),
+            ],
         );
         assert!(validate_graph(&cyclic).is_err());
 
         let optional_fail = graph(
-            vec![skill_ext("x", "ui-guidelines", "optional"), node("a", "action", json!({"result":"block","message":"m"}))],
+            vec![
+                skill_ext("x", "ui-guidelines", "optional"),
+                node("a", "action", json!({"result":"block","message":"m"})),
+            ],
             vec![edge("e1", "x", "a", Some("fail"))],
         );
         assert!(validate_graph(&optional_fail).is_err());
@@ -2185,9 +2472,17 @@ mod tests {
     fn required_skill_blocks_until_load_skill() {
         let g = graph(
             vec![
-                node("t", "trigger", json!({"targetDir":"src/ui","action":"modify"})),
+                node(
+                    "t",
+                    "trigger",
+                    json!({"targetDir":"src/ui","action":"modify"}),
+                ),
                 skill_ext("x", "ui-guidelines", "required"),
-                node("a", "action", json!({"result":"block","message":"请先加载 UI-Guidelines 技能。"})),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"请先加载 UI-Guidelines 技能。"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "x", Some("out")),
@@ -2198,8 +2493,18 @@ mod tests {
         let call = write_call("src/ui/App.tsx", "body");
         let none = evaluate(&g, &call, &[], 1, &snapshot(), "");
         assert!(none.matched && none.blocked);
-        assert_eq!(none.message.as_deref(), Some("请先加载 UI-Guidelines 技能。"));
-        assert_eq!(none.trace.iter().map(|s| s.status).collect::<Vec<_>>(), [TraceStatus::Matched, TraceStatus::Failed, TraceStatus::Blocked]);
+        assert_eq!(
+            none.message.as_deref(),
+            Some("请先加载 UI-Guidelines 技能。")
+        );
+        assert_eq!(
+            none.trace.iter().map(|s| s.status).collect::<Vec<_>>(),
+            [
+                TraceStatus::Matched,
+                TraceStatus::Failed,
+                TraceStatus::Blocked
+            ]
+        );
 
         let used = vec![history("load_skill", "ui-guidelines", 9)];
         let ok = evaluate(&g, &call, &used, 1, &snapshot(), "");
@@ -2209,10 +2514,11 @@ mod tests {
     #[test]
     fn run_scope_requires_fresh_satisfaction() {
         let g = graph(
-            vec![
-                node("t", "trigger", json!({"action":"any"})),
-                { let mut value = skill_ext("x", "ui-guidelines", "required"); value["data"]["extension"]["scope"] = json!("run"); value },
-            ],
+            vec![node("t", "trigger", json!({"action":"any"})), {
+                let mut value = skill_ext("x", "ui-guidelines", "required");
+                value["data"]["extension"]["scope"] = json!("run");
+                value
+            }],
             vec![edge("e1", "t", "x", Some("out"))],
         );
         let call = write_call("src/a.ts", "x");
@@ -2226,8 +2532,21 @@ mod tests {
     #[test]
     fn mcp_and_plugin_requirements() {
         let mut snap = snapshot();
-        snap.plugins.insert("pg-check".into(), ResolvedPlugin { kind: ExtensionKind::Mcp, target: "pg".into(), tool: Some("query".into()) });
-        let mcp_ext = |id| node(id, "extension", json!({ "extension": {"kind":"mcp","name":"pg","target":"pg","tool":"query","requirement":"required"} }));
+        snap.plugins.insert(
+            "pg-check".into(),
+            ResolvedPlugin {
+                kind: ExtensionKind::Mcp,
+                target: "pg".into(),
+                tool: Some("query".into()),
+            },
+        );
+        let mcp_ext = |id| {
+            node(
+                id,
+                "extension",
+                json!({ "extension": {"kind":"mcp","name":"pg","target":"pg","tool":"query","requirement":"required"} }),
+            )
+        };
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
@@ -2246,7 +2565,11 @@ mod tests {
         let gp = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                node("x", "extension", json!({ "extension": {"kind":"plugin","name":"pg-check","target":"pg-check","requirement":"required"} })),
+                node(
+                    "x",
+                    "extension",
+                    json!({ "extension": {"kind":"plugin","name":"pg-check","target":"pg-check","requirement":"required"} }),
+                ),
             ],
             vec![edge("e1", "t", "x", Some("out"))],
         );
@@ -2257,8 +2580,16 @@ mod tests {
     fn read_command_plan_triggers() {
         let g = graph(
             vec![
-                node("tr", "trigger", json!({"action":"read","targetDir":"src/db"})),
-                node("tc", "trigger", json!({"action":"command","targetDir":"rm -rf"})),
+                node(
+                    "tr",
+                    "trigger",
+                    json!({"action":"read","targetDir":"src/db"}),
+                ),
+                node(
+                    "tc",
+                    "trigger",
+                    json!({"action":"command","targetDir":"rm -rf"}),
+                ),
                 node("tp", "trigger", json!({"action":"plan"})),
                 node("a", "action", json!({"result":"block","message":"stop"})),
             ],
@@ -2268,15 +2599,35 @@ mod tests {
                 edge("e3", "tp", "a", Some("out")),
             ],
         );
-        let read_hit = PendingCall { tool: "read_file".into(), target: "src/db/schema.sql".into(), content: None };
+        let read_hit = PendingCall {
+            tool: "read_file".into(),
+            target: "src/db/schema.sql".into(),
+            content: None,
+        };
         assert!(evaluate(&g, &read_hit, &[], 1, &snapshot(), "").blocked);
-        let read_miss = PendingCall { tool: "read_file".into(), target: "src/ui/a.ts".into(), content: None };
+        let read_miss = PendingCall {
+            tool: "read_file".into(),
+            target: "src/ui/a.ts".into(),
+            content: None,
+        };
         assert!(!evaluate(&g, &read_miss, &[], 1, &snapshot(), "").blocked);
-        let cmd = PendingCall { tool: "run_command".into(), target: "rm -rf x".into(), content: Some("rm -rf x".into()) };
+        let cmd = PendingCall {
+            tool: "run_command".into(),
+            target: "rm -rf x".into(),
+            content: Some("rm -rf x".into()),
+        };
         assert!(evaluate(&g, &cmd, &[], 1, &snapshot(), "").blocked);
-        let plan = PendingCall { tool: "update_plan".into(), target: "1/2".into(), content: None };
+        let plan = PendingCall {
+            tool: "update_plan".into(),
+            target: "1/2".into(),
+            content: None,
+        };
         assert!(evaluate(&g, &plan, &[], 1, &snapshot(), "").blocked);
-        let grep = PendingCall { tool: "grep_files".into(), target: "foo".into(), content: None };
+        let grep = PendingCall {
+            tool: "grep_files".into(),
+            target: "foo".into(),
+            content: None,
+        };
         assert!(!evaluate(&g, &grep, &[], 1, &snapshot(), "").matched);
     }
 
@@ -2284,7 +2635,11 @@ mod tests {
     fn network_trigger_matches_egress_tools_by_domain_substring() {
         let g = graph(
             vec![
-                node("tn", "trigger", json!({"action":"network","targetDir":"docs.rs"})),
+                node(
+                    "tn",
+                    "trigger",
+                    json!({"action":"network","targetDir":"docs.rs"}),
+                ),
                 node("ta", "trigger", json!({"action":"network"})),
                 node("a", "action", json!({"result":"block","message":"stop"})),
             ],
@@ -2294,22 +2649,42 @@ mod tests {
             ],
         );
         // web_fetch 的求值 target 是 origin——域名子串天然按域命中。
-        let hit = PendingCall { tool: "web_fetch".into(), target: "https://docs.rs".into(), content: None };
+        let hit = PendingCall {
+            tool: "web_fetch".into(),
+            target: "https://docs.rs".into(),
+            content: None,
+        };
         assert!(evaluate(&g, &hit, &[], 1, &snapshot(), "").blocked);
         // 空 dir 的 network 触发器匹配任意网络调用（web_search 也覆盖）。
-        let search = PendingCall { tool: "web_search".into(), target: "rust tutorial".into(), content: None };
+        let search = PendingCall {
+            tool: "web_search".into(),
+            target: "rust tutorial".into(),
+            content: None,
+        };
         assert!(evaluate(&g, &search, &[], 1, &snapshot(), "").blocked);
-        let miss = PendingCall { tool: "web_fetch".into(), target: "https://example.com".into(), content: None };
+        let miss = PendingCall {
+            tool: "web_fetch".into(),
+            target: "https://example.com".into(),
+            content: None,
+        };
         // example.com 不命中 docs.rs 过滤，但空 dir 触发器仍拦截——验证两器独立。
         assert!(evaluate(&g, &miss, &[], 1, &snapshot(), "").blocked);
         // 非网络工具永不命中。
-        let read = PendingCall { tool: "read_file".into(), target: "docs.rs".into(), content: None };
+        let read = PendingCall {
+            tool: "read_file".into(),
+            target: "docs.rs".into(),
+            content: None,
+        };
         assert!(!evaluate(&g, &read, &[], 1, &snapshot(), "").matched);
 
         // 单独验证域名过滤：去掉空 dir 触发器后 example.com 不拦截。
         let g2 = graph(
             vec![
-                node("tn", "trigger", json!({"action":"network","targetDir":"docs.rs"})),
+                node(
+                    "tn",
+                    "trigger",
+                    json!({"action":"network","targetDir":"docs.rs"}),
+                ),
                 node("a", "action", json!({"result":"block","message":"stop"})),
             ],
             vec![edge("e1", "tn", "a", Some("out"))],
@@ -2322,9 +2697,17 @@ mod tests {
     fn restriction_checks_write_content() {
         let g = graph(
             vec![
-                node("t", "trigger", json!({"action":"modify","targetDir":"src/ui"})),
+                node(
+                    "t",
+                    "trigger",
+                    json!({"action":"modify","targetDir":"src/ui"}),
+                ),
                 node("r", "restriction", json!({"denyRule":"src/db"})),
-                node("a", "action", json!({"result":"block","message":"不允许在 UI 层引入 DB 层，请重写。"})),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"不允许在 UI 层引入 DB 层，请重写。"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "r", Some("out")),
@@ -2343,9 +2726,21 @@ mod tests {
     fn prompt_trigger_matches_user_message() {
         let g = graph(
             vec![
-                node("t", "trigger", json!({"action":"prompt","targetDir":"重构"})),
-                node("r", "requirement", json!({"toolName":"spawn_subagent","scope":"run"})),
-                node("a", "action", json!({"result":"block","message":"先拆分调研"})),
+                node(
+                    "t",
+                    "trigger",
+                    json!({"action":"prompt","targetDir":"重构"}),
+                ),
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"spawn_subagent","scope":"run"}),
+                ),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"先拆分调研"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "r", Some("out")),
@@ -2368,7 +2763,11 @@ mod tests {
         // 关键词大小写不敏感。
         let g_case = graph(
             vec![
-                node("t", "trigger", json!({"action":"prompt","targetDir":"Refactor"})),
+                node(
+                    "t",
+                    "trigger",
+                    json!({"action":"prompt","targetDir":"Refactor"}),
+                ),
                 node("a", "action", json!({"result":"block","message":"stop"})),
             ],
             vec![edge("e1", "t", "a", Some("out"))],
@@ -2379,10 +2778,14 @@ mod tests {
     // ---- 事后验收（postcondition） ------------------------------------------------
 
     fn skill_ext_after(id: &str, name: &str, mode: Option<&str>) -> serde_json::Value {
-        let mut value = node(id, "extension", json!({ "extension": {
+        let mut value = node(
+            id,
+            "extension",
+            json!({ "extension": {
             "kind": "skill", "name": name, "target": name,
             "requirement": "required", "timing": "after"
-        } }));
+        } }),
+        );
         if let Some(mode) = mode {
             value["data"]["extension"]["mode"] = json!(mode);
         }
@@ -2390,7 +2793,11 @@ mod tests {
     }
 
     fn command_call(command: &str) -> PendingCall {
-        PendingCall { tool: "run_command".into(), target: command.into(), content: Some(command.into()) }
+        PendingCall {
+            tool: "run_command".into(),
+            target: command.into(),
+            content: Some(command.into()),
+        }
     }
 
     fn postcondition_graph(mode: Option<&str>) -> ArchitectureGraph {
@@ -2398,7 +2805,11 @@ mod tests {
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
                 skill_ext_after("x", "ui-review", mode),
-                node("a", "action", json!({"result":"block","message":"请先调用 ui-review 完成代码审查。"})),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"请先调用 ui-review 完成代码审查。"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "x", Some("out")),
@@ -2429,22 +2840,40 @@ mod tests {
         // 非豁免调用被拦：fail 分支 Action 的文案。
         let blocked = evaluate(&g, &command_call("cargo test"), &write1, 1, &snap, "");
         assert!(blocked.matched && blocked.blocked);
-        assert_eq!(blocked.message.as_deref(), Some("请先调用 ui-review 完成代码审查。"));
+        assert_eq!(
+            blocked.message.as_deref(),
+            Some("请先调用 ui-review 完成代码审查。")
+        );
         assert_eq!(
             blocked.trace.iter().map(|s| s.status).collect::<Vec<_>>(),
             [TraceStatus::Pending, TraceStatus::Blocked]
         );
         // 豁免集放行（读/计划/提问/load_skill 不拦）。
-        let read = PendingCall { tool: "read_file".into(), target: "src/a.ts".into(), content: None };
+        let read = PendingCall {
+            tool: "read_file".into(),
+            target: "src/a.ts".into(),
+            content: None,
+        };
         assert!(!evaluate(&g, &read, &write1, 1, &snap, "").blocked);
         // 满足调用放行。
-        let satisfy = PendingCall { tool: "load_skill".into(), target: "ui-review".into(), content: None };
+        let satisfy = PendingCall {
+            tool: "load_skill".into(),
+            target: "ui-review".into(),
+            content: None,
+        };
         assert!(!evaluate(&g, &satisfy, &write1, 1, &snap, "").blocked);
         // 还账后一切恢复。
-        let done = vec![history("write_file", "src/a.ts", 1), history("load_skill", "ui-review", 1)];
+        let done = vec![
+            history("write_file", "src/a.ts", 1),
+            history("load_skill", "ui-review", 1),
+        ];
         assert!(!evaluate(&g, &command_call("cargo test"), &done, 1, &snap, "").blocked);
         // 再写一次 → 重新欠账。
-        let again = vec![history("write_file", "src/a.ts", 1), history("load_skill", "ui-review", 1), history("write_file", "src/b.ts", 1)];
+        let again = vec![
+            history("write_file", "src/a.ts", 1),
+            history("load_skill", "ui-review", 1),
+            history("write_file", "src/b.ts", 1),
+        ];
         assert!(evaluate(&g, &command_call("cargo test"), &again, 1, &snap, "").blocked);
         // Run 末欠账查询返回该义务。
         let outstanding = armed_obligations(&g, &write1, 1, &snap, "");
@@ -2461,9 +2890,16 @@ mod tests {
         // strict：欠账期间同类触发调用也拦（改一次必须审一次）。
         let blocked = evaluate(&g, &write_call("src/b.ts", "x"), &write1, 1, &snap, "");
         assert!(blocked.blocked);
-        assert_eq!(blocked.message.as_deref(), Some("请先调用 ui-review 完成代码审查。"));
+        assert_eq!(
+            blocked.message.as_deref(),
+            Some("请先调用 ui-review 完成代码审查。")
+        );
         // 满足调用仍然放行。
-        let satisfy = PendingCall { tool: "load_skill".into(), target: "ui-review".into(), content: None };
+        let satisfy = PendingCall {
+            tool: "load_skill".into(),
+            target: "ui-review".into(),
+            content: None,
+        };
         assert!(!evaluate(&g, &satisfy, &write1, 1, &snap, "").blocked);
     }
 
@@ -2473,7 +2909,11 @@ mod tests {
         let opt = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                { let mut v = skill_ext_after("x", "ui-review", None); v["data"]["extension"]["requirement"] = json!("optional"); v },
+                {
+                    let mut v = skill_ext_after("x", "ui-review", None);
+                    v["data"]["extension"]["requirement"] = json!("optional");
+                    v
+                },
             ],
             vec![edge("e1", "t", "x", Some("out"))],
         );
@@ -2498,7 +2938,11 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"any"})),
-                node("r", "requirement", json!({"toolName":"run_command","timing":"after"})),
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"run_command","timing":"after"}),
+                ),
             ],
             vec![edge("e1", "t", "r", Some("out"))],
         );
@@ -2510,7 +2954,10 @@ mod tests {
         let write1 = vec![history("write_file", "src/a.ts", 1)];
         assert!(!evaluate(&g, &command_call("cargo test"), &write1, 1, &snap, "").blocked);
         // write + run_command（既是触发又是满足）→ 还账完成，后续放行。
-        let done = vec![history("write_file", "src/a.ts", 1), history("run_command", "cargo test", 1)];
+        let done = vec![
+            history("write_file", "src/a.ts", 1),
+            history("run_command", "cargo test", 1),
+        ];
         assert!(!evaluate(&g, &command_call("cargo fmt"), &done, 1, &snap, "").blocked);
     }
 
@@ -2519,7 +2966,11 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                { let mut v = skill_ext_after("x", "ui-review", None); v["data"]["extension"]["scope"] = json!("run"); v },
+                {
+                    let mut v = skill_ext_after("x", "ui-review", None);
+                    v["data"]["extension"]["scope"] = json!("run");
+                    v
+                },
             ],
             vec![edge("e1", "t", "x", Some("out"))],
         );
@@ -2538,8 +2989,16 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                node("r", "requirement", json!({"toolName":"spawn_subagent","timing":"after"})),
-                node("a", "action", json!({"result":"block","message":"请先拆分评审。"})),
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"spawn_subagent","timing":"after"}),
+                ),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"请先拆分评审。"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "r", Some("out")),
@@ -2548,14 +3007,27 @@ mod tests {
         );
         let write1 = vec![history("write_file", "src/a.ts", 1)];
         // batch：第二次写放行；非触发命令被拦。
-        let blocked = evaluate(&g, &write_call("src/c.ts", "x"), &write1, 1, &snapshot(), "");
+        let blocked = evaluate(
+            &g,
+            &write_call("src/c.ts", "x"),
+            &write1,
+            1,
+            &snapshot(),
+            "",
+        );
         assert!(!blocked.blocked);
         assert_eq!(
-            evaluate(&g, &command_call("git push"), &write1, 1, &snapshot(), "").message.as_deref(),
+            evaluate(&g, &command_call("git push"), &write1, 1, &snapshot(), "")
+                .message
+                .as_deref(),
             Some("请先拆分评审。")
         );
         // 满足调用放行。
-        let satisfy = PendingCall { tool: "spawn_subagent".into(), target: "评审".into(), content: None };
+        let satisfy = PendingCall {
+            tool: "spawn_subagent".into(),
+            target: "评审".into(),
+            content: None,
+        };
         assert!(!evaluate(&g, &satisfy, &write1, 1, &snapshot(), "").blocked);
     }
 
@@ -2568,11 +3040,23 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                node("r", "requirement", json!({"toolName":"run_command","timing":"after"})),
-                node("s", "extension", json!({ "extension": {
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"run_command","timing":"after"}),
+                ),
+                node(
+                    "s",
+                    "extension",
+                    json!({ "extension": {
                     "kind":"skill","name":"ui-review","target":"ui-review","requirement":"required"
-                } })),
-                node("a", "action", json!({"result":"block","message":"改码后必须先验收。"})),
+                } }),
+                ),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"改码后必须先验收。"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "r", Some("out")),
@@ -2592,14 +3076,49 @@ mod tests {
         let outstanding = armed_obligations(&g, &write1, 1, &snap, "");
         assert_eq!(outstanding.len(), 2);
         // 非豁免调用被拦（欠账期间）。
-        assert!(evaluate(&g, &PendingCall { tool: "spawn_subagent".into(), target: "x".into(), content: None }, &write1, 1, &snap, "").blocked);
+        assert!(
+            evaluate(
+                &g,
+                &PendingCall {
+                    tool: "spawn_subagent".into(),
+                    target: "x".into(),
+                    content: None
+                },
+                &write1,
+                1,
+                &snap,
+                ""
+            )
+            .blocked
+        );
         // 还一笔：load_skill 之后仍欠 run_command（注意 run_command 义务
         // 会被任意命令满足——拦截断言要用非命令类的实质调用）。
-        let half = vec![history("write_file", "src/a.ts", 1), history("load_skill", "ui-review", 1)];
+        let half = vec![
+            history("write_file", "src/a.ts", 1),
+            history("load_skill", "ui-review", 1),
+        ];
         assert_eq!(armed_obligations(&g, &half, 1, &snap, "").len(), 1);
-        assert!(evaluate(&g, &PendingCall { tool: "spawn_subagent".into(), target: "x".into(), content: None }, &half, 1, &snap, "").blocked);
+        assert!(
+            evaluate(
+                &g,
+                &PendingCall {
+                    tool: "spawn_subagent".into(),
+                    target: "x".into(),
+                    content: None
+                },
+                &half,
+                1,
+                &snap,
+                ""
+            )
+            .blocked
+        );
         // run_command 还清 → 全部解除。
-        let done = vec![history("write_file", "src/a.ts", 1), history("load_skill", "ui-review", 1), history("run_command", "cargo test", 1)];
+        let done = vec![
+            history("write_file", "src/a.ts", 1),
+            history("load_skill", "ui-review", 1),
+            history("run_command", "cargo test", 1),
+        ];
         assert!(armed_obligations(&g, &done, 1, &snap, "").is_empty());
         assert!(!evaluate(&g, &command_call("ls"), &done, 1, &snap, "").blocked);
     }
@@ -2610,10 +3129,22 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                node("r", "requirement", json!({"toolName":"run_command","timing":"after"})),
-                { let mut v = node("s", "extension", json!({ "extension": {
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"run_command","timing":"after"}),
+                ),
+                {
+                    let mut v = node(
+                        "s",
+                        "extension",
+                        json!({ "extension": {
                     "kind":"skill","name":"ui-review","target":"ui-review","requirement":"required"
-                } })); v["data"]["extension"]["timing"] = json!("before"); v },
+                } }),
+                    );
+                    v["data"]["extension"]["timing"] = json!("before");
+                    v
+                },
             ],
             vec![
                 edge("e1", "t", "r", Some("out")),
@@ -2634,13 +3165,25 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                node("r", "requirement", json!({"toolName":"run_command","timing":"after"})),
-                node("s1", "extension", json!({ "extension": {
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"run_command","timing":"after"}),
+                ),
+                node(
+                    "s1",
+                    "extension",
+                    json!({ "extension": {
                     "kind":"skill","name":"ui-review","target":"ui-review","requirement":"required"
-                } })),
-                node("s2", "extension", json!({ "extension": {
+                } }),
+                ),
+                node(
+                    "s2",
+                    "extension",
+                    json!({ "extension": {
                     "kind":"skill","name":"ui-guidelines","target":"ui-guidelines","requirement":"required"
-                } })),
+                } }),
+                ),
             ],
             vec![
                 edge("e1", "t", "r", Some("out")),
@@ -2658,14 +3201,21 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                node("a", "action", json!({"result":"remind","message":"改动须与已批准计划一致"})),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"remind","message":"改动须与已批准计划一致"}),
+                ),
             ],
             vec![edge("e1", "t", "a", Some("out"))],
         );
         let decision = evaluate(&g, &write_call("src/a.ts", "x"), &[], 1, &snapshot(), "");
         assert!(decision.matched && !decision.blocked);
         assert_eq!(decision.reminder.as_deref(), Some("改动须与已批准计划一致"));
-        assert_eq!(decision.trace.last().map(|s| s.status), Some(TraceStatus::Reminded));
+        assert_eq!(
+            decision.trace.last().map(|s| s.status),
+            Some(TraceStatus::Reminded)
+        );
     }
 
     #[test]
@@ -2675,13 +3225,20 @@ mod tests {
         let snap = review_snapshot();
         let write1 = vec![history("write_file", "src/a.ts", 1)];
         // 豁免读调用：放行且带欠账提醒。
-        let read = PendingCall { tool: "read_file".into(), target: "src/a.ts".into(), content: None };
+        let read = PendingCall {
+            tool: "read_file".into(),
+            target: "src/a.ts".into(),
+            content: None,
+        };
         let decision = evaluate(&g, &read, &write1, 1, &snap, "");
         assert!(!decision.blocked);
         let reminder = decision.reminder.unwrap();
         assert!(reminder.contains("1 项事后验收未完成") && reminder.contains("load_skill"));
         // 还账后不再提醒。
-        let done = vec![history("write_file", "src/a.ts", 1), history("load_skill", "ui-review", 1)];
+        let done = vec![
+            history("write_file", "src/a.ts", 1),
+            history("load_skill", "ui-review", 1),
+        ];
         assert!(evaluate(&g, &read, &done, 1, &snap, "").reminder.is_none());
     }
 
@@ -2691,7 +3248,11 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                { let mut v = skill_ext("x", "ui-guidelines", "required"); v["data"]["extension"]["scope"] = json!("each"); v },
+                {
+                    let mut v = skill_ext("x", "ui-guidelines", "required");
+                    v["data"]["extension"]["scope"] = json!("each");
+                    v
+                },
             ],
             vec![edge("e1", "t", "x", Some("out"))],
         );
@@ -2702,7 +3263,10 @@ mod tests {
         let used = vec![history("load_skill", "ui-guidelines", 1)];
         assert!(!evaluate(&g, &call, &used, 1, &snap, "").blocked);
         // 加载在触发之前 → 触发后再写必须重新加载。
-        let stale = vec![history("load_skill", "ui-guidelines", 1), history("write_file", "src/a.ts", 1)];
+        let stale = vec![
+            history("load_skill", "ui-guidelines", 1),
+            history("write_file", "src/a.ts", 1),
+        ];
         assert!(evaluate(&g, &call, &stale, 1, &snap, "").blocked);
         // 触发后重新加载 → 放行。
         let fresh = vec![
@@ -2713,10 +3277,15 @@ mod tests {
         assert!(!evaluate(&g, &call, &fresh, 1, &snap, "").blocked);
         // scope=each 用在事后关卡上无意义 → validate 拒绝。
         let bad = graph(
-            vec![
-                node("t", "trigger", json!({"action":"modify"})),
-                { let mut v = node("r", "requirement", json!({"toolName":"run_command","timing":"after"})); v["data"]["scope"] = json!("each"); v },
-            ],
+            vec![node("t", "trigger", json!({"action":"modify"})), {
+                let mut v = node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"run_command","timing":"after"}),
+                );
+                v["data"]["scope"] = json!("each");
+                v
+            }],
             vec![edge("e1", "t", "r", Some("out"))],
         );
         assert!(validate_graph(&bad).is_err());
@@ -2728,8 +3297,16 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                node("r", "requirement", json!({"toolName":"run_command","targetFile":"cargo test","timing":"after"})),
-                node("a", "action", json!({"result":"block","message":"请先运行测试。"})),
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"run_command","targetFile":"cargo test","timing":"after"}),
+                ),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"请先运行测试。"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "r", Some("out")),
@@ -2739,20 +3316,52 @@ mod tests {
         let snap = snapshot();
         let write1 = vec![history("write_file", "src/a.ts", 1)];
         // cargo fmt 不算数（不满足验收）→ 拦截。
-        assert!(evaluate(&g, &PendingCall { tool: "spawn_subagent".into(), target: "x".into(), content: None }, &write1, 1, &snap, "").blocked);
+        assert!(
+            evaluate(
+                &g,
+                &PendingCall {
+                    tool: "spawn_subagent".into(),
+                    target: "x".into(),
+                    content: None
+                },
+                &write1,
+                1,
+                &snap,
+                ""
+            )
+            .blocked
+        );
         // cargo test --lib 子串命中 → 放行还账。
         assert!(!evaluate(&g, &command_call("cargo test --lib"), &write1, 1, &snap, "").blocked);
-        let done = vec![history("write_file", "src/a.ts", 1), history("run_command", "cargo test --lib", 1)];
+        let done = vec![
+            history("write_file", "src/a.ts", 1),
+            history("run_command", "cargo test --lib", 1),
+        ];
         assert!(armed_obligations(&g, &done, 1, &snap, "").is_empty());
         // 历史里的 cargo fmt 不解除欠账。
-        let fmt_only = vec![history("write_file", "src/a.ts", 1), history("run_command", "cargo fmt", 1)];
+        let fmt_only = vec![
+            history("write_file", "src/a.ts", 1),
+            history("run_command", "cargo fmt", 1),
+        ];
         assert_eq!(armed_obligations(&g, &fmt_only, 1, &snap, "").len(), 1);
         // 事前 Requirement 同样支持命令子串：command 触发器 + 历史中跑过测试。
         let before = graph(
             vec![
-                node("t", "trigger", json!({"action":"command","targetDir":"git push"})),
-                node("r", "requirement", json!({"toolName":"run_command","targetFile":"cargo test"})),
-                node("a", "action", json!({"result":"block","message":"先跑测试再推送"})),
+                node(
+                    "t",
+                    "trigger",
+                    json!({"action":"command","targetDir":"git push"}),
+                ),
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"run_command","targetFile":"cargo test"}),
+                ),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"先跑测试再推送"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "r", Some("out")),
@@ -2772,7 +3381,11 @@ mod tests {
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
                 skill_ext_after("x", "ponytail-review", None),
-                node("a", "action", json!({"result":"block","message":"修改尚未验收：请先{call}（{target}·{kind}）完成审查。"})),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"修改尚未验收：请先{call}（{target}·{kind}）完成审查。"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "x", Some("out")),
@@ -2803,9 +3416,21 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                node("x1", "extension", json!({"extension":{"kind":"skill","name":"skill-a","target":"skill-a","requirement":"required","scope":"session"}})),
-                node("x2", "extension", json!({"extension":{"kind":"skill","name":"skill-b","target":"skill-b","requirement":"required","scope":"session"}})),
-                node("a", "action", json!({"result":"block","message":"请先{call}。"})),
+                node(
+                    "x1",
+                    "extension",
+                    json!({"extension":{"kind":"skill","name":"skill-a","target":"skill-a","requirement":"required","scope":"session"}}),
+                ),
+                node(
+                    "x2",
+                    "extension",
+                    json!({"extension":{"kind":"skill","name":"skill-b","target":"skill-b","requirement":"required","scope":"session"}}),
+                ),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"请先{call}。"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "x1", Some("out")),
@@ -2830,15 +3455,29 @@ mod tests {
         // skill-a 已加载、skill-b 未加载 → 单条为 skill-b 的渲染文案。
         let loaded_a = vec![history("load_skill", "skill-a", 1)];
         let blocked_b = evaluate(&g, &call, &loaded_a, 1, &snap, "");
-        assert_eq!(blocked_b.message.as_deref(), Some("请先调用 load_skill skill-b。"));
+        assert_eq!(
+            blocked_b.message.as_deref(),
+            Some("请先调用 load_skill skill-b。")
+        );
         // 无占位符文案原样透传。
         let plain = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify"})),
-                node("r", "requirement", json!({"toolName":"read_file","targetFile":"docs/a.md"})),
-                node("a", "action", json!({"result":"block","message":"静态文案不含占位符"})),
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"read_file","targetFile":"docs/a.md"}),
+                ),
+                node(
+                    "a",
+                    "action",
+                    json!({"result":"block","message":"静态文案不含占位符"}),
+                ),
             ],
-            vec![edge("e1", "t", "r", Some("out")), edge("e2", "r", "a", Some("fail"))],
+            vec![
+                edge("e1", "t", "r", Some("out")),
+                edge("e2", "r", "a", Some("fail")),
+            ],
         );
         let hit = evaluate(&plain, &call, &[], 1, &snap, "");
         assert_eq!(hit.message.as_deref(), Some("静态文案不含占位符"));
@@ -2860,10 +3499,16 @@ mod tests {
                 skill_ext("x", "ui-review", "required"),
                 node("a", "action", json!({"result":"block"})),
             ],
-            vec![edge("e1", "t", "x", Some("out")), edge("e2", "x", "a", Some("fail"))],
+            vec![
+                edge("e1", "t", "x", Some("out")),
+                edge("e2", "x", "a", Some("fail")),
+            ],
         );
         let hit = evaluate(&skill_graph, &call, &[], 1, &snap, "");
-        assert_eq!(hit.message.as_deref(), Some("请先调用 load_skill ui-review。"));
+        assert_eq!(
+            hit.message.as_deref(),
+            Some("请先调用 load_skill ui-review。")
+        );
 
         // Restriction fail → 空 Action：默认违反限制文案。
         let restriction_graph = graph(
@@ -2872,11 +3517,21 @@ mod tests {
                 node("r", "restriction", json!({"denyRule":"src/db"})),
                 node("a", "action", json!({"result":"block"})),
             ],
-            vec![edge("e1", "t", "r", Some("out")), edge("e2", "r", "a", Some("fail"))],
+            vec![
+                edge("e1", "t", "r", Some("out")),
+                edge("e2", "r", "a", Some("fail")),
+            ],
         );
-        let deny = PendingCall { tool: "write_file".into(), target: "src/ui/x.ts".into(), content: Some("import db from 'src/db'".into()) };
+        let deny = PendingCall {
+            tool: "write_file".into(),
+            target: "src/ui/x.ts".into(),
+            content: Some("import db from 'src/db'".into()),
+        };
         let hit = evaluate(&restriction_graph, &deny, &[], 1, &snap, "");
-        assert_eq!(hit.message.as_deref(), Some("违反架构限制：src/db，请调整后再试。"));
+        assert_eq!(
+            hit.message.as_deref(),
+            Some("违反架构限制：src/db，请调整后再试。")
+        );
 
         // Trigger out → 空 Action 直连：通用拦截句。
         let direct = graph(
@@ -2896,11 +3551,17 @@ mod tests {
                 skill_ext("x", "ui-review", "required"),
                 node("a", "action", json!({"result":"warn"})),
             ],
-            vec![edge("e1", "t", "x", Some("out")), edge("e2", "x", "a", Some("fail"))],
+            vec![
+                edge("e1", "t", "x", Some("out")),
+                edge("e2", "x", "a", Some("fail")),
+            ],
         );
         let hit = evaluate(&warn_graph, &call, &[], 1, &snap, "");
         assert!(hit.warn);
-        assert_eq!(hit.message.as_deref(), Some("架构警告：请先调用 load_skill ui-review。"));
+        assert_eq!(
+            hit.message.as_deref(),
+            Some("架构警告：请先调用 load_skill ui-review。")
+        );
     }
 
     #[test]
@@ -2925,8 +3586,16 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify"})),
-                node("x1", "extension", json!({"extension":{"kind":"skill","name":"skill-a","target":"skill-a","requirement":"required"}})),
-                node("x2", "extension", json!({"extension":{"kind":"skill","name":"skill-b","target":"skill-b","requirement":"required"}})),
+                node(
+                    "x1",
+                    "extension",
+                    json!({"extension":{"kind":"skill","name":"skill-a","target":"skill-a","requirement":"required"}}),
+                ),
+                node(
+                    "x2",
+                    "extension",
+                    json!({"extension":{"kind":"skill","name":"skill-b","target":"skill-b","requirement":"required"}}),
+                ),
                 node("a", "action", json!({"result":"block"})),
             ],
             vec![
@@ -2950,7 +3619,10 @@ mod tests {
         // 部分满足：仍合并列出剩余项。
         let loaded_a = vec![history("load_skill", "skill-a", 1)];
         let hit2 = evaluate(&g, &write_call("src/a.ts", "x"), &loaded_a, 1, &snap, "");
-        assert_eq!(hit2.message.as_deref(), Some("请先调用 load_skill skill-b。"));
+        assert_eq!(
+            hit2.message.as_deref(),
+            Some("请先调用 load_skill skill-b。")
+        );
     }
 
     #[test]
@@ -2959,10 +3631,26 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify"})),
-                node("r1", "requirement", json!({"toolName":"read_file","targetFile":"docs/a.md"})),
-                node("r2", "requirement", json!({"toolName":"read_file","targetFile":"docs/b.md"})),
-                node("aw", "action", json!({"result":"warn","message":"警告：建议读 a"})),
-                node("ab", "action", json!({"result":"block","message":"必须读 b"})),
+                node(
+                    "r1",
+                    "requirement",
+                    json!({"toolName":"read_file","targetFile":"docs/a.md"}),
+                ),
+                node(
+                    "r2",
+                    "requirement",
+                    json!({"toolName":"read_file","targetFile":"docs/b.md"}),
+                ),
+                node(
+                    "aw",
+                    "action",
+                    json!({"result":"warn","message":"警告：建议读 a"}),
+                ),
+                node(
+                    "ab",
+                    "action",
+                    json!({"result":"block","message":"必须读 b"}),
+                ),
             ],
             vec![
                 edge("e1", "t", "r1", Some("out")),
@@ -2973,7 +3661,10 @@ mod tests {
         );
         let hit = evaluate(&g, &write_call("src/x.ts", "x"), &[], 1, &snapshot(), "");
         assert!(hit.blocked && !hit.warn);
-        assert_eq!(hit.message.as_deref(), Some("1. 警告：建议读 a\n2. 必须读 b"));
+        assert_eq!(
+            hit.message.as_deref(),
+            Some("1. 警告：建议读 a\n2. 必须读 b")
+        );
     }
 
     #[test]
@@ -3002,7 +3693,12 @@ mod tests {
             hit.message.as_deref(),
             Some("验收未完成前不能进行其他操作，请先完成以下验收：\n1. 调用 load_skill skill-a\n2. 调用 load_skill skill-b")
         );
-        let pending: Vec<_> = hit.trace.iter().filter(|s| s.status == TraceStatus::Pending).map(|s| s.node_id.as_str()).collect();
+        let pending: Vec<_> = hit
+            .trace
+            .iter()
+            .filter(|s| s.status == TraceStatus::Pending)
+            .map(|s| s.node_id.as_str())
+            .collect();
         assert_eq!(pending, ["x1", "x2"]);
     }
 
@@ -3010,7 +3706,9 @@ mod tests {
     fn merge_messages_caps_at_five() {
         let six: Vec<String> = (1..=6).map(|i| format!("第{i}项")).collect();
         let merged = merge_messages(&six);
-        assert!(merged.contains("5. 第5项") && merged.contains("等 6 项") && !merged.contains("第6项"));
+        assert!(
+            merged.contains("5. 第5项") && merged.contains("等 6 项") && !merged.contains("第6项")
+        );
         assert_eq!(merge_messages(&["独苗".into()]), "独苗");
         assert_eq!(merge_messages(&[]), "");
     }
@@ -3041,30 +3739,45 @@ mod tests {
         assert!(validate_graph(&duty).is_ok());
         // subagent 出边 → 拒
         let bad_out = graph(
-            vec![subagent_node("s", "explore"), node("a", "action", json!({"result":"block"}))],
+            vec![
+                subagent_node("s", "explore"),
+                node("a", "action", json!({"result":"block"})),
+            ],
             vec![edge("e1", "s", "a", Some("pass"))],
         );
         assert!(validate_graph(&bad_out).is_err());
         // fail 出口接 subagent → 拒（条件节点 fail / 扩展 fail 都不行）
         let bad_fail = graph(
-            vec![skill_ext("x", "ui-guidelines", "required"), subagent_node("s", "explore")],
+            vec![
+                skill_ext("x", "ui-guidelines", "required"),
+                subagent_node("s", "explore"),
+            ],
             vec![edge("e1", "x", "s", Some("fail"))],
         );
         assert!(validate_graph(&bad_fail).is_err());
         let bad_fail2 = graph(
-            vec![node("r", "requirement", json!({"toolName":"read_file"})), subagent_node("s", "explore")],
+            vec![
+                node("r", "requirement", json!({"toolName":"read_file"})),
+                subagent_node("s", "explore"),
+            ],
             vec![edge("e1", "r", "s", Some("fail"))],
         );
         assert!(validate_graph(&bad_fail2).is_err());
         // Action → subagent → 拒（动作不能声明义务）
         let bad_action = graph(
-            vec![node("a", "action", json!({"result":"block"})), subagent_node("s", "explore")],
+            vec![
+                node("a", "action", json!({"result":"block"})),
+                subagent_node("s", "explore"),
+            ],
             vec![edge("e1", "a", "s", Some("pass"))],
         );
         assert!(validate_graph(&bad_action).is_err());
         // 合法：extension --pass--> subagent（纯授权）
         let ok = graph(
-            vec![skill_ext("x", "ui-guidelines", "required"), subagent_node("s", "explore")],
+            vec![
+                skill_ext("x", "ui-guidelines", "required"),
+                subagent_node("s", "explore"),
+            ],
             vec![edge("e1", "x", "s", Some("pass"))],
         );
         assert!(validate_graph(&ok).is_ok());
@@ -3077,7 +3790,11 @@ mod tests {
                 skill_ext("x1", "ui-guidelines", "required"),
                 skill_ext("x2", "ui-guidelines", "optional"), // 同名 optional → required 胜出
                 skill_ext("x3", "plan-review", "optional"),
-                node("m", "extension", json!({"extension":{"kind":"mcp","name":"pg","target":"pg","requirement":"required"}})),
+                node(
+                    "m",
+                    "extension",
+                    json!({"extension":{"kind":"mcp","name":"pg","target":"pg","requirement":"required"}}),
+                ),
                 subagent_node("s", "explore"),
                 subagent_node("other", "general"),
             ],
@@ -3091,10 +3808,17 @@ mod tests {
         );
         let bindings = subagent_bindings(&g, "explore", &BTreeMap::new());
         assert_eq!(bindings.len(), 3);
-        let ui = bindings.iter().find(|b| b.target == "ui-guidelines").unwrap();
+        let ui = bindings
+            .iter()
+            .find(|b| b.target == "ui-guidelines")
+            .unwrap();
         assert!(ui.required, "同名 optional 绑定应合并为 required");
-        assert!(bindings.iter().any(|b| !b.required && b.target == "plan-review"));
-        assert!(bindings.iter().any(|b| b.kind == ExtensionKind::Mcp && b.target == "pg"));
+        assert!(bindings
+            .iter()
+            .any(|b| !b.required && b.target == "plan-review"));
+        assert!(bindings
+            .iter()
+            .any(|b| b.kind == ExtensionKind::Mcp && b.target == "pg"));
         // 其它类型的绑定互不影响
         assert_eq!(subagent_bindings(&g, "general", &BTreeMap::new()).len(), 1);
         assert!(subagent_bindings(&g, "nobody", &BTreeMap::new()).is_empty());
@@ -3104,8 +3828,16 @@ mod tests {
     fn subagent_bindings_expands_plugins() {
         let g = graph(
             vec![
-                node("p", "extension", json!({"extension":{"kind":"plugin","name":"bundle","target":"bundle","requirement":"required"}})),
-                node("q", "extension", json!({"extension":{"kind":"plugin","name":"ghost","target":"ghost","requirement":"required"}})),
+                node(
+                    "p",
+                    "extension",
+                    json!({"extension":{"kind":"plugin","name":"bundle","target":"bundle","requirement":"required"}}),
+                ),
+                node(
+                    "q",
+                    "extension",
+                    json!({"extension":{"kind":"plugin","name":"ghost","target":"ghost","requirement":"required"}}),
+                ),
                 subagent_node("s", "explore"),
             ],
             vec![
@@ -3115,13 +3847,28 @@ mod tests {
         );
         let plugins: BTreeMap<String, ResolvedPlugin> = [(
             "bundle".to_string(),
-            ResolvedPlugin { kind: ExtensionKind::Mcp, target: "pg".into(), tool: Some("query".into()) },
-        )].into_iter().collect();
+            ResolvedPlugin {
+                kind: ExtensionKind::Mcp,
+                target: "pg".into(),
+                tool: Some("query".into()),
+            },
+        )]
+        .into_iter()
+        .collect();
         let bindings = subagent_bindings(&g, "explore", &plugins);
         assert_eq!(bindings.len(), 2);
-        let mcp = bindings.iter().find(|b| b.kind == ExtensionKind::Mcp).unwrap();
-        assert_eq!((mcp.target.as_str(), mcp.tool.as_deref()), ("pg", Some("query")));
-        let missing = bindings.iter().find(|b| b.kind == ExtensionKind::Plugin).unwrap();
+        let mcp = bindings
+            .iter()
+            .find(|b| b.kind == ExtensionKind::Mcp)
+            .unwrap();
+        assert_eq!(
+            (mcp.target.as_str(), mcp.tool.as_deref()),
+            ("pg", Some("query"))
+        );
+        let missing = bindings
+            .iter()
+            .find(|b| b.kind == ExtensionKind::Plugin)
+            .unwrap();
         assert!(missing.missing.is_some());
     }
 
@@ -3166,11 +3913,18 @@ mod tests {
         if required {
             subagent_node(id, agent)
         } else {
-            node(id, "subagent", json!({ "agent": agent, "requirement": "optional" }))
+            node(
+                id,
+                "subagent",
+                json!({ "agent": agent, "requirement": "optional" }),
+            )
         }
     }
 
-    fn squad_json(nodes: Vec<serde_json::Value>, edges: Vec<serde_json::Value>) -> serde_json::Value {
+    fn squad_json(
+        nodes: Vec<serde_json::Value>,
+        edges: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
         json!({ "nodes": nodes, "edges": edges })
     }
 
@@ -3179,8 +3933,10 @@ mod tests {
         edges: Vec<serde_json::Value>,
         squads: serde_json::Value,
     ) -> ArchitectureGraph {
-        serde_json::from_value(json!({ "version": 1, "nodes": nodes, "edges": edges, "squads": squads }))
-            .unwrap()
+        serde_json::from_value(
+            json!({ "version": 1, "nodes": nodes, "edges": edges, "squads": squads }),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -3216,14 +3972,20 @@ mod tests {
         assert!(validate_graph(&ok).is_ok());
         // squad 节点出边 → 拒（与 subagent 同为装配终点）
         let out = graph_with_squads(
-            vec![squad_node("sq", "team"), node("a", "action", json!({"result":"block"}))],
+            vec![
+                squad_node("sq", "team"),
+                node("a", "action", json!({"result":"block"})),
+            ],
             vec![edge("e1", "sq", "a", Some("pass"))],
             json!({ "team": squad_json(vec![member_node("m", "explore", true)], vec![]) }),
         );
         assert!(validate_graph(&out).is_err());
         // 义务入边（trigger --out--> squad）→ 合法
         let duty = graph_with_squads(
-            vec![node("t", "trigger", json!({"action":"any"})), squad_node("sq", "team")],
+            vec![
+                node("t", "trigger", json!({"action":"any"})),
+                squad_node("sq", "team"),
+            ],
             vec![edge("e1", "t", "sq", Some("out"))],
             json!({ "team": squad_json(vec![member_node("m", "explore", true)], vec![]) }),
         );
@@ -3241,7 +4003,10 @@ mod tests {
         };
         // 非 子智能体/扩展 节点 → 拒
         assert!(validate_graph(&sq(
-            vec![member_node("m", "explore", true), node("t", "trigger", json!({"action":"any"}))],
+            vec![
+                member_node("m", "explore", true),
+                node("t", "trigger", json!({"action":"any"}))
+            ],
             vec![],
         ))
         .is_err());
@@ -3253,7 +4018,10 @@ mod tests {
         .is_err());
         // 成员普通出边（非 dispatch）→ 拒
         assert!(validate_graph(&sq(
-            vec![member_node("c", "cto", true), member_node("m", "explore", true)],
+            vec![
+                member_node("c", "cto", true),
+                member_node("m", "explore", true)
+            ],
             vec![edge("e1", "c", "m", Some("pass"))],
         ))
         .is_err());
@@ -3272,13 +4040,22 @@ mod tests {
         .is_err());
         // 指挥被 dispatch 指向 → 拒
         assert!(validate_graph(&sq(
-            vec![member_node("c", "cto", true), member_node("m", "explore", true)],
-            vec![edge("e1", "m", "c", Some("dispatch")), edge("e2", "c", "m", Some("dispatch"))],
+            vec![
+                member_node("c", "cto", true),
+                member_node("m", "explore", true)
+            ],
+            vec![
+                edge("e1", "m", "c", Some("dispatch")),
+                edge("e2", "c", "m", Some("dispatch"))
+            ],
         ))
         .is_err());
         // 扩展 fail 出口 → 拒
         assert!(validate_graph(&sq(
-            vec![skill_ext("x", "ui-guidelines", "required"), member_node("m", "explore", true)],
+            vec![
+                skill_ext("x", "ui-guidelines", "required"),
+                member_node("m", "explore", true)
+            ],
             vec![edge("e1", "x", "m", Some("fail"))],
         ))
         .is_err());
@@ -3294,8 +4071,16 @@ mod tests {
         .is_err());
         // 成员再派成员 = 第二指挥 → 拒（成员环在结构上必然多指挥，DAG 检测为防御性兜底）
         assert!(validate_graph(&sq(
-            vec![member_node("c", "cto", true), member_node("m1", "explore", true), member_node("m2", "review", true)],
-            vec![edge("e1", "c", "m1", Some("dispatch")), edge("e2", "c", "m2", Some("dispatch")), edge("e3", "m1", "m2", Some("dispatch"))],
+            vec![
+                member_node("c", "cto", true),
+                member_node("m1", "explore", true),
+                member_node("m2", "review", true)
+            ],
+            vec![
+                edge("e1", "c", "m1", Some("dispatch")),
+                edge("e2", "c", "m2", Some("dispatch")),
+                edge("e3", "m1", "m2", Some("dispatch"))
+            ],
         ))
         .is_err());
         // 合法：指挥 + 成员 + 内部装配
@@ -3305,7 +4090,10 @@ mod tests {
                 member_node("m", "explore", true),
                 skill_ext("x", "ui-guidelines", "required"),
             ],
-            vec![edge("e1", "c", "m", Some("dispatch")), edge("e2", "x", "m", Some("pass"))],
+            vec![
+                edge("e1", "c", "m", Some("dispatch")),
+                edge("e2", "x", "m", Some("pass"))
+            ],
         ))
         .is_ok());
     }
@@ -3418,7 +4206,10 @@ mod tests {
                 skill_ext("x", "ui-guidelines", "required"),
                 squad_node("sq", "team"),
             ],
-            vec![edge("e1", "t", "x", Some("out")), edge("e2", "x", "sq", Some("pass"))],
+            vec![
+                edge("e1", "t", "x", Some("out")),
+                edge("e2", "x", "sq", Some("pass")),
+            ],
             json!({ "team": squad_json(vec![member_node("m", "explore", true)], vec![]) }),
         );
         let snap = snapshot();
@@ -3452,7 +4243,10 @@ mod tests {
         let hit = evaluate(&g, &write_call("src/a.ts", "x"), &[], 1, &snap, "");
         assert!(hit.matched && hit.blocked);
         let message = hit.message.unwrap();
-        assert!(message.contains("team"), "默认义务消息应点名军团：{message}");
+        assert!(
+            message.contains("team"),
+            "默认义务消息应点名军团：{message}"
+        );
         // 历史 target 为 type/description——前缀匹配命中
         let spawned = [history("spawn_subagent", "team/调研任务", 1)];
         let ok = evaluate(&g, &write_call("src/a.ts", "x"), &spawned, 1, &snap, "");
@@ -3472,16 +4266,21 @@ mod tests {
         // 节点显式 scope=session：本 session 派过一次即放行——重型调研义务
         // 不被后续轻量任务 run 反复触发。
         let g = graph_with_squads(
-            vec![
-                node("t", "trigger", json!({"action":"plan"})),
-                { let mut v = squad_node("sq", "team"); v["data"]["scope"] = json!("session"); v },
-            ],
+            vec![node("t", "trigger", json!({"action":"plan"})), {
+                let mut v = squad_node("sq", "team");
+                v["data"]["scope"] = json!("session");
+                v
+            }],
             vec![edge("e1", "t", "sq", Some("out"))],
             json!({ "team": squad_json(vec![member_node("m", "explore", true)], vec![]) }),
         );
         validate_graph(&g).unwrap();
         let snap = snapshot();
-        let ask = PendingCall { tool: "ask_user".into(), target: String::new(), content: None };
+        let ask = PendingCall {
+            tool: "ask_user".into(),
+            target: String::new(),
+            content: None,
+        };
         // 本会话从未派发 → 拦。
         assert!(evaluate(&g, &ask, &[], 1, &snap, "").blocked);
         // 旧 run 的派发记录在 session 窗口下仍算数 → 放行。
@@ -3504,10 +4303,18 @@ mod tests {
         );
         validate_graph(&g).unwrap();
         let snap = snapshot();
-        let spawn = PendingCall { tool: "spawn_subagent".into(), target: "team/调研".into(), content: None };
+        let spawn = PendingCall {
+            tool: "spawn_subagent".into(),
+            target: "team/调研".into(),
+            content: None,
+        };
         assert!(!evaluate(&g, &spawn, &[], 1, &snap, "").blocked);
         // 派发别的类型仍被拦（当前调用不满足本义务）
-        let other = PendingCall { tool: "spawn_subagent".into(), target: "other/x".into(), content: None };
+        let other = PendingCall {
+            tool: "spawn_subagent".into(),
+            target: "other/x".into(),
+            content: None,
+        };
         assert!(evaluate(&g, &other, &[], 1, &snap, "").blocked);
     }
 
@@ -3517,7 +4324,11 @@ mod tests {
         let g = graph(
             vec![
                 node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
-                node("r", "requirement", json!({"toolName":"read_file","targetFile":"docs"})),
+                node(
+                    "r",
+                    "requirement",
+                    json!({"toolName":"read_file","targetFile":"docs"}),
+                ),
                 subagent_node("s", "explore"),
             ],
             vec![
@@ -3537,14 +4348,18 @@ mod tests {
         assert!(blocked.blocked);
         assert!(blocked.message.unwrap().contains("explore"));
         // 要求满足 + 已派发 → 放行
-        let done = [history("read_file", "docs/a.md", 1), history("spawn_subagent", "explore/x", 1)];
+        let done = [
+            history("read_file", "docs/a.md", 1),
+            history("spawn_subagent", "explore/x", 1),
+        ];
         assert!(!evaluate(&g, &write_call("src/a.ts", "x"), &done, 1, &snap, "").blocked);
         // 自定义 message 优先于默认义务文案
         let g2 = graph(
-            vec![
-                node("t", "trigger", json!({"action":"modify"})),
-                { let mut v = subagent_node("s", "explore"); v["data"]["message"] = json!("先派 explore 再写"); v },
-            ],
+            vec![node("t", "trigger", json!({"action":"modify"})), {
+                let mut v = subagent_node("s", "explore");
+                v["data"]["message"] = json!("先派 explore 再写");
+                v
+            }],
             vec![edge("e1", "t", "s", Some("out"))],
         );
         let hit = evaluate(&g2, &write_call("src/a.ts", "x"), &[], 1, &snap, "");
@@ -3573,7 +4388,10 @@ mod tests {
                 node("dup", "requirement", json!({"toolName":"project_tool"})),
                 squad_node("psq", "research-team"), // 同名军团节点 → 覆盖 global
             ],
-            vec![edge("pe1", "pt", "dup", Some("out")), edge("pe2", "dup", "psq", Some("pass"))],
+            vec![
+                edge("pe1", "pt", "dup", Some("out")),
+                edge("pe2", "dup", "psq", Some("pass")),
+            ],
             json!({ "research-team": squad_json(vec![member_node("pm", "general", true)], vec![]) }),
         );
         let merged = merge_graphs(global, project);
@@ -3586,7 +4404,13 @@ mod tests {
         assert_eq!(merged.edges.len(), 3);
         assert!(merged.edges.iter().any(|edge| edge.id == "ge3"));
         // squads 表同名 project 覆盖。
-        assert_eq!(merged.squads["research-team"].nodes[0].data.agent.as_deref(), Some("general"));
+        assert_eq!(
+            merged.squads["research-team"].nodes[0]
+                .data
+                .agent
+                .as_deref(),
+            Some("general")
+        );
         validate_graph(&merged).unwrap();
     }
 
@@ -3611,12 +4435,26 @@ mod tests {
         // modify 调用命中全局义务链：未派发 → 拦。
         assert!(evaluate(&merged, &write_call("src/a.ts", "x"), &[], 1, &snap, "").blocked);
         // update_plan 命中项目 trigger（无下游）→ 不拦；两方各自生效。
-        let plan_call = PendingCall { tool: "update_plan".into(), target: "s".into(), content: None };
+        let plan_call = PendingCall {
+            tool: "update_plan".into(),
+            target: "s".into(),
+            content: None,
+        };
         assert!(evaluate(&merged, &plan_call, &[], 1, &snap, "").matched);
         assert!(!evaluate(&merged, &plan_call, &[], 1, &snap, "").blocked);
         // 派发后 modify 放行。
         let spawned = [history("spawn_subagent", "team/调研", 1)];
-        assert!(!evaluate(&merged, &write_call("src/a.ts", "x"), &spawned, 1, &snap, "").blocked);
+        assert!(
+            !evaluate(
+                &merged,
+                &write_call("src/a.ts", "x"),
+                &spawned,
+                1,
+                &snap,
+                ""
+            )
+            .blocked
+        );
     }
 
     #[test]

@@ -2,11 +2,11 @@ use serde::Serialize;
 
 use crate::domain::{
     architecture::TraceStep,
+    compaction::ContextCompaction,
     metrics::RunMetrics,
     plan::{PlanCard, PlanStep},
     session::{Mode, RunView},
     subagent::{SubagentStatus, SubagentTokenKind, SubagentView},
-    compaction::ContextCompaction,
     user_question::Question,
 };
 
@@ -106,6 +106,15 @@ pub enum EventData {
         run_id: i64,
         token: String,
     },
+    /// 运行中插话：用户在 run 活动期提交的即时指令——注入下一轮上下文
+    /// （agent 循环以【用户插话】user 消息接收），UI 渲染为插话气泡。
+    Steering {
+        #[serde(rename = "runId")]
+        run_id: i64,
+        #[serde(rename = "sessionId")]
+        session_id: i64,
+        text: String,
+    },
     /// Structured tool lifecycle event.
     ToolCall {
         #[serde(rename = "runId")]
@@ -143,7 +152,9 @@ pub enum EventData {
         token: String,
     },
     /// Synthetic context-compaction separator (ZCode `context_compaction`).
-    ContextCompaction { compaction: ContextCompaction },
+    ContextCompaction {
+        compaction: ContextCompaction,
+    },
     /// The model is waiting for a structured answer from the user.
     UserQuestion {
         #[serde(rename = "runId")]
@@ -228,7 +239,10 @@ mod tests {
                 token: "thinking".into(),
             },
         };
-        assert_eq!(serde_json::to_value(reasoning).unwrap()["type"], "reasoning");
+        assert_eq!(
+            serde_json::to_value(reasoning).unwrap()["type"],
+            "reasoning"
+        );
         let call = KernelEvent {
             sequence: 6,
             data: EventData::ToolCall {
@@ -297,7 +311,10 @@ mod tests {
         };
         let started = KernelEvent {
             sequence: 9,
-            data: EventData::SubagentStarted { run_id: 7, subagent: view },
+            data: EventData::SubagentStarted {
+                run_id: 7,
+                subagent: view,
+            },
         };
         let value = serde_json::to_value(started).unwrap();
         assert_eq!(value["type"], "subagent_started");

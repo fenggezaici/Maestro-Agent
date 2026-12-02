@@ -29,8 +29,15 @@ pub fn resolve_engine(credentials: &CredentialStore) -> Result<(&'static str, St
     Err("未配置搜索 API key。请在设置中配置 Tavily 或 Brave 的 key 后重试。".into())
 }
 
-pub async fn search(engine: &str, key: &str, query: &str, max_results: Option<usize>) -> Result<Vec<SearchHit>, String> {
-    let count = max_results.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, MAX_RESULTS_CEILING);
+pub async fn search(
+    engine: &str,
+    key: &str,
+    query: &str,
+    max_results: Option<usize>,
+) -> Result<Vec<SearchHit>, String> {
+    let count = max_results
+        .unwrap_or(DEFAULT_MAX_RESULTS)
+        .clamp(1, MAX_RESULTS_CEILING);
     match engine {
         "tavily" => search_tavily(key, query, count).await,
         "brave" => search_brave(key, query, count).await,
@@ -70,17 +77,29 @@ async fn search_tavily(key: &str, query: &str, count: usize) -> Result<Vec<Searc
     if let Some(error) = interpret_status(response.status()) {
         return Err(error);
     }
-    let body: serde_json::Value = response.json().await.map_err(|error| format!("搜索响应解析失败：{error}"))?;
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| format!("搜索响应解析失败：{error}"))?;
     Ok(body
         .get("results")
         .and_then(|value| value.as_array())
-        .map(|items| items.iter().filter_map(|item| {
-            Some(SearchHit {
-                title: item.get("title")?.as_str()?.to_string(),
-                url: item.get("url")?.as_str()?.to_string(),
-                snippet: item.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            })
-        }).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(SearchHit {
+                        title: item.get("title")?.as_str()?.to_string(),
+                        url: item.get("url")?.as_str()?.to_string(),
+                        snippet: item
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
         .unwrap_or_default())
 }
 
@@ -96,29 +115,49 @@ async fn search_brave(key: &str, query: &str, count: usize) -> Result<Vec<Search
     if let Some(error) = interpret_status(response.status()) {
         return Err(error);
     }
-    let body: serde_json::Value = response.json().await.map_err(|error| format!("搜索响应解析失败：{error}"))?;
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| format!("搜索响应解析失败：{error}"))?;
     Ok(body
         .get("web")
         .and_then(|web| web.get("results"))
         .and_then(|value| value.as_array())
-        .map(|items| items.iter().filter_map(|item| {
-            Some(SearchHit {
-                title: item.get("title")?.as_str()?.to_string(),
-                url: item.get("url")?.as_str()?.to_string(),
-                snippet: item.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            })
-        }).collect())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(SearchHit {
+                        title: item.get("title")?.as_str()?.to_string(),
+                        url: item.get("url")?.as_str()?.to_string(),
+                        snippet: item
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
         .unwrap_or_default())
 }
 
 /// 格式化输出：编号列表 + 不可信边界。超限时截断并标注。
 pub fn format_hits(query: &str, hits: &[SearchHit]) -> String {
     if hits.is_empty() {
-        return format!("搜索 \"{query}\" 没有返回结果。可尝试改写查询或使用 web_fetch 直接抓取已知 URL。");
+        return format!(
+            "搜索 \"{query}\" 没有返回结果。可尝试改写查询或使用 web_fetch 直接抓取已知 URL。"
+        );
     }
     let mut body = String::new();
     for (index, hit) in hits.iter().enumerate() {
-        body.push_str(&format!("{}. {}\n   {}\n   {}\n\n", index + 1, hit.title, hit.url, hit.snippet.replace('\n', " ")));
+        body.push_str(&format!(
+            "{}. {}\n   {}\n   {}\n\n",
+            index + 1,
+            hit.title,
+            hit.url,
+            hit.snippet.replace('\n', " ")
+        ));
     }
     let mut truncated = false;
     if body.chars().count() > MAX_OUTPUT_CHARS {
@@ -140,8 +179,16 @@ mod tests {
     #[test]
     fn format_wraps_untrusted_boundary_and_numbers_hits() {
         let hits = vec![
-            SearchHit { title: "标题一".into(), url: "https://a.com".into(), snippet: "摘要一\n换行".into() },
-            SearchHit { title: "标题二".into(), url: "https://b.com".into(), snippet: String::new() },
+            SearchHit {
+                title: "标题一".into(),
+                url: "https://a.com".into(),
+                snippet: "摘要一\n换行".into(),
+            },
+            SearchHit {
+                title: "标题二".into(),
+                url: "https://b.com".into(),
+                snippet: String::new(),
+            },
         ];
         let out = format_hits("rust async", &hits);
         assert!(out.contains("untrusted-search-results"), "{out}");
@@ -161,7 +208,11 @@ mod tests {
     #[test]
     fn overlong_output_is_truncated() {
         let hits: Vec<SearchHit> = (0..10)
-            .map(|i| SearchHit { title: format!("t{i}"), url: "https://x.com".into(), snippet: "长".repeat(500) })
+            .map(|i| SearchHit {
+                title: format!("t{i}"),
+                url: "https://x.com".into(),
+                snippet: "长".repeat(500),
+            })
             .collect();
         let out = format_hits("q", &hits);
         assert!(out.contains("已截断"), "{out}");

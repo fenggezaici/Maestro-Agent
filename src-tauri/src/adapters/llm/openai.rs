@@ -89,7 +89,10 @@ impl LlmProvider for OpenAiProvider {
             payload["stream_options"] = json!({ "include_usage": true });
             if let Some(level) = &config.reasoning {
                 if !matches!(config.provider, super::Provider::Openai)
-                    || !matches!(level.as_str(), "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+                    || !matches!(
+                        level.as_str(),
+                        "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    )
                 {
                     return Err("Unsupported reasoning strength for this provider/model".into());
                 }
@@ -142,7 +145,11 @@ fn merge_call(
         .unwrap_or(position as u64);
     let acc = tool_calls.entry(index).or_default();
     let mut text = String::new();
-    if let Some(id) = call.get("id").and_then(|i| i.as_str()).filter(|id| !id.is_empty()) {
+    if let Some(id) = call
+        .get("id")
+        .and_then(|i| i.as_str())
+        .filter(|id| !id.is_empty())
+    {
         if acc.id.is_empty() {
             acc.id = id.into();
         }
@@ -178,7 +185,11 @@ impl OpenAiParser {
     fn emit_text(&mut self, text: &str, events: &mut Vec<StreamEvent>) {
         self.think_buf.push_str(text);
         loop {
-            let tag = if self.inside_think { "</think>" } else { "<think>" };
+            let tag = if self.inside_think {
+                "</think>"
+            } else {
+                "<think>"
+            };
             match self.think_buf.find(tag) {
                 Some(pos) => {
                     let (head, rest) = self.think_buf.split_at(pos);
@@ -378,7 +389,9 @@ mod tests {
         assert_eq!(wire.len(), 2, "tool 文本 + 合成 user 图像消息");
         assert_eq!(wire[0]["role"], "tool");
         assert_eq!(wire[1]["role"], "user");
-        let parts = wire[1]["content"].as_array().expect("user 内容须为分块数组");
+        let parts = wire[1]["content"]
+            .as_array()
+            .expect("user 内容须为分块数组");
         assert!(parts.iter().any(|part| part["type"] == "image_url"
             && part["image_url"]["url"] == "data:image/png;base64,AAAA"));
         assert!(parts.iter().any(|part| part["type"] == "text"));
@@ -390,7 +403,11 @@ mod tests {
             role: "tool".into(),
             content: "plain".into(),
             tool_call_id: Some("call_1".into()),
-            name: None, tool_calls: None, images: None, thinking: None, is_error: false,
+            name: None,
+            tool_calls: None,
+            images: None,
+            thinking: None,
+            is_error: false,
         }];
         assert_eq!(openai_messages(&messages).len(), 1);
     }
@@ -398,10 +415,16 @@ mod tests {
     #[test]
     fn truncated_streams_are_rejected() {
         let mut parser = OpenAiParser::default();
-        feed(&mut parser, b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
+        feed(
+            &mut parser,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+        );
         assert!(parser.finish().is_err());
         let mut parser = OpenAiParser::default();
-        feed(&mut parser, b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+        feed(
+            &mut parser,
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
         assert_eq!(parser.finish().unwrap().last(), Some(&StreamEvent::Done));
     }
 

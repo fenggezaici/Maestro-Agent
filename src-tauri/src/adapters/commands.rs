@@ -45,9 +45,7 @@ pub fn parse_command_md(
     let mut body_start = 0usize;
     let trimmed = content.trim_start_matches('\u{feff}');
     if let Some(rest) = trimmed.strip_prefix("---") {
-        let fence_end = rest
-            .find("\n---")
-            .ok_or("命令文件 frontmatter 未闭合")?;
+        let fence_end = rest.find("\n---").ok_or("命令文件 frontmatter 未闭合")?;
         for line in rest[..fence_end].lines() {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
@@ -130,9 +128,17 @@ fn scan_root(root: &Path, source: SkillSource, into: &mut HashMap<String, Comman
 /// Merged view: project commands shadow global ones, sorted by name.
 pub fn scan(maestro: &Path, workspace: Option<&Path>) -> Vec<CommandView> {
     let mut found = HashMap::new();
-    scan_root(&global_commands_dir(maestro), SkillSource::Global, &mut found);
+    scan_root(
+        &global_commands_dir(maestro),
+        SkillSource::Global,
+        &mut found,
+    );
     if let Some(root) = workspace {
-        scan_root(&project_commands_dir(root), SkillSource::Project, &mut found);
+        scan_root(
+            &project_commands_dir(root),
+            SkillSource::Project,
+            &mut found,
+        );
     }
     let mut views: Vec<_> = found.into_values().collect();
     views.sort_by(|a, b| a.name.cmp(&b.name));
@@ -190,8 +196,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_file_stem_without_frontmatter() {
-        let (name, description, hint, body) =
-            parse_command_md("普通正文", "my-command").unwrap();
+        let (name, description, hint, body) = parse_command_md("普通正文", "my-command").unwrap();
         assert_eq!(name, "my-command");
         assert!(description.is_empty());
         assert!(hint.is_none());

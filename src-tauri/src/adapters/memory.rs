@@ -12,9 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::domain::{
     index_line, memory_body, parse_memory_file, render_memory_file, truncate_index,
-    validate_memory_entry, validate_memory_name, AppResult, MemoryEntry,
-    ProjectMemoryFileView, ProjectMemoryWorkspaceView, INDEX_FILE_NAME,
-    MAX_MEMORIES_PER_PROJECT, WORKSPACE_META_NAME,
+    validate_memory_entry, validate_memory_name, AppResult, MemoryEntry, ProjectMemoryFileView,
+    ProjectMemoryWorkspaceView, INDEX_FILE_NAME, MAX_MEMORIES_PER_PROJECT, WORKSPACE_META_NAME,
 };
 
 /// 记忆目录名的工作区 slug：目录名小写、非 `[a-z0-9._-]` 转 `-`、≤48 字符。
@@ -47,7 +46,8 @@ fn sanitize_slug(workspace_path: &Path) -> String {
 /// 工作区键的稳定哈希输入：能 canonicalize 用 canonical（解 symlink/8.3 短名），
 /// 否则用原路径；统一 `\` → `/`，Windows 转小写——同一路径不因写法不同分叉。
 fn normalized_key(workspace_path: &Path) -> String {
-    let canonical = fs::canonicalize(workspace_path).unwrap_or_else(|_| workspace_path.to_path_buf());
+    let canonical =
+        fs::canonicalize(workspace_path).unwrap_or_else(|_| workspace_path.to_path_buf());
     let mut text = canonical.to_string_lossy().replace('\\', "/");
     // Windows canonicalize 产出 `\\?\C:\...`  verbatim 前缀——去掉以保持键短且稳定。
     if let Some(stripped) = text.strip_prefix("//?/") {
@@ -135,7 +135,11 @@ fn scan_memory_files(dir: &Path) -> Vec<ScannedFile> {
             len: meta.map(|m| m.len()).unwrap_or(0),
         });
     }
-    files.sort_by(|a, b| b.modified_secs.cmp(&a.modified_secs).then_with(|| a.file_name.cmp(&b.file_name)));
+    files.sort_by(|a, b| {
+        b.modified_secs
+            .cmp(&a.modified_secs)
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
     files
 }
 
@@ -176,7 +180,8 @@ pub fn save(dir: &Path, entry: &MemoryEntry) -> AppResult<()> {
             ));
         }
     }
-    fs::write(&target, render_memory_file(entry)).map_err(|error| format!("无法写入记忆文件：{error}"))?;
+    fs::write(&target, render_memory_file(entry))
+        .map_err(|error| format!("无法写入记忆文件：{error}"))?;
     regenerate_index(dir)
 }
 
@@ -218,7 +223,11 @@ pub fn list_entries(dir: &Path) -> String {
                 "- {}（type: {}）— {}",
                 file.entry,
                 file.memory_type.map(|t| t.as_str()).unwrap_or("未标注"),
-                if file.description.is_empty() { "（无描述）" } else { &file.description }
+                if file.description.is_empty() {
+                    "（无描述）"
+                } else {
+                    &file.description
+                }
             );
             format!("{line} · {when}")
         })
@@ -270,7 +279,9 @@ pub fn manifest(dir: &Path, body_budget: usize) -> String {
             file.description
         );
         let path = dir.join(&file.file_name);
-        let body = fs::read_to_string(&path).map(|content| memory_body(&content)).unwrap_or_default();
+        let body = fs::read_to_string(&path)
+            .map(|content| memory_body(&content))
+            .unwrap_or_default();
         if used + body.len() <= body_budget {
             out.push_str(&header);
             out.push_str(&body);
@@ -341,7 +352,11 @@ pub fn list_workspaces(maestro_dir: &Path) -> Vec<ProjectMemoryWorkspaceView> {
 
 /// 查看器读取单个记忆文件内容（含索引）。`workspace_id` 与 `name` 都经严格
 /// 校验——寻址只落在 memory/projects 内部，结构上没有逃逸面。
-pub fn read_file_for_viewer(maestro_dir: &Path, workspace_id: &str, name: &str) -> AppResult<String> {
+pub fn read_file_for_viewer(
+    maestro_dir: &Path,
+    workspace_id: &str,
+    name: &str,
+) -> AppResult<String> {
     // workspace_id 形如 `<slug>-<hash16>`：复用 slug 字符集白名单校验，拒绝 `..`/`/`。
     if workspace_id.is_empty()
         || workspace_id.len() > 80
@@ -360,7 +375,9 @@ pub fn read_file_for_viewer(maestro_dir: &Path, workspace_id: &str, name: &str) 
     } else {
         format!("{}.md", validate_memory_name(name)?)
     };
-    let path = memory_projects_root(maestro_dir).join(workspace_id).join(&file_name);
+    let path = memory_projects_root(maestro_dir)
+        .join(workspace_id)
+        .join(&file_name);
     // 前缀比较必须作用于 canonicalize 后的路径——`Path::starts_with` 是词法
     // 比较，`projects/../x.md` 词法上仍以 projects 开头却实际逃逸一级。
     // canonicalize 要求文件存在：不存在与「记忆文件不存在」同语义，正好合一。
@@ -416,13 +433,17 @@ mod tests {
             assert_eq!(project_dir_name(path), project_dir_name(upper));
         }
         // 不同路径 → 不同键。
-        assert_ne!(project_dir_name(path), project_dir_name(Path::new(r"C:\Users\Dev\Other")));
+        assert_ne!(
+            project_dir_name(path),
+            project_dir_name(Path::new(r"C:\Users\Dev\Other"))
+        );
     }
 
     #[test]
     fn slug_fallback_and_length_cap() {
         assert!(sanitize_slug(Path::new("")).len() <= 48);
-        let long = Path::new("/very/long/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let long =
+            Path::new("/very/long/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert!(sanitize_slug(long).len() <= 48);
     }
 
@@ -434,7 +455,10 @@ mod tests {
         save(&dir, &sample_entry("alpha")).unwrap();
         save(&dir, &sample_entry("beta")).unwrap();
         let index = load_index(&dir).unwrap();
-        assert!(index.contains("- [alpha](alpha.md) — alpha 的一行描述"), "{index}");
+        assert!(
+            index.contains("- [alpha](alpha.md) — alpha 的一行描述"),
+            "{index}"
+        );
         assert!(index.contains("- [beta](beta.md)"), "{index}");
         assert_eq!(read(&dir, "alpha").unwrap(), "alpha 的正文内容");
         // 同名覆盖 = 更新，不产生重复条目。
@@ -495,7 +519,9 @@ mod tests {
         assert!(list[0].files.iter().any(|file| file.name == "alpha.md"));
         // 读取：索引与记忆条目可读；非法标识拒绝。
         let id = list[0].id.clone();
-        assert!(read_file_for_viewer(&maestro, &id, "alpha").unwrap().contains("alpha 的正文内容"));
+        assert!(read_file_for_viewer(&maestro, &id, "alpha")
+            .unwrap()
+            .contains("alpha 的正文内容"));
         assert!(read_file_for_viewer(&maestro, &id, INDEX_FILE_NAME).is_ok());
         assert!(read_file_for_viewer(&maestro, &id, "../escape").is_err());
         assert!(read_file_for_viewer(&maestro, "../..", "alpha").is_err());
@@ -528,7 +554,10 @@ mod tests {
         save(&dir, &sample_entry("alpha")).unwrap();
         save(&dir, &sample_entry("beta")).unwrap();
         let full = manifest(&dir, 8192);
-        assert!(full.contains("alpha 的正文内容") && full.contains("beta 的正文内容"), "{full}");
+        assert!(
+            full.contains("alpha 的正文内容") && full.contains("beta 的正文内容"),
+            "{full}"
+        );
         let starved = manifest(&dir, 1);
         assert!(starved.contains("正文超出预算未嵌入"), "{starved}");
         assert_eq!(manifest(&dir.join("nonexistent"), 8192), "（空）");

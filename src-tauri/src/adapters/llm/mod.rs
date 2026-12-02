@@ -72,7 +72,8 @@ fn is_local_host(host: &str) -> bool {
         || host.ends_with(".localhost")
 }
 
-impl ChatConfig {    pub fn validate(&self) -> AppResult<Url> {
+impl ChatConfig {
+    pub fn validate(&self) -> AppResult<Url> {
         if (self.api_key.trim().is_empty() && !matches!(self.provider, Provider::Ollama))
             || self.api_key.len() > 8192
             || self.api_key.chars().any(char::is_control)
@@ -368,7 +369,10 @@ fn stream_error_message(error: &reqwest::Error, config: &ChatConfig) -> String {
 
 fn retry_after_ms(response: &reqwest::Response) -> Option<u64> {
     let headers = response.headers();
-    if let Some(value) = headers.get("retry-after-ms").and_then(|value| value.to_str().ok()) {
+    if let Some(value) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+    {
         if let Ok(ms) = value.parse::<f64>() {
             return Some(ms.max(0.0) as u64);
         }
@@ -421,7 +425,10 @@ pub(crate) async fn stream_common(
         match result {
             Ok(response) => {
                 let status = response.status().as_u16();
-                if response.status().is_success() || !retryable_status(status) || attempt >= RETRY_MAX_RETRIES {
+                if response.status().is_success()
+                    || !retryable_status(status)
+                    || attempt >= RETRY_MAX_RETRIES
+                {
                     break response;
                 }
                 let delay = retry_delay(attempt, retry_after_ms(&response));
@@ -458,12 +465,12 @@ pub(crate) async fn stream_common(
         // Surface the provider's own error body (e.g. "Model Not Exist") so the
         // user sees the real reason instead of a generic guess — still redacted.
         let body = response.text().await.unwrap_or_default();
-        let detail = config
-            .redact(&body)
-            .chars()
-            .take(300)
-            .collect::<String>();
-        let suffix = if detail.trim().is_empty() { String::new() } else { format!("：{}", detail.trim()) };
+        let detail = config.redact(&body).chars().take(300).collect::<String>();
+        let suffix = if detail.trim().is_empty() {
+            String::new()
+        } else {
+            format!("：{}", detail.trim())
+        };
         return Err(match code {
             401 | 403 => format!("模型服务 HTTP {code}：请检查 API Key 与访问权限{suffix}"),
             429 => format!("模型服务 HTTP 429：请求过多或配额不足{suffix}"),
@@ -487,7 +494,12 @@ pub(crate) async fn stream_common(
             return Ok(outcome);
         }};
     }
-    let mut process = |frames: Vec<Frame>, parser: &mut dyn FrameParser, events: &mpsc::UnboundedSender<StreamEvent>, deltas_seen: &mut u64, content_seen: &mut u64| -> AppResult<bool> {
+    let mut process = |frames: Vec<Frame>,
+                       parser: &mut dyn FrameParser,
+                       events: &mpsc::UnboundedSender<StreamEvent>,
+                       deltas_seen: &mut u64,
+                       content_seen: &mut u64|
+     -> AppResult<bool> {
         for frame in frames {
             for event in parser.handle(frame)? {
                 if let StreamEvent::Usage { input, .. } = &event {
@@ -502,7 +514,12 @@ pub(crate) async fn stream_common(
                         return Err("模型回复超过 1 MiB 限制".into());
                     }
                 }
-                if matches!(event, StreamEvent::Token(_) | StreamEvent::Reasoning(_) | StreamEvent::ToolCallDelta(_)) {
+                if matches!(
+                    event,
+                    StreamEvent::Token(_)
+                        | StreamEvent::Reasoning(_)
+                        | StreamEvent::ToolCallDelta(_)
+                ) {
                     *deltas_seen += 1;
                 }
                 let done = matches!(event, StreamEvent::Done);
@@ -533,12 +550,19 @@ pub(crate) async fn stream_common(
         };
         match chunk {
             Some(Ok(bytes)) => {
-                if process(decoder.push(&bytes)?, parser, &events, &mut deltas_seen, &mut content_seen)? {
+                if process(
+                    decoder.push(&bytes)?,
+                    parser,
+                    &events,
+                    &mut deltas_seen,
+                    &mut content_seen,
+                )? {
                     finish_turn!();
                 }
             }
             Some(Err(error)) => {
-                if should_retry_stream(content_seen, stream_retries, retryable_stream_error(&error)) {
+                if should_retry_stream(content_seen, stream_retries, retryable_stream_error(&error))
+                {
                     let Some(builder) = request.try_clone() else {
                         return Err(stream_error_message(&error, config));
                     };
@@ -565,7 +589,10 @@ pub(crate) async fn stream_common(
                             return Err(format!("模型服务返回 HTTP {}", next.status().as_u16()));
                         }
                         Ok(_) => {
-                            return Err("模型服务未返回 text/event-stream，请确认接口支持 stream: true".into());
+                            return Err(
+                                "模型服务未返回 text/event-stream，请确认接口支持 stream: true"
+                                    .into(),
+                            );
                         }
                         Err(next_error) => return Err(stream_error_message(&next_error, config)),
                     }
@@ -578,7 +605,13 @@ pub(crate) async fn stream_common(
                 });
             }
             None => {
-                if process(decoder.finish()?, parser, &events, &mut deltas_seen, &mut content_seen)? {
+                if process(
+                    decoder.finish()?,
+                    parser,
+                    &events,
+                    &mut deltas_seen,
+                    &mut content_seen,
+                )? {
                     finish_turn!();
                 }
                 for event in parser.finish()? {
@@ -626,8 +659,8 @@ mod tests {
             max_output: None,
             context_window: None,
             session: None,
-        vision_capable: false,
-        memory_enabled: false,
+            vision_capable: false,
+            memory_enabled: false,
         };
         assert_eq!(
             config.validate().unwrap().as_str(),
@@ -647,7 +680,9 @@ mod tests {
             config.base_url = url.into();
             assert!(config.validate().is_ok(), "{url}");
         }
-        assert!(crate::domain::validate_messages(&[ChatMessage::text("system", "bypass")]).is_err());
+        assert!(
+            crate::domain::validate_messages(&[ChatMessage::text("system", "bypass")]).is_err()
+        );
     }
 
     fn config_for(base_url: &str, session: Option<&str>) -> ChatConfig {
@@ -678,18 +713,22 @@ mod tests {
         let request = identity_headers(client.post(url), &opencode)
             .build()
             .unwrap();
-        assert_eq!(request.headers().get("x-opencode-session").unwrap(), "maestro-7");
+        assert_eq!(
+            request.headers().get("x-opencode-session").unwrap(),
+            "maestro-7"
+        );
 
         let fallback = config_for("https://opencode.ai/zen/go/v1", None);
         let request = identity_headers(client.post(url), &fallback)
             .build()
             .unwrap();
-        assert_eq!(request.headers().get("x-opencode-session").unwrap(), "maestro-utility");
+        assert_eq!(
+            request.headers().get("x-opencode-session").unwrap(),
+            "maestro-utility"
+        );
 
         let other = config_for("https://api.openai.com/v1", Some("maestro-7"));
-        let request = identity_headers(client.post(url), &other)
-            .build()
-            .unwrap();
+        let request = identity_headers(client.post(url), &other).build().unwrap();
         assert!(request.headers().get("x-opencode-session").is_none());
     }
 

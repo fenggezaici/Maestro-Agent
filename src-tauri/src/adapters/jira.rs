@@ -53,7 +53,10 @@ pub fn error_message(error: &JiraError) -> String {
 
 impl JiraClient {
     pub fn new(base_url: String, email: String, token: String) -> Result<Self, String> {
-        if token.trim().is_empty() || token.chars().count() > 1024 || token.chars().any(char::is_control) {
+        if token.trim().is_empty()
+            || token.chars().count() > 1024
+            || token.chars().any(char::is_control)
+        {
             return Err("Jira API Token 格式无效".to_string());
         }
         if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
@@ -62,7 +65,11 @@ impl JiraClient {
         use base64::Engine as _;
         let auth_header = format!(
             "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", email.trim(), token.trim()))
+            base64::engine::general_purpose::STANDARD.encode(format!(
+                "{}:{}",
+                email.trim(),
+                token.trim()
+            ))
         );
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(TIMEOUT_SECONDS))
@@ -87,7 +94,11 @@ impl JiraClient {
         Ok(url)
     }
 
-    async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str, extra: &[(&str, &str)]) -> Result<T, JiraError> {
+    async fn get<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<T, JiraError> {
         let url = self.url(path, extra)?;
         let response = self
             .client
@@ -122,11 +133,16 @@ impl JiraClient {
                 format!(
                     "{prefix}（HTTP {}）{}",
                     status.as_u16(),
-                    if detail.is_empty() { String::new() } else { format!("：{detail}") }
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{detail}")
+                    }
                 ),
             ));
         }
-        serde_json::from_str(&body).map_err(|_| JiraError::new(JiraFailureKind::Api, "Jira 返回了无法解析的数据"))
+        serde_json::from_str(&body)
+            .map_err(|_| JiraError::new(JiraFailureKind::Api, "Jira 返回了无法解析的数据"))
     }
 
     /// Credential validation: `myself` is the lightest authenticated endpoint.
@@ -150,7 +166,10 @@ impl JiraClient {
                 boards.push(JiraBoardSummary {
                     id: board.id.to_string(),
                     name: board.name,
-                    url: format!("{}/secure/RapidBoard.jspa?rapidView={}", self.base_url, board.id),
+                    url: format!(
+                        "{}/secure/RapidBoard.jspa?rapidView={}",
+                        self.base_url, board.id
+                    ),
                     closed: false,
                     selected: false,
                 });
@@ -172,7 +191,10 @@ impl JiraClient {
             return Err(JiraError::new(JiraFailureKind::Api, "Jira 看板 ID 无效"));
         }
         let configuration: BoardConfiguration = self
-            .get(&format!("/rest/agile/1.0/board/{board_id}/configuration"), &[])
+            .get(
+                &format!("/rest/agile/1.0/board/{board_id}/configuration"),
+                &[],
+            )
             .await?;
         let mut columns: Vec<JiraColumn> = Vec::new();
         let mut status_to_column = std::collections::HashMap::new();
@@ -198,7 +220,10 @@ impl JiraClient {
                     &[
                         ("maxResults", &PAGE_SIZE.to_string()),
                         ("startAt", &start_at.to_string()),
-                        ("fields", "summary,status,issuetype,priority,assignee,updated"),
+                        (
+                            "fields",
+                            "summary,status,issuetype,priority,assignee,updated",
+                        ),
                     ],
                 )
                 .await?;
@@ -220,14 +245,25 @@ impl JiraClient {
                 summary: issue.fields.summary.clone(),
                 url: format!("{}/browse/{}", self.base_url, issue.key),
                 issue_type: issue.fields.issue_type.name.clone(),
-                priority: issue.fields.priority.as_ref().map(|priority| priority.name.clone()),
+                priority: issue
+                    .fields
+                    .priority
+                    .as_ref()
+                    .map(|priority| priority.name.clone()),
                 status: issue.fields.status.name.clone(),
                 status_id: status_id.clone(),
-                assignee: issue.fields.assignee.as_ref().map(|assignee| assignee.display_name.clone()),
+                assignee: issue
+                    .fields
+                    .assignee
+                    .as_ref()
+                    .map(|assignee| assignee.display_name.clone()),
                 updated: issue.fields.updated.clone(),
                 pos: pos as f64,
             };
-            match status_to_column.get(&status_id).and_then(|index| columns.get_mut(*index)) {
+            match status_to_column
+                .get(&status_id)
+                .and_then(|index| columns.get_mut(*index))
+            {
                 Some(column) => column.cards.push(card),
                 // Status unmapped from any column (workflow drift): keep the
                 // card visible in the first column instead of dropping it.
@@ -243,7 +279,10 @@ impl JiraClient {
             format_version: 1,
             board_id: board_id.to_string(),
             name: configuration.name,
-            url: format!("{}/secure/RapidBoard.jspa?rapidView={board_id}", self.base_url),
+            url: format!(
+                "{}/secure/RapidBoard.jspa?rapidView={board_id}",
+                self.base_url
+            ),
             synced_at: crate::domain::unix_now(),
             partial,
             columns,
@@ -366,7 +405,10 @@ mod tests {
         let configuration: BoardConfiguration = serde_json::from_str(json).unwrap();
         assert_eq!(configuration.name, "团队看板");
         assert_eq!(configuration.column_config.columns.len(), 3);
-        assert_eq!(configuration.column_config.columns[0].statuses[0].id, "10001");
+        assert_eq!(
+            configuration.column_config.columns[0].statuses[0].id,
+            "10001"
+        );
     }
 
     #[test]
@@ -392,8 +434,18 @@ mod tests {
 
     #[test]
     fn rejects_blank_or_control_character_tokens() {
-        assert!(JiraClient::new("https://x.atlassian.net".into(), "a@b.c".into(), "  ".into()).is_err());
-        assert!(JiraClient::new("https://x.atlassian.net".into(), "a@b.c".into(), "ok".into()).is_ok());
+        assert!(JiraClient::new(
+            "https://x.atlassian.net".into(),
+            "a@b.c".into(),
+            "  ".into()
+        )
+        .is_err());
+        assert!(JiraClient::new(
+            "https://x.atlassian.net".into(),
+            "a@b.c".into(),
+            "ok".into()
+        )
+        .is_ok());
         assert!(JiraClient::new("not-a-url".into(), "a@b.c".into(), "ok".into()).is_err());
     }
 }
