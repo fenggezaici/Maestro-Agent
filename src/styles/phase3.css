@@ -1,6 +1,7 @@
 /* Phase 3: chat typography and color tokens only. No layout, DOM or event
    changes — scrolling, folding, tool expansion and approvals must behave
    exactly as before. */
+[data-theme="light"] .chat-history-shell { color: var(--color-foreground); }
 .agent-copy,
 .user-message > p {
   color: var(--color-foreground);

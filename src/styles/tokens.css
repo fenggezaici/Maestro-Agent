@@ -103,3 +103,14 @@
   --shadow-popover: 0 10px 40px #00000018, inset 0 0 0 1px #00000008;
   --shadow-composer: 0 8px 28px #00000010, inset 0 1px #00000006;
 }
+
+[data-theme="light"] .chat-history-shell,
+[data-theme="light"] .composer-stack {
+  --color-foreground: #18181b;
+  --color-foreground-subtle: #3f3f46;
+  --color-foreground-subtlest: #52525b;
+}
+
+[data-theme="light"] .composer-stack {
+  --color-border-subtle: rgba(0, 0, 0, 0.12);
+}

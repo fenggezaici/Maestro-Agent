@@ -305,9 +305,11 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
           return <>
             {timeline?.length
               ? (() => {
-                const blocks: Array<{ key: string; items?: TimelineItem[]; text?: string }> = [];
+                const blocks: Array<{ key: string; items?: TimelineItem[]; text?: string; steering?: string }> = [];
                 timeline.forEach((item, index) => {
                   if (item.kind === 'content') { blocks.push({ key: `c${index}`, text: item.text }); return; }
+                  // 插话独立成块（不进执行组）——渲染为带徽标的用户气泡。
+                  if (item.kind === 'steering') { blocks.push({ key: `s${index}`, steering: item.text }); return; }
                   const last = blocks[blocks.length - 1];
                   if (last && last.items) last.items.push(item);
                   else blocks.push({ key: `e${index}`, items: [item] });
@@ -317,6 +319,8 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
                 return <>
                   {blocks.map((block, index) => block.text !== undefined
                     ? <div key={block.key} aria-label={`回复内容 ${run.id}`} aria-busy={run.status === 'running'} className="agent-copy"><MD content={block.text} light={theme === 'light'} /></div>
+                    : block.steering !== undefined
+                      ? <article key={block.key} className="user-message steering-message" aria-label={`插话 ${run.id}`}><div className="message-meta"><span className="user-avatar">Y</span><strong>You</strong><span className="steering-badge">插话</span></div><p>{block.steering}</p></article>
                     : <ExecutionGroup key={block.key} timeline={block.items!} running={run.status === 'running' && index === blocks.length - 1}>
                         {block.items!.map((item, itemIndex) => {
                           if (item.kind === 'reasoning') return <ReasoningNode key={`r${itemIndex}`} segment={item.segment} display={reasoningDisplay} />;

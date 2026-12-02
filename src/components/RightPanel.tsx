@@ -7,7 +7,7 @@ import type { FileNode } from '../api/workspace';
 import { pickDirectory } from '../api/dialog';
 import type { PlanCard, PlanStep, SubagentView } from '../api/types';
 import type { ReviewFile } from '../lib/conversation';
-import type { WorkspaceController } from '../hooks/useWorkspace';
+import { useWorkspaceState } from '../hooks/useWorkspace';
 import { useKernelStore } from '../stores/useKernelStore';
 import { mockExplorerFiles, type ExplorerFile } from './workbenchMock';
 import type { ExplorerViewState } from './ExplorerPanel';
@@ -127,13 +127,13 @@ function ChangesList({ files, activePath, onPick }: { files: ReviewFile[]; activ
 /// toggled by a compact segmented header) + a right preview column that shows
 /// CodeViewer for workspace files, LightweightDiffPreview for changed files, and a slim
 /// approval bar while a call is suspended.
-const RightPanel = memo(function RightPanel({ listTab, onListTabChange, openTabs, onAddTab, onCloseTab, activeFile, onActiveFile, reviewFiles, plans, planSteps, planRunning, preview, workspace, explorerView, onExplorerViewChange, scope, fontSize, fontFamily, subagents, activeSubagentId, onActiveSubagent, onCancelSubagent, reasoningDisplay, light, onOpenWorkspaceFile, browserStorageKey }: {
+const RightPanel = memo(function RightPanel({ listTab, onListTabChange, openTabs, onAddTab, onCloseTab, activeFile, onActiveFile, reviewFiles, plans, planSteps, planRunning, preview, explorerView, onExplorerViewChange, scope, fontSize, fontFamily, subagents, activeSubagentId, onActiveSubagent, onCancelSubagent, reasoningDisplay, light, onOpenWorkspaceFile, browserStorageKey }: {
   listTab: ListTab; onListTabChange: (tab: ListTab) => void;
   openTabs: ListTab[]; onAddTab: (tab: ListTab) => void; onCloseTab: (tab: ListTab) => void;
   activeFile: ActiveFile | null; onActiveFile: (file: ActiveFile | null) => void;
   reviewFiles: ReviewFile[]; plans: PlanCard[];
   planSteps: PlanStep[]; planRunning: boolean;
-  preview: boolean; workspace: WorkspaceController;
+  preview: boolean;
   explorerView: ExplorerViewState; onExplorerViewChange: (view: ExplorerViewState) => void;
   scope: string; fontSize: number; fontFamily: string; browserStorageKey?: string;
   subagents: SubagentView[]; activeSubagentId: string | null; onActiveSubagent: (id: string) => void;
@@ -141,6 +141,7 @@ const RightPanel = memo(function RightPanel({ listTab, onListTabChange, openTabs
   onOpenWorkspaceFile?: (path: string) => void;
 }) {
   const t = useT();
+  const workspace = useWorkspaceState();
   // Agent write/command side effects bump this tick — coalesce bursts into one
   // refresh so a long tool loop cannot keep the tree permanently "loading".
   const tick = useKernelStore((s) => s.workspaceTick);

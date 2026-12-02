@@ -280,7 +280,10 @@ function Composer({ ref, atBottom, onScrollBottom, onSubmit, attachments, onAtta
       <div className="flex-1" /><ComposerControls preview={preview} disabled={blocked || running} preferences={preferences} onPreferences={onPreferences} settingsVersion={settingsVersion} onError={onError} onCapability={onCapability} />
       <ContextRing key={sessionId} used={sessionUsage(runs, metrics, context, compactions).contextUsed} context={context} />
       <span className={`input-count ${promptBytes > 8192 ? 'invalid' : ''}`}>{promptBytes > 0 ? `${promptBytes} / 8192` : 'Enter ↵'}</span>
-      {running && !preview ? <IconButton label="停止生成" className="stop-button" onClick={onCancel}><Square size={13} /></IconButton> : <button type="submit" aria-label="发送" className="send-button" disabled={blocked || promptBytes === 0 || promptBytes > 8192}><ArrowUp size={19} strokeWidth={1.8} /></button>}
+      {running && !preview ? <>
+        <button type="submit" aria-label="插话发送" title="运行中发送将作为插话注入下一轮" className="send-button" disabled={blocked || promptBytes === 0 || promptBytes > 8192}><ArrowUp size={19} strokeWidth={1.8} /></button>
+        <IconButton label="停止生成" className="stop-button" onClick={onCancel}><Square size={13} /></IconButton>
+      </> : <button type="submit" aria-label="发送" className="send-button" disabled={blocked || promptBytes === 0 || promptBytes > 8192}><ArrowUp size={19} strokeWidth={1.8} /></button>}
     </div>
   </form><SessionStats runs={runs} metrics={metrics} context={context} compactions={compactions} /><div className="composer-caption"><span><ShieldCheck size={11} />{preview ? '预览不调用模型；媒体仅本地显示' : '图片/文本附件随消息发送（图片需视觉模型）；视频仅本地预览。'}</span><span>{modelLabel || 'Maestro Agent'}</span></div></div></div>;
 }

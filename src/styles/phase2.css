@@ -1,5 +1,6 @@
 /* Phase 2 token layer: composer shell, toolbar controls, model picker,
    context ring and composer stats. Chat transcript rules remain untouched. */
+[data-theme="light"] .composer-stack { color: var(--color-foreground); }
 .composer-area {
   padding: 16px 28px 18px;
   background: linear-gradient(transparent, var(--color-canvas) 18%);
@@ -14,6 +15,7 @@
   box-shadow: var(--shadow-composer);
   position: relative;
 }
+[data-theme="light"] .composer-stack .composer { background: var(--color-canvas); }
 .slash-panel {
   position: absolute;
   left: 0;
@@ -92,7 +94,7 @@
 .composer-project-chip:disabled { opacity: 0.55; }
 .model-picker-trigger {
   min-height: var(--control-md);
-  max-width: 220px;
+  max-width: 250px;
   padding: 0 var(--space-2);
   border-radius: var(--radius-md);
   background: var(--color-primary-soft);
@@ -103,6 +105,7 @@
 }
 .model-picker-trigger:hover:not(:disabled) { background: var(--color-selected); }
 .model-picker-trigger:disabled { opacity: 0.55; }
+.model-picker-thought { flex-shrink: 0; color: var(--color-foreground-subtle); font-size: var(--text-ui-caption); }
 .model-picker {
   width: 260px;
   max-height: 360px;

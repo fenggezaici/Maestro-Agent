@@ -97,7 +97,7 @@ export default function ComposerControls({ preview, disabled, preferences, onPre
 
   return <div className="composer-model-controls">
     <ModelPicker model={model} provider={provider} capability={capability} thinking={thinking} rows={rows}
-      disabled={!preview && disabled}
+      language={preferences.language} disabled={!preview && disabled}
       onModel={choose}
       onThinking={(value) => {
         // Optimistic: move the knob first so the control always responds;

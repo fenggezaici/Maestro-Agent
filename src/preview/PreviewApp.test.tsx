@@ -127,6 +127,7 @@ it('supports composer mock controls, two-column Settings and shortcut rebinding 
   expect(screen.queryByRole('button', { name: '模型参数' })).not.toBeInTheDocument();
   fireEvent.click(screen.getByLabelText('选择模型'));
   fireEvent.click(screen.getByRole('button', { name: /gpt-5\.2/ }));
+  expect(screen.getByLabelText('选择模型')).toHaveTextContent('中');
   expect(screen.getByRole('slider')).toHaveAttribute('aria-valuenow', '1');
   fireEvent.click(screen.getByRole('button', { name: '设置' }));
   fireEvent.click(screen.getByRole('button', { name: '模型' }));

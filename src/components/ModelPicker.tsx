@@ -1,7 +1,8 @@
+import { useId } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import * as Slider from '@radix-ui/react-slider';
 import { BrainCircuit, Check, ChevronDown, PlugZap } from 'lucide-react';
-import { thinkingLabels, type ModelCapability, type ProviderId, type ThinkingLevel } from '../modelCapabilities';
+import { thinkingLabel, type ModelCapability, type ProviderId, type ThinkingLevel } from '../modelCapabilities';
 import { getProvider } from '../customProviders';
 
 export interface ModelPickerRow {
@@ -12,15 +13,18 @@ export interface ModelPickerRow {
 /// ZCode-style composer picker: one popover holds both the model list and the
 /// thinking-strength row (pills for effort/budget models, static line for
 /// fixed-reasoning, hidden when unsupported).
-export default function ModelPicker({ model, provider, capability, thinking, rows, disabled, onModel, onThinking }: {
+export default function ModelPicker({ model, provider, capability, thinking, rows, disabled, language, onModel, onThinking }: {
   model: string; provider: ProviderId | (string & {}); capability: ModelCapability; thinking: ThinkingLevel;
-  rows: ModelPickerRow[]; disabled?: boolean;
+  rows: ModelPickerRow[]; disabled?: boolean; language: 'en' | 'zh-CN';
   onModel: (id: string) => void; onThinking: (level: ThinkingLevel) => void;
 }) {
+  const localizedThinking = thinkingLabel(thinking, language);
+  const showThought = (capability.reasoning === 'effort' || capability.reasoning === 'budget') && capability.thinking.length > 0;
+  const thoughtId = useId();
   return <Popover.Root>
     <Popover.Trigger asChild>
-      <button type="button" className="model-picker-trigger" aria-label="选择模型" disabled={disabled}>
-        <BrainCircuit size={12} aria-hidden="true" /><span className="model-picker-name">{model}</span><ChevronDown size={12} />
+      <button type="button" className="model-picker-trigger" aria-label="选择模型" aria-describedby={showThought ? thoughtId : undefined} disabled={disabled}>
+        <BrainCircuit size={12} aria-hidden="true" /><span className="model-picker-name">{model}</span>{showThought && <span id={thoughtId} className="model-picker-thought">{localizedThinking}</span>}<ChevronDown size={12} />
       </button>
     </Popover.Trigger>
     <Popover.Portal>
@@ -37,7 +41,7 @@ export default function ModelPicker({ model, provider, capability, thinking, row
         </div>
         {capability.reasoning === 'effort' || capability.reasoning === 'budget'
           ? <div className="model-picker-thinking">
-            <div className="model-picker-slider-label">思考强度 <strong>{thinkingLabels[thinking]}</strong><span className="model-picker-kbd">Ctrl+T</span></div>
+            <div className="model-picker-slider-label">思考强度 <strong>{localizedThinking}</strong><span className="model-picker-kbd">Ctrl+T</span></div>
             <Slider.Root className="thinking-slider" aria-label="思考强度"
               min={0} max={capability.thinking.length - 1} step={1}
               value={[Math.max(0, capability.thinking.indexOf(thinking))]}
@@ -86,7 +90,7 @@ export default function ModelPicker({ model, provider, capability, thinking, row
                 {capability.thinking.map((_, index) => <span key={index} className="thinking-slider-dot"
                   style={{ left: `${(index / Math.max(1, capability.thinking.length - 1)) * 100}%` }} />)}
               </Slider.Track>
-              <Slider.Thumb className="thinking-slider-thumb" aria-label={`思考强度 ${thinkingLabels[thinking]}`} />
+              <Slider.Thumb className="thinking-slider-thumb" aria-label={`思考强度 ${localizedThinking}`} />
             </Slider.Root>
           </div>
           : capability.reasoning === 'fixed'

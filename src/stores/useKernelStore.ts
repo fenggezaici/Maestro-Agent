@@ -12,7 +12,7 @@ import type {
   ApprovalDecision, CommandScope, ContextCompaction, QuestionAnswer, SessionDetail, SessionView, Snapshot, SubagentView, ToolCallView, UserQuestion,
 } from '../api/types';
 import {
-  appendContent, appendReasoning, appendTool, applyToolEventIndexed, chatMessages, closeReasoning,
+  appendContent, appendReasoning, appendSteering, appendTool, applyToolEventIndexed, chatMessages, closeReasoning,
   conversationRuns, errorMessage, initialSnapshot, kernelReducer, type KernelAction, type TimelineItem,
 } from '../lib/conversation';
 import { hasProviderCredential, readLlmSettings, validateLlmSettings } from '../settings';
@@ -87,6 +87,7 @@ export interface KernelStore {
   deleteSession: (sessionId: number) => Promise<void>;
   start: (prompt: string, images?: string[]) => Promise<number | undefined>;
   cancel: (runId: number) => Promise<void>;
+  steer: (runId: number, text: string) => Promise<void>;
   answerQuestion: (runId: number, requestId: string, answers: QuestionAnswer[]) => Promise<void>;
   compactSession: (sessionId: number) => Promise<void>;
   queueStart: (prompt: string, images?: string[]) => void;
@@ -368,6 +369,9 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         if (get().stoppingRunId === event.runId) return;
         set((s) => ({ liveTimeline: { ...s.liveTimeline, [event.runId]: appendReasoning(s.liveTimeline[event.runId], event.token, Date.now()) } }));
       }
+      if (event.type === 'steering') {
+        set((s) => ({ liveTimeline: { ...s.liveTimeline, [event.runId]: appendSteering(s.liveTimeline[event.runId], event.text) } }));
+      }
       if (event.type === 'content') {
         // The answer started — the current thinking burst is finished.
         const closed = closeReasoning(get().liveTimeline[event.runId], Date.now());
@@ -586,6 +590,14 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     }),
 
     queueStart: (prompt, images) => set({ queuedStart: { prompt, images } }),
+
+    steer: async (runId, text) => {
+      try {
+        await kernelApi.steer(runId, text);
+      } catch (reason) {
+        setError(errorMessage(reason));
+      }
+    },
 
     answerQuestion: async (runId, requestId, answers) => {
       try {

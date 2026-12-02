@@ -68,6 +68,32 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+
+/// Canonicalize a user/tool supplied path to the backend contract: a clean
+/// workspace-relative POSIX path. Absolute paths are accepted only when they
+/// are inside `rootPath`; `..` escapes and outside-root absolutes return null.
+export function canonicalWorkspacePath(input: string, rootPath?: string | null): string | null {
+  let path = input.trim().replaceAll(String.fromCharCode(92), '/');
+  if (!path) return null;
+  const absolute = (/^[A-Za-z]:/.test(path) && path[2] === '/') || path.startsWith('/');
+  if (absolute) {
+    if (!rootPath) return null;
+    const root = rootPath.replaceAll(String.fromCharCode(92), '/').split('/').filter(Boolean).join('/');
+    const candidate = path.split('/').filter(Boolean).join('/');
+    if (!candidate.toLowerCase().startsWith(`${root.toLowerCase()}/`)) return null;
+    path = candidate.slice(root.length);
+  }
+  const parts: string[] = [];
+  for (const part of path.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (!parts.length) return null;
+      parts.pop();
+    } else parts.push(part);
+  }
+  return parts.length ? parts.join('/') : null;
+}
+
 export interface WorkspaceStore {
   info: WorkspaceInfo | null;
   tree: FileNode[];
@@ -82,7 +108,8 @@ export interface WorkspaceStore {
   load: (path?: string, options?: { force?: boolean }) => Promise<void>;
   selectWorkspace: (path: string) => Promise<void>;
   refresh: () => Promise<void>;
-  selectFile: (path: string, fallbackRoot?: string) => Promise<void>;
+  /** Opens a workspace file and returns its canonical workspace-relative path. */
+  selectFile: (path: string, fallbackRoot?: string) => Promise<string | null>;
   disconnect: () => void;
 }
 
@@ -101,6 +128,14 @@ let cached: { path: string; tree: FileNode[] } | null = null;
 /// requests arriving during the select/info round-trip would slip through.
 let loadInFlight = false;
 let pendingLoadPath: { path?: string } | null = null;
+const loadWaiters = new Set<() => void>();
+function releaseLoadWaiters() {
+  for (const release of loadWaiters) release();
+  loadWaiters.clear();
+}
+async function waitForWorkspaceLoadIdle() {
+  while (loadInFlight) await new Promise<void>((resolve) => loadWaiters.add(resolve));
+}
 /// Same-path file reads share one promise so a double click (or a queued
 /// retry) cannot issue a second IPC round-trip for identical work.
 const fileReadsInFlight = new Map<string, Promise<string>>();
@@ -125,6 +160,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()((set, get) => ({
       // A load/scan is already running — keep only the newest request; the
       // in-flight load replays it from its finally block.
       pendingLoadPath = { path };
+      await waitForWorkspaceLoadIdle();
       return;
     }
     loadInFlight = true;
@@ -163,6 +199,9 @@ export const useWorkspaceStore = create<WorkspaceStore>()((set, get) => ({
         pendingLoadPath = null;
         void get().load(pending.path, { force: true });
       }
+      // Wake waiters even when a replay has just started; they re-check the
+      // in-flight flag and continue waiting until the final queued load ends.
+      releaseLoadWaiters();
     }
   },
 
@@ -182,8 +221,14 @@ export const useWorkspaceStore = create<WorkspaceStore>()((set, get) => ({
     if (!workspace?.path) {
       // Never leave the pane spinning on a workspace that was never loaded.
       set({ selectedPath: path, file: null, fileLoading: false, fileError: '工作区尚未加载，请先选择项目目录' });
-      return;
+      return null;
     }
+    const canonical = canonicalWorkspacePath(path, workspace.path);
+    if (!canonical) {
+      set({ selectedPath: path, file: null, fileLoading: false, fileError: '文件路径不在当前工作区内' });
+      return null;
+    }
+    path = canonical;
     const cachedContent = readCachedFile(workspace.path, path);
     if (cachedContent !== undefined) {
       set({
@@ -192,7 +237,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()((set, get) => ({
         fileError: null,
         fileLoading: false,
       });
-      return;
+      return path;
     }
     const revision = ++fileRevision;
     // Keep the previously opened file on screen while the new one loads; the
@@ -225,6 +270,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()((set, get) => ({
       // forever after a remount, and a zustand `set` after unmount is harmless.
       if (revision === fileRevision) set({ fileLoading: false });
     }
+    return revision === fileRevision ? path : null;
   },
 
   disconnect: () => {
@@ -232,6 +278,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()((set, get) => ({
     clearWorkspaceFileCache();
     fileReadsInFlight.clear();
     pendingLoadPath = null;
+    releaseLoadWaiters();
     initialized = false;
     treeRevision++;
     fileRevision++;

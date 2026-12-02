@@ -111,3 +111,29 @@ it('serves a repeated file from the cache without another IPC read', async () =>
   expect(api.text).toHaveBeenCalledTimes(2);
   expect(hook.result.current.file?.path).toBe('file.ts');
 });
+
+it('waits for an in-flight workspace load before reading a clicked file', async () => {
+  let resolveSelect!: (value: { name: string; path: string }) => void;
+  api.select.mockImplementationOnce(() => new Promise((resolve) => { resolveSelect = resolve; }));
+  const hook = renderHook(() => useWorkspace(false));
+  const loading = hook.result.current.selectWorkspace('/project-a');
+  const opening = hook.result.current.selectFile('src/file.ts', '/project-a');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(api.text).not.toHaveBeenCalled();
+  resolveSelect({ name: 'project-a', path: '/project-a' });
+  await act(async () => { await Promise.all([loading, opening]); });
+  expect(api.text).toHaveBeenCalledWith('/project-a', 'src/file.ts');
+  expect(hook.result.current.file?.path).toBe('src/file.ts');
+});
+
+it('canonicalizes workspace-absolute paths and rejects paths outside the root', async () => {
+  const hook = renderHook(() => useWorkspace(true));
+  await waitFor(() => expect(hook.result.current.tree).toHaveLength(1));
+  let canonical: string | null = null;
+  await act(async () => { canonical = await hook.result.current.selectFile('/project-a/src/file.ts'); });
+  expect(canonical).toBe('src/file.ts');
+  expect(api.text).toHaveBeenCalledWith('/project-a', 'src/file.ts');
+  await act(async () => { canonical = await hook.result.current.selectFile('/outside/file.ts'); });
+  expect(canonical).toBeNull();
+  expect(hook.result.current.fileError).toContain('不在当前工作区');
+});

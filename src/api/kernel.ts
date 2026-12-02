@@ -28,6 +28,7 @@ export const kernelApi = {
     memory_enabled: readUiPreferences('live').memoryEnabled,
   }),
   cancel: (runId: number) => invoke<void>('cancel_agent', { runId }),
+  steer: (runId: number, text: string) => invoke<void>('steer_run', { runId, text }),
   resolveApproval: (runId: number, decision: ApprovalDecision, commandScope?: CommandScope, feedback?: string) =>
     invoke<void>('resolve_tool_approval', { runId, decision, commandScope: commandScope ?? null, feedback: feedback ?? null }),
   listApprovalRules: (runId: number) => invoke<ApprovalRuleView[]>('list_approval_rules', { runId }),

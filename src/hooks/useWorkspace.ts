@@ -7,7 +7,7 @@ import {
   type WorkspaceStore,
 } from '../stores/useWorkspaceStore';
 
-export function useWorkspace(enabled: boolean): WorkspaceStore {
+export function useWorkspaceLifecycle(enabled: boolean): void {
   useEffect(() => {
     setWorkspaceMounted(true);
     return () => useWorkspaceStore.getState().disconnect();
@@ -15,7 +15,17 @@ export function useWorkspace(enabled: boolean): WorkspaceStore {
   useEffect(() => {
     if (enabled) ensureWorkspaceLoaded();
   }, [enabled]);
+}
+
+/** Reactive workspace state for panes that actually render it. Lifecycle stays
+ * with the shell; a pane unmount must not wipe the shared workspace cache. */
+export function useWorkspaceState(): WorkspaceStore {
   return useWorkspaceStore();
+}
+
+export function useWorkspace(enabled: boolean): WorkspaceStore {
+  useWorkspaceLifecycle(enabled);
+  return useWorkspaceState();
 }
 
 export type WorkspaceController = WorkspaceStore;

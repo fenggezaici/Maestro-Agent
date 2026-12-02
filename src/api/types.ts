@@ -206,4 +206,5 @@ export type KernelEvent = { sequence: number } & (
   | { type: 'user_question'; runId: number; requestId: string; questions: UserQuestion[] }
   | { type: 'context_compaction'; compaction: ContextCompaction }
   | { type: 'reasoning'; runId: number; token: string }
+  | { type: 'steering'; runId: number; sessionId: number; text: string }
 );

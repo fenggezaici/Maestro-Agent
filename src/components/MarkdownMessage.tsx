@@ -11,6 +11,17 @@ import bash from 'react-syntax-highlighter/dist/esm/languages/hljs/bash';
 import json from 'react-syntax-highlighter/dist/esm/languages/hljs/json';
 import { Check, Copy } from 'lucide-react';
 
+export const OPEN_WORKSPACE_FILE_EVENT = 'maestro:open-workspace-file';
+
+function workspaceFileHref(href: string | undefined): string | null {
+  if (!href || href.startsWith('#') || href.startsWith('//')) return null;
+  const windowsAbsolute = /^[A-Za-z]:/.test(href) && (href[2] === '/' || href[2] === String.fromCharCode(92));
+  if (!windowsAbsolute && /^[a-z][a-z0-9+.-]*:/i.test(href)) return null;
+  const path = href.split('#')[0].split('?')[0];
+  if (!path) return null;
+  try { return decodeURIComponent(path); } catch { return path; }
+}
+
 for (const [name, grammar] of Object.entries({ javascript, typescript, python, cpp, bash, json })) SyntaxHighlighter.registerLanguage(name, grammar);
 
 /// Stable plugin list: a fresh array would re-parse every message on each render.
@@ -34,7 +45,16 @@ function MarkdownMessage({ content, light }: { content: string; light: boolean }
   // unmount and rebuild every code block (and re-run highlighting) on render.
   const components = useMemo(() => ({
     img: ({ alt }: { alt?: string }) => <span className="blocked-remote-media">[远程图片未加载：{alt || 'image'}]</span>,
-    a: ({ children, href }: { children?: ReactNode; href?: string }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
+    a: ({ children, href }: { children?: ReactNode; href?: string }) => {
+      const file = workspaceFileHref(href);
+      return <a href={href} target="_blank" rel="noopener noreferrer" onClick={(event) => {
+        if (!file) return;
+        // Relative markdown links are workspace file references, not app
+        // routes. WebView2 would otherwise navigate the whole shell away.
+        event.preventDefault();
+        window.dispatchEvent(new CustomEvent(OPEN_WORKSPACE_FILE_EVENT, { detail: file }));
+      }}>{children}</a>;
+    },
     pre: ({ children }: { children?: ReactNode }) => {
       const child = Children.only(children) as ReactElement<{ className?: string; children?: ReactNode }>;
       const language = /language-([\w+-]+)/.exec(child.props.className ?? '')?.[1] ?? '';

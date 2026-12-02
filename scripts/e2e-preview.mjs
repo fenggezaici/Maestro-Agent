@@ -38,6 +38,25 @@ async function check(name, run) {
   }
 }
 
+function rgbChannels(color) {
+  const match = color.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+  if (!match) throw new Error(`unsupported color: ${color}`);
+  return match.slice(1, 4).map(Number);
+}
+
+function luminance(color) {
+  const [r, g, b] = rgbChannels(color).map((value) => {
+    const channel = value / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrast(foreground, background) {
+  const [high, low] = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
+  return (high + 0.05) / (low + 0.05);
+}
+
 const port = await freePort(1470, 1500);
 const origin = `http://127.0.0.1:${port}`;
 const server = spawn(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), 'preview', '--host', '127.0.0.1', '--port', String(port), '--strictPort'], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -103,6 +122,40 @@ try {
     await input.fill(`${name}-改`);
     await page.getByRole('button', { name: '保存' }).click();
     await page.locator('.project-name', { hasText: `${name}-改` }).first().waitFor({ timeout: 5_000 });
+  });
+
+  await check('light theme thought label and readable conversation contrast', async () => {
+    const lightPage = await browser.newPage({ viewport: { width: 1480, height: 920 }, reducedMotion: 'reduce' });
+    await lightPage.addInitScript(() => {
+      localStorage.setItem('maestro.ui.v1.preview', JSON.stringify({ theme: 'light', provider: 'openai', previewModel: 'gpt-5.2' }));
+    });
+    await lightPage.goto(`${origin}/?preview=1`, { waitUntil: 'networkidle' });
+    await lightPage.waitForSelector('.workbench', { timeout: 15_000 });
+    const trigger = lightPage.getByLabel('选择模型');
+    await trigger.waitFor({ timeout: 5_000 });
+    assert.match((await trigger.textContent()) ?? '', /中/);
+    const inputColors = await lightPage.getByLabel('发送消息').evaluate((element) => {
+      const shell = element.closest('.composer');
+      return {
+        text: getComputedStyle(element).color,
+        placeholder: getComputedStyle(element, '::placeholder').color,
+        surface: getComputedStyle(shell).backgroundColor,
+      };
+    });
+    assert.ok(contrast(inputColors.text, inputColors.surface) >= 12, `input text contrast too low: ${inputColors.text} on ${inputColors.surface}`);
+    assert.ok(contrast(inputColors.placeholder, inputColors.surface) >= 4.5, `placeholder contrast too low: ${inputColors.placeholder} on ${inputColors.surface}`);
+    const copyColors = await lightPage.locator('.agent-copy').first().evaluate((element) => {
+      const pane = element.closest('.conversation-pane');
+      return { text: getComputedStyle(element).color, surface: getComputedStyle(pane).backgroundColor };
+    });
+    assert.ok(contrast(copyColors.text, copyColors.surface) >= 12, `chat text contrast too low: ${copyColors.text} on ${copyColors.surface}`);
+    const secondaryColors = await lightPage.locator('.task-plan-current').first().evaluate((element) => {
+      const card = element.closest('.task-plan-panel');
+      return { text: getComputedStyle(element).color, surface: getComputedStyle(card).backgroundColor };
+    });
+    assert.ok(contrast(secondaryColors.text, secondaryColors.surface) >= 7, `secondary chat text contrast too low: ${secondaryColors.text} on ${secondaryColors.surface}`);
+    await lightPage.screenshot({ path: path.join(output, 'preview-shell-light.png'), fullPage: false });
+    await lightPage.close();
   });
 
   await check('no uncaught page errors', async () => {

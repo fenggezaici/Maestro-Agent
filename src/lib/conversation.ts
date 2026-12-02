@@ -52,6 +52,7 @@ export function kernelReducer(state: Snapshot, action: KernelAction): Snapshot {
     case 'context_compaction':
     case 'user_question':
     case 'reasoning': return next;
+    case 'steering': return next;
     case 'metrics': return next;
     case 'architecture_trace': return next;
   }
@@ -123,7 +124,8 @@ export interface ReasoningSegment { text: string; startedAt: number; endedAt?: n
 export type TimelineItem =
   | { kind: 'reasoning'; segment: ReasoningSegment }
   | { kind: 'tool'; index: number }
-  | { kind: 'content'; text: string };
+  | { kind: 'content'; text: string }
+  | { kind: 'steering'; text: string };
 
 export function appendContent(items: TimelineItem[] | undefined, token: string): TimelineItem[] {
   const list = [...(items ?? [])];
@@ -131,6 +133,11 @@ export function appendContent(items: TimelineItem[] | undefined, token: string):
   if (last?.kind === 'content') list[list.length - 1] = { kind: 'content', text: last.text + token };
   else list.push({ kind: 'content', text: token });
   return list;
+}
+
+/// 运行中插话入时间线：渲染为用户气泡（「插话」徽标）穿插在工具/正文之间。
+export function appendSteering(items: TimelineItem[] | undefined, text: string): TimelineItem[] {
+  return [...(items ?? []), { kind: 'steering', text }];
 }
 
 export function appendReasoning(items: TimelineItem[] | undefined, token: string, now: number): TimelineItem[] {

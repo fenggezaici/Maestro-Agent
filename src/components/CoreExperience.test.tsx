@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import PreviewApp from '../preview/PreviewApp';
-import MarkdownMessage from './MarkdownMessage';
+import MarkdownMessage, { OPEN_WORKSPACE_FILE_EVENT } from './MarkdownMessage';
 import type { ExplorerFile } from './workbenchMock';
 
 vi.mock('./CodeViewer', () => ({ default: ({ file }: { file: ExplorerFile }) => <section aria-label={`文件预览 ${file.path}`} /> }));
@@ -22,6 +22,19 @@ it('renders safe Markdown with code language and clipboard controls without raw 
   expect(view.container.querySelector('img')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '复制代码' }));
   await waitFor(() => expect(copy).toHaveBeenCalledWith('const value = 42;'));
+});
+
+
+it('turns relative Markdown file links into internal open events without navigation', () => {
+  const received: string[] = [];
+  const listener = (event: Event) => received.push((event as CustomEvent<string>).detail);
+  window.addEventListener(OPEN_WORKSPACE_FILE_EVENT, listener);
+  render(<MarkdownMessage light={false} content={'[unique](src/unique.rs#L12)' + '\n\n' + '[external](https://example.com/x)'} />);
+  const link = screen.getByRole('link', { name: 'unique' });
+  fireEvent.click(link);
+  expect(received).toEqual(['src/unique.rs']);
+  expect(screen.getByRole('link', { name: 'external' })).toHaveAttribute('target', '_blank');
+  window.removeEventListener(OPEN_WORKSPACE_FILE_EVENT, listener);
 });
 
 it('applies Light and basic language labels immediately, with isolated UI preferences', () => {

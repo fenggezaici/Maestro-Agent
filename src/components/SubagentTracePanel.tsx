@@ -70,6 +70,7 @@ export default function SubagentTracePanel({ trace, light, reasoningDisplay, onO
         ? timeline.map((item, index) => {
           if (item.kind === 'reasoning') return <SubagentReasoning key={`r-${index}`} segment={item.segment} display={reasoningDisplay} />;
           if (item.kind === 'content') return <div key={`c-${index}`} className="agent-copy"><MarkdownMessage content={item.text} light={light} /></div>;
+          if (item.kind === 'steering') return null;
           const call = trace.tools[item.index];
           return call ? <div key={`t-${index}`} className="tool-events" role="list"><ToolCallRow call={call} onOpenFile={onOpenFile} /></div> : null;
         })

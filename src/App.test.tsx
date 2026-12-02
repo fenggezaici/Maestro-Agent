@@ -94,6 +94,7 @@ beforeEach(() => {
         return 7;
       }
       case 'cancel_agent':
+      case 'steer_run':
       case 'abort_chat': return;
       default: throw new Error(`Unexpected command ${command}`);
     }
@@ -128,12 +129,17 @@ describe('desktop IPC interface', () => {
     await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('stream_chat', { session_id: 1, messages: [{ role: 'user', content: 'a request' }], base_url: 'http://localhost:1234/v1', model: 'test-model', vision_capable: false, memory_enabled: true }));
     await waitFor(() => expect(screen.getByRole('button', { name: '停止生成' })).toBeEnabled());
     expect(screen.getByLabelText('发送消息')).not.toBeDisabled();
+    // 运行中发送 → 插话（steering）：不再拦截，直接注入下一轮上下文。
     fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'queued draft' } });
     fireEvent.keyDown(screen.getByLabelText('发送消息'), { key: 'Enter' });
-    expect(await screen.findByText('当前任务运行中，请先停止或等待完成')).toBeInTheDocument();
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('steer_run', { runId: 7, text: 'queued draft' }));
     act(() => {
-      receive({ payload: { type: 'content', runId: 7, sessionId: 1, token: '演示 token', sequence: 3 } });
-      receive({ payload: { type: 'content', runId: 7, sessionId: 1, token: '演示 token', sequence: 3 } });
+      receive({ payload: { type: 'steering', runId: 7, sessionId: 1, text: 'queued draft', sequence: 3 } });
+    });
+    expect(await screen.findByLabelText('插话 7')).toHaveTextContent('queued draft');
+    act(() => {
+      receive({ payload: { type: 'content', runId: 7, sessionId: 1, token: '演示 token', sequence: 4 } });
+      receive({ payload: { type: 'content', runId: 7, sessionId: 1, token: '演示 token', sequence: 4 } });
     });
     expect(screen.getByLabelText('回复内容 7')).toHaveTextContent(/^演示 token$/);
     expect(screen.getByLabelText('由 Rust 强制执行')).toBeDisabled();

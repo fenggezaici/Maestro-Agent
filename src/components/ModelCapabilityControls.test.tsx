@@ -11,8 +11,8 @@ const config = { apiKey: 'test-key', baseUrl: 'https://gateway.example/v1', mode
 beforeEach(() => localStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
-function composer(onError = vi.fn()) {
-  return render(<Tooltip.Provider><ComposerControls preview={false} disabled={false} preferences={defaultUiPreferences}
+function composer(onError = vi.fn(), preferences = defaultUiPreferences) {
+  return render(<Tooltip.Provider><ComposerControls preview={false} disabled={false} preferences={preferences}
     onPreferences={vi.fn()} settingsVersion={0} onError={onError} onCapability={vi.fn()} /></Tooltip.Provider>);
 }
 
@@ -20,10 +20,25 @@ it('shows R1 context and a visible built-in thinking indicator without fake Low/
   saveLlmSettings(config);
   composer();
   expect(screen.getByLabelText('选择模型')).toHaveTextContent('deepseek-r1');
+  expect(screen.getByLabelText('选择模型')).not.toHaveTextContent('高');
   fireEvent.click(screen.getByLabelText('选择模型'));
   expect(screen.getByText('内置推理（模型固定）')).toBeVisible();
   expect(screen.queryByLabelText('思考强度')).not.toBeInTheDocument();
   expect(screen.queryByText('Unknown context')).not.toBeInTheDocument();
+});
+
+it('does not show adjustable strength for fixed reasoning even when custom levels exist', () => {
+  saveLlmSettings(config);
+  localStorage.setItem('maestro.llm.models.openai', JSON.stringify([
+    { id: 'deepseek-r1', enabled: true, reasoning: 'fixed', reasoningLevels: ['low', 'medium'] },
+  ]));
+  composer();
+  const trigger = screen.getByLabelText('选择模型');
+  expect(trigger).not.toHaveTextContent('低');
+  expect(trigger).not.toHaveAttribute('aria-describedby');
+  fireEvent.click(trigger);
+  expect(screen.getByText('内置推理（模型固定）')).toBeVisible();
+  expect(screen.queryByRole('slider')).not.toBeInTheDocument();
 });
 
 it('changes from fixed R1 to adjustable gpt-5.2, persisting effort that stays supported on gpt-5', () => {
@@ -35,12 +50,15 @@ it('changes from fixed R1 to adjustable gpt-5.2, persisting effort that stays su
   fireEvent.click(screen.getByLabelText('选择模型'));
   fireEvent.click(screen.getByRole('button', { name: /gpt-5\.2/ }));
   expect(screen.queryByText('内置推理（模型固定）')).not.toBeInTheDocument();
+  expect(screen.getByLabelText('选择模型')).toHaveTextContent('中');
   const slider = screen.getByRole('slider');
   expect(slider).toHaveAttribute('aria-valuenow', '1');
   fireEvent.keyDown(slider, { key: 'End' });
   expect(readLlmSettings()).toMatchObject({ model: 'gpt-5.2', reasoning: 'xhigh' });
+  expect(screen.getByLabelText('选择模型')).toHaveTextContent('极高');
   fireEvent.click(screen.getByRole('button', { name: /gpt-5(?!\.)/ }));
   expect(readLlmSettings()).toMatchObject({ model: 'gpt-5', reasoning: 'medium' });
+  expect(screen.getByLabelText('选择模型')).toHaveTextContent('中');
 });
 
 it('keeps the previous thinking selection if localStorage rejects a save', () => {
@@ -53,6 +71,12 @@ it('keeps the previous thinking selection if localStorage rejects a save', () =>
   expect(onError).toHaveBeenCalledWith(expect.stringContaining('浏览器存储不可用'));
   expect(screen.getByRole('slider')).toHaveAttribute('aria-valuenow', '1');
   expect(readLlmSettings().reasoning).toBe('medium');
+});
+
+it('shows English thinking strength in the model trigger when the interface language is English', () => {
+  saveLlmSettings({ ...config, model: 'gpt-5.2', reasoning: 'medium' });
+  composer(vi.fn(), { ...defaultUiPreferences, language: 'en' });
+  expect(screen.getByLabelText('选择模型')).toHaveTextContent('Medium');
 });
 
 it('explains Ollama deployment context without losing the R1 thinking indicator', () => {

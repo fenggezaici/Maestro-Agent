@@ -39,10 +39,12 @@ import { subagentsApi } from '../api/subagents';
 import UserQuestionDialog from './UserQuestionDialog';
 import { expandCommand, type SlashAction } from '../slashCommands';
 import { formatShortcut, labels, readUiPreferences, saveUiPreferences, shortcutChord, type ShortcutAction, type UiPreferences, type UiView } from '../uiPreferences';
-import { useWorkspace } from '../hooks/useWorkspace';
+import { useWorkspaceLifecycle } from '../hooks/useWorkspace';
+import { canonicalWorkspacePath, useWorkspaceStore } from '../stores/useWorkspaceStore';
 import { useStickyScroll } from '../hooks/useStickyScroll';
 import { I18nProvider } from '../i18n';
 import CommandCenter, { type PaletteCommand } from './CommandCenter';
+import { OPEN_WORKSPACE_FILE_EVENT } from './MarkdownMessage';
 import { flattenFileTree } from '../commandCenter';
 import { readPinnedSessions, savePinnedSessions } from '../sessionGroups';
 import { mockExplorerFiles } from './workbenchMock';
@@ -103,6 +105,7 @@ export interface WorkbenchController {
   compactions?: import('../api/types').ContextCompaction[];
   compactSession?: (sessionId: number) => Promise<void>;
   answerQuestion?: (runId: number, requestId: string, answers: import('../api/types').QuestionAnswer[]) => Promise<void>;
+  steer?: (runId: number, text: string) => Promise<void>;
   queueStart?: (prompt: string, images?: string[]) => void;
   resolveApproval?: (runId: number, decision: import('../api/types').ApprovalDecision, commandScope?: import('../api/types').CommandScope, feedback?: string) => unknown;
   setMode: (mode: Mode) => unknown;
@@ -247,7 +250,9 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const tasksDismissed = useRef(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [pinnedIds, setPinnedIds] = useState<number[]>(() => readPinnedSessions(source));
-  const workspace = useWorkspace(!preview && ((reviewOpen && listTab === 'explorer' && openTabs.includes('explorer')) || paletteOpen));
+  useWorkspaceLifecycle(!preview && ((reviewOpen && listTab === 'explorer' && openTabs.includes('explorer')) || paletteOpen));
+  const workspaceTree = useWorkspaceStore((state) => state.tree);
+  const workspaceLoading = useWorkspaceStore((state) => state.loading);
   const [explorerView, setExplorerView] = useState<ExplorerViewState>({ selected: null, closedFolders: [] });
   const liveExtensions = useExtensions(!preview && (navigation === 'extensions' || navigation === 'sandbox'));
   const extensions = suppliedExtensions ?? liveExtensions;
@@ -284,7 +289,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   }, [source]);
   const paletteFiles = useMemo(() => preview
     ? mockExplorerFiles.map((file) => ({ path: file.path, name: file.path.split('/').pop() ?? file.path }))
-    : flattenFileTree(workspace.tree), [preview, workspace.tree]);
+    : flattenFileTree(workspaceTree), [preview, workspaceTree]);
   const history = useRef<HTMLDivElement>(null);
   const [atBottom, setAtBottom] = useState(true);
   const scroll = useStickyScroll(history, {
@@ -444,7 +449,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
         setRunChangesLoaded(false);
         if (result.conflicts.length) setToastError(`以下文件未撤销：${result.conflicts.join('、')}`);
         setRevertOpen(false); setRevertPreview(null);
-        void workspace.refresh();
+        void useWorkspaceStore.getState().refresh();
       })
       .catch((reason) => setRevertError(reason instanceof Error ? reason.message : String(reason)))
       .finally(() => setReverting(false));
@@ -527,10 +532,11 @@ export default function Workbench({ controller: c, source = 'live', projects: su
     const pending = restoredFilePending.current;
     if (!pending || preview || !reviewOpen || listTab !== 'explorer'
       || activeFile?.kind !== 'workspace' || activeFile.path !== pending
-      || !workspace.info?.path) return;
+      || !useWorkspaceStore.getState().info?.path) return;
     restoredFilePending.current = null;
-    if (workspace.selectedPath !== pending) void workspace.selectFile(pending, currentProject.path || undefined);
-  }, [preview, reviewOpen, listTab, activeFile, workspace, currentProject.path]);
+    const store = useWorkspaceStore.getState();
+    if (store.selectedPath !== pending) void store.selectFile(pending, currentProject.path || undefined);
+  }, [preview, reviewOpen, listTab, activeFile, currentProject.path]);
   useEffect(() => { if (c.error) setToastError(c.error); }, [c.error]);
   // The `workspace_trust_required` event does not replay — poll once per
   // mount/project so a reload still surfaces the prompt.
@@ -581,7 +587,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   }, [preferences, updatePreferences, preview, onCreateProjectSession, currentProject.id, projects.length, c]);
 
   useEffect(() => {
-    if (!preview && currentProject.path) void workspace.selectWorkspace(currentProject.path);
+    if (!preview && currentProject.path) void useWorkspaceStore.getState().selectWorkspace(currentProject.path);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- workspace object identity changes every render; only the project context matters.
   }, [preview, currentProject.id, currentProject.path]);
 
@@ -602,10 +608,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   async function submit(event: FormEvent<HTMLFormElement>, value: string): Promise<boolean> {
     event.preventDefault();
     const bytes = new TextEncoder().encode(value.trim()).length;
-    if (blocked || running || bytes === 0 || bytes > 8192) {
-      if (running) setToastError('当前任务运行中，请先停止或等待完成');
-      return false;
-    }
+    if (blocked || bytes === 0 || bytes > 8192) return false;
     scroll.reset();
     const submitted = value;
     const sentAttachments = attachments;
@@ -620,6 +623,14 @@ ${item.text}\`\`\``).join('');
     if (images.length && !preview) {
       const vision = resolveCapability(capability.model, capability.provider).vision;
       if (!vision) { setToastError('当前模型不支持视觉输入，请先移除图片附件'); return false; }
+    }
+    // 运行中插话：run 活动且非停止中——即时注入下一轮上下文纠偏，
+    // 不打断已完成的工具进度（ZCode/Claude Code steering 对应物）。
+    if (running && c.state.activeRun) {
+      if (images.length) { setToastError('插话仅支持文本，请先移除图片附件'); return false; }
+      void c.steer?.(c.state.activeRun.id, submitted + texts);
+      setAttachments([]);
+      return true;
     }
     if (c.stoppingRunId != null) {
       if (images.length) { setToastError('等待上一轮停止后再发送图片'); return false; }
@@ -640,13 +651,14 @@ ${item.text}\`\`\``).join('');
 const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListTab('changes'); setReviewOpen(true); }, []);
   const selectReviewFile = useCallback((path: string) => { autoFollowChanges.current = false; setListTab('changes'); setReviewOpen(true); setActiveFile({ kind: 'change', path }); }, []);
   const openWorkspaceFile = useCallback((rawPath: string) => {
-    const path = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const normalized = rawPath.replaceAll(String.fromCharCode(92), '/');
+    const path = canonicalWorkspacePath(normalized, currentProject.path) ?? normalized;
     if (!path) return;
     setReviewOpen(true);
     setListTab('explorer');
     setActiveFile({ kind: 'workspace', path });
-    if (!preview) void workspace.selectFile(path, currentProject.path || undefined);
-  }, [preview, workspace, currentProject.path]);
+    if (!preview) void useWorkspaceStore.getState().selectFile(path, currentProject.path || undefined);
+  }, [preview, currentProject.path]);
 
   // Stable identities for the chat subtree: without these, memo(ChatStream)
   // never matches and every keystroke re-renders the whole history.
@@ -670,8 +682,17 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
   const footerNode = useMemo(() => runSummary && runSummary.files > 0 && !running && summaryRun?.sessionId === c.selectedSessionId ? <ChangeSummaryCard summary={runSummary} changes={runChanges}
     loading={runChangesLoading} error={runChangesError} running={running} onExpand={loadRunChanges}
     onReview={(path) => { setListTab('changes'); setReviewOpen(true); setActiveFile({ kind: 'change', path }); }}
-    onOpen={(path) => { setActiveFile({ kind: 'workspace', path }); if (!preview) void workspace.selectFile(path, currentProject.path || undefined); }}
-    onRevert={previewRevert} /> : null, [runSummary, runChanges, runChangesLoading, runChangesError, running, preview, workspace, summaryRun?.sessionId, c.selectedSessionId]);
+    onOpen={openWorkspaceFile}
+    onRevert={previewRevert} /> : null, [runSummary, runChanges, runChangesLoading, runChangesError, running, preview, openWorkspaceFile, summaryRun?.sessionId, c.selectedSessionId]);
+
+  useEffect(() => {
+    const open = (event: Event) => {
+      const path = (event as CustomEvent<string>).detail;
+      if (typeof path === 'string') openWorkspaceFile(path);
+    };
+    window.addEventListener(OPEN_WORKSPACE_FILE_EVENT, open);
+    return () => window.removeEventListener(OPEN_WORKSPACE_FILE_EVENT, open);
+  }, [openWorkspaceFile]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -872,18 +893,18 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
             </div>
           </>}
       </main>
-      } review={reviewOpen ? <RightPanel listTab={listTab} onListTabChange={setListTab} openTabs={openTabs} onAddTab={addTab} onCloseTab={closeTab} activeFile={activeFile} onActiveFile={setActiveFile} reviewFiles={panelReviewFiles} plans={plans} planSteps={planSteps} planRunning={planRunning} explorerView={explorerView} onExplorerViewChange={setExplorerView} scope={`${currentProject.id}:${c.selectedSessionId}`} fontSize={preferences.editorFontSize} fontFamily={preferences.editorFont} preview={preview} workspace={workspace} subagents={sessionSubagents} activeSubagentId={activeSubagentId} onActiveSubagent={setActiveSubagentId} onCancelSubagent={cancelSubagent} reasoningDisplay={preferences.reasoningDisplay} light={theme === 'light'} onOpenWorkspaceFile={openWorkspaceFile} browserStorageKey={`maestro.browser-url.${currentProject.id}`} /> : null} />
+      } review={reviewOpen ? <RightPanel listTab={listTab} onListTabChange={setListTab} openTabs={openTabs} onAddTab={addTab} onCloseTab={closeTab} activeFile={activeFile} onActiveFile={setActiveFile} reviewFiles={panelReviewFiles} plans={plans} planSteps={planSteps} planRunning={planRunning} explorerView={explorerView} onExplorerViewChange={setExplorerView} scope={`${currentProject.id}:${c.selectedSessionId}`} fontSize={preferences.editorFontSize} fontFamily={preferences.editorFont} preview={preview} subagents={sessionSubagents} activeSubagentId={activeSubagentId} onActiveSubagent={setActiveSubagentId} onCancelSubagent={cancelSubagent} reasoningDisplay={preferences.reasoningDisplay} light={theme === 'light'} onOpenWorkspaceFile={openWorkspaceFile} browserStorageKey={`maestro.browser-url.${currentProject.id}`} /> : null} />
     </div>
     <SettingsPanel open={settingsOpen} onOpenChange={setSettingsOpen} preview={preview} preferences={preferences} onPreferences={updatePreferences} onModelsChanged={() => setSettingsVersion((value) => value + 1)} agentFocus={agentFocus} />
     <CommandCenter open={paletteOpen} onOpenChange={setPaletteOpen} source={source} projects={projects} commands={paletteCommands}
-      files={paletteFiles} filesLoading={!preview && paletteOpen && workspace.loading}
+      files={paletteFiles} filesLoading={!preview && paletteOpen && workspaceLoading}
       onSelectSession={(id) => { setNavigation('agents'); c.selectSession(id); }}
       onSelectFile={(path) => {
         setReviewOpen(true); setListTab('explorer'); setActiveFile({ kind: 'workspace', path });
         if (preview) {
           const file = mockExplorerFiles.find((item) => item.path === path);
           if (file) setExplorerView((view) => ({ ...view, selected: `${currentProject.id}:${c.selectedSessionId}:mock:${file.id}` }));
-        } else void workspace.selectFile(path);
+        } else openWorkspaceFile(path);
       }} />
     <NewProjectDialog open={newProjectOpen} onOpenChange={setNewProjectOpen} disabled={!preview && (!c.state.ready || c.pending)}
       onBrowse={preview ? undefined : pickDirectory}
