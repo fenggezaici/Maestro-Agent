@@ -2862,6 +2862,51 @@ impl Kernel {
         Ok(merge_file_changes(self.database.run_changes(run_id).await?))
     }
 
+    pub async fn session_run_change_summaries(
+        &self,
+        session_id: i64,
+    ) -> AppResult<Vec<crate::domain::RunChangeSummaryEntry>> {
+        let rows = self.database.session_file_change_rows(session_id).await?;
+        let mut order: Vec<i64> = Vec::new();
+        let mut grouped: std::collections::HashMap<i64, Vec<crate::domain::SessionFileChangeRow>> =
+            std::collections::HashMap::new();
+        for row in rows {
+            if !grouped.contains_key(&row.run_id) {
+                order.push(row.run_id);
+            }
+            grouped.entry(row.run_id).or_default().push(row);
+        }
+        Ok(order
+            .into_iter()
+            .filter_map(|run_id| {
+                let rows = grouped.remove(&run_id)?;
+                let reverted = !rows.is_empty() && rows.iter().all(|row| row.reverted_at.is_some());
+                let merged =
+                    merge_file_changes(rows.iter().map(|row| row.as_file_change()).collect());
+                (merged.len() as i64 > 0).then(|| crate::domain::RunChangeSummaryEntry {
+                    run_id,
+                    files: merged.len() as i64,
+                    additions: merged.iter().map(|change| change.added).sum(),
+                    deletions: merged.iter().map(|change| change.removed).sum(),
+                    state: if reverted { "reverted" } else { "applied" }.to_string(),
+                })
+            })
+            .collect())
+    }
+
+    pub async fn session_changes(
+        &self,
+        session_id: i64,
+    ) -> AppResult<Vec<crate::domain::RunFileChange>> {
+        let rows = self.database.session_file_change_rows(session_id).await?;
+        Ok(merge_file_changes(
+            rows.iter()
+                .filter(|row| row.reverted_at.is_none())
+                .map(|row| row.as_file_change())
+                .collect(),
+        ))
+    }
+
     /// Revert writes must target the directory the run actually used — resolve
     /// the project path bound to the run's session, not the live Explorer
     /// root (the user may have switched directories since).
@@ -3090,7 +3135,69 @@ impl Kernel {
         self.database.session_detail(session_id).await
     }
 
-    #[allow(dead_code)]
+    /// `exit_plan_mode` 特殊通道：把模型提交的结构化实施计划转成待确认
+    /// PlanCard。它不退出当前 Run——用户在 Run 完成后批准，后端再在下一轮
+    /// 实施前完成 Plan→Code 的模式切换。
+    pub(crate) async fn submit_exit_plan(
+        &self,
+        run_id: i64,
+        arguments_json: &str,
+    ) -> AppResult<String> {
+        let arguments: serde_json::Value =
+            serde_json::from_str(arguments_json).unwrap_or_else(|_| serde_json::json!({}));
+        let title = arguments
+            .get("title")
+            .and_then(|value| value.as_str())
+            .unwrap_or("实施计划")
+            .to_string();
+        self.emit_tool(run_id, "exit_plan_mode", ToolPhase::Started, &title)
+            .await;
+        let result: AppResult<String> = async {
+            let draft: PlanDraft = serde_json::from_value(arguments.clone())
+                .map_err(|error| format!("exit_plan_mode 参数格式无效：{error}"))?;
+            draft.validate()?;
+            {
+                let state = self.state.lock().await;
+                let run = Self::active_run_locked(&state, run_id)?;
+                if run.mode != Mode::Plan {
+                    return Err("exit_plan_mode 仅在 Plan 模式可用".into());
+                }
+            }
+            let plan = self.publish_plan(run_id, draft).await?;
+            let payload = serde_json::json!({
+                "planId": plan.id,
+                "title": plan.draft.title,
+                "steps": plan.draft.steps.len(),
+                "diffs": plan.draft.diffs.len(),
+            })
+            .to_string();
+            let _ = self
+                .database
+                .record_tool(run_id, "exit_plan_mode".into(), payload.clone(), true)
+                .await;
+            let _ = self
+                .database
+                .record_tool_history(
+                    run_id,
+                    "exit_plan_mode".into(),
+                    ToolRouter::history_target("exit_plan_mode", arguments_json),
+                )
+                .await;
+            self.emit_tool(run_id, "exit_plan_mode", ToolPhase::Finished, &payload)
+                .await;
+            Ok(format!(
+                "实施计划「{}」已提交给用户审批。请用一两句话说明计划已准备好，不要继续修改文件或执行写操作，并结束本轮。",
+                plan.draft.title
+            ))
+        }
+        .await;
+        if let Err(error) = &result {
+            self.emit_tool(run_id, "exit_plan_mode", ToolPhase::Failed, error)
+                .await;
+        }
+        result
+    }
+
     pub(crate) async fn publish_plan(&self, run_id: i64, draft: PlanDraft) -> AppResult<PlanCard> {
         let _command = self.commands.lock().await;
         let run = Self::active_run_locked(&*self.state.lock().await, run_id)?;
@@ -3126,7 +3233,7 @@ impl Kernel {
         // Plans are decided after their run completed (decide_plan requires a
         // completed run), so approval escalates the session mode for the next
         // run rather than the finished one.
-        if matches!(decision, PlanDecision::Approve) && self.state.lock().await.mode == Mode::Plan {
+        if matches!(decision, PlanDecision::Approve) {
             self.database.record_mode(Mode::Code).await?;
             let mut state = self.state.lock().await;
             state.mode = Mode::Code;
@@ -4731,6 +4838,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exit_plan_mode_submits_a_plan_only_in_plan_mode() {
+        let (kernel, _events) = test_kernel().await;
+        let (id, _receiver) = seed_run(&kernel).await;
+        let arguments = r#"{"title":"重构会话生命周期","summary":"分阶段实施","steps":["读取现状","实施修改","运行验证"]}"#;
+        let text = kernel.submit_exit_plan(id, arguments).await.unwrap();
+        assert!(text.contains("已提交给用户审批"), "{text}");
+        let detail = kernel.session_detail(1).await.unwrap();
+        assert_eq!(detail.plans.len(), 1);
+        assert_eq!(detail.plans[0].status, crate::domain::PlanStatus::Pending);
+        assert_eq!(detail.plans[0].draft.title, "重构会话生命周期");
+        kernel.finish(id, RunStatus::Completed, None).await;
+
+        let next = seed_run_in_session(&kernel, 1, Mode::Code).await;
+        let denied = kernel.submit_exit_plan(next, arguments).await.unwrap_err();
+        assert!(denied.contains("仅在 Plan 模式"), "{denied}");
+        kernel.finish(next, RunStatus::Completed, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn approving_a_plan_switches_to_code_even_if_the_user_changed_mode() {
+        let (kernel, _events) = test_kernel().await;
+        let (id, _receiver) = seed_run(&kernel).await;
+        kernel
+            .submit_exit_plan(id, r#"{"title":"实施","summary":"计划","steps":["步骤"]}"#)
+            .await
+            .unwrap();
+        kernel.finish(id, RunStatus::Completed, None).await;
+        kernel.set_mode(Mode::Confirm).await.unwrap();
+        let detail = kernel.session_detail(1).await.unwrap();
+        kernel
+            .decide_plan(1, detail.plans[0].id, PlanDecision::Approve)
+            .await
+            .unwrap();
+        assert_eq!(kernel.snapshot().await.mode, Mode::Code);
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replacement_plan_invalidates_the_previous_pending_plan() {
+        let (kernel, _events) = test_kernel().await;
+        let (first, _rx) = seed_run(&kernel).await;
+        kernel
+            .submit_exit_plan(
+                first,
+                r#"{"title":"第一版","summary":"旧计划","steps":["步骤"]}"#,
+            )
+            .await
+            .unwrap();
+        kernel.finish(first, RunStatus::Completed, None).await;
+
+        let second = seed_run_in_session(&kernel, 1, Mode::Plan).await;
+        kernel
+            .submit_exit_plan(
+                second,
+                r#"{"title":"第二版","summary":"修订计划","steps":["步骤"]}"#,
+            )
+            .await
+            .unwrap();
+        kernel.finish(second, RunStatus::Completed, None).await;
+
+        let detail = kernel.session_detail(1).await.unwrap();
+        assert_eq!(detail.plans.len(), 2);
+        assert_eq!(
+            detail.plans[0].status,
+            crate::domain::PlanStatus::Invalidated
+        );
+        assert_eq!(detail.plans[1].status, crate::domain::PlanStatus::Pending);
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cancelled_plans_cannot_be_approved() {
         let (kernel, _) = test_kernel().await;
         let (id, _receiver) = seed_run(&kernel).await;
@@ -4810,6 +4989,7 @@ mod tests {
         assert!(plan.iter().any(|name| name == "read_file"));
         assert!(plan.iter().any(|name| name == "load_skill"));
         assert!(plan.iter().any(|name| name == "update_plan"));
+        assert!(plan.iter().any(|name| name == "exit_plan_mode"));
         assert!(!plan.iter().any(|name| name == "write_file"));
         assert!(!plan.iter().any(|name| name == "apply_patch"));
         // run_command 在 Plan 下保留：白名单只读命令可发起调用并逐项审批；
@@ -4833,6 +5013,10 @@ mod tests {
                 .collect();
             assert!(names.iter().any(|name| name == "write_file"), "{mode:?}");
             assert!(names.iter().any(|name| name == "run_command"), "{mode:?}");
+            assert!(
+                !names.iter().any(|name| name == "exit_plan_mode"),
+                "{mode:?}"
+            );
         }
         kernel.shutdown().await.unwrap();
     }
@@ -6460,6 +6644,61 @@ mod tests {
         }
     }
 
+    /// 主 Agent 回归探针：前 `tool_rounds` 轮每轮发起一个互异 read_file，
+    /// 随后自然输出最终结论；用于证明主循环没有 64 轮硬顶。
+    struct BoundedToolProbeProvider {
+        seen: StdMutex<Vec<usize>>,
+        turn: std::sync::atomic::AtomicUsize,
+        tool_rounds: usize,
+    }
+
+    impl LlmProvider for BoundedToolProbeProvider {
+        fn stream<'a>(
+            self: Arc<Self>,
+            _config: &'a ChatConfig,
+            _messages: &'a [crate::domain::ChatMessage],
+            tools: &'a [crate::domain::ToolSpec],
+            _cancel: &'a mut watch::Receiver<bool>,
+            events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
+            self.seen.lock().unwrap().push(tools.len());
+            let round = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tool_rounds = self.tool_rounds;
+            Box::pin(async move {
+                use crate::adapters::llm::{StreamEvent, TurnOutcome};
+                if round < tool_rounds {
+                    let _ = events.send(StreamEvent::Token("继续读取".into()));
+                    let _ = events.send(StreamEvent::Done);
+                    return Ok(TurnOutcome {
+                        done: true,
+                        tool_calls: vec![crate::domain::ToolCallSpec {
+                            id: format!("main-call-{round}"),
+                            name: "read_file".into(),
+                            arguments: format!("{{\"path\":\"probe-{round}.rs\"}}"),
+                        }],
+                        content: "继续读取".into(),
+                        thinking: None,
+                        finish_reason: None,
+                        dropped_tool_calls: 0,
+                        input_tokens: None,
+                    });
+                }
+                let _ = events.send(StreamEvent::Token("超过 64 轮后自然完成".into()));
+                let _ = events.send(StreamEvent::Done);
+                Ok(TurnOutcome {
+                    done: true,
+                    tool_calls: Vec::new(),
+                    content: "超过 64 轮后自然完成".into(),
+                    thinking: None,
+                    finish_reason: None,
+                    dropped_tool_calls: 0,
+                    input_tokens: None,
+                })
+            })
+        }
+    }
+
     /// 内建 explore 已无硬顶（ZCode 哲学）——测试收尾轮安全阀须显式设上限的
     /// 自定义定义。克隆内建改名后写入全局，caps 由调用方按场景指定。
     async fn save_capped_explore(
@@ -6499,6 +6738,39 @@ mod tests {
             Vec::new(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn main_agent_continues_beyond_64_rounds_until_the_model_stops() {
+        let (kernel, _) = test_kernel().await;
+        let provider = Arc::new(BoundedToolProbeProvider {
+            seen: StdMutex::new(Vec::new()),
+            turn: std::sync::atomic::AtomicUsize::new(0),
+            tool_rounds: 66,
+        });
+        let probe = provider.clone();
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(move |_| probe.clone());
+        let session = kernel.create_session(None).await.unwrap();
+        kernel
+            .start_model(session.id, "长跑任务".into(), Vec::new(), test_config())
+            .await
+            .unwrap();
+        wait_for_idle(&kernel).await;
+        let seen = provider.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            67,
+            "66 个工具轮之后还应有一次自然收尾轮：{seen:?}"
+        );
+        let runs = kernel.list_runs().await.unwrap();
+        assert_eq!(runs[0].status, RunStatus::Completed);
+        assert!(runs[0].output.contains("超过 64 轮后自然完成"));
+        assert!(
+            !runs[0].output.contains("工具调用达到上限"),
+            "主 Agent 不应再注入 64 轮上限收尾：{}",
+            runs[0].output
+        );
+        kernel.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -6907,6 +7179,83 @@ mod tests {
         {
             Box::pin(async move { Err("provider down".into()) })
         }
+    }
+
+    #[tokio::test]
+    async fn session_change_projections_group_turns_and_merge_cumulative_rows() {
+        let (kernel, _) = test_kernel().await;
+        let session = kernel.create_session(None).await.unwrap();
+        let run1 = kernel
+            .database
+            .create_run_in_session(session.id, "第一轮".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        let run2 = kernel
+            .database
+            .create_run_in_session(session.id, "第二轮".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        kernel
+            .database
+            .record_file_change(
+                run1,
+                session.id,
+                "a.ts".into(),
+                1,
+                0,
+                "v0".into(),
+                "v1
+line"
+                    .into(),
+            )
+            .await
+            .unwrap();
+        kernel
+            .database
+            .record_file_change(
+                run2,
+                session.id,
+                "a.ts".into(),
+                0,
+                1,
+                "v1
+line"
+                    .into(),
+                "v2".into(),
+            )
+            .await
+            .unwrap();
+        let summaries = kernel
+            .session_run_change_summaries(session.id)
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].run_id, run1);
+        assert_eq!(summaries[1].run_id, run2);
+        assert!(summaries.iter().all(|summary| summary.state == "applied"));
+        let cumulative = kernel.session_changes(session.id).await.unwrap();
+        assert_eq!(cumulative.len(), 1);
+        assert_eq!(cumulative[0].before, "v0");
+        assert_eq!(cumulative[0].after, "v2");
+        kernel
+            .database
+            .mark_run_changes_reverted(run1, &["a.ts".to_string()])
+            .await
+            .unwrap();
+        let summaries = kernel
+            .session_run_change_summaries(session.id)
+            .await
+            .unwrap();
+        assert_eq!(summaries[0].state, "reverted");
+        let cumulative = kernel.session_changes(session.id).await.unwrap();
+        assert_eq!(cumulative.len(), 1);
+        assert_eq!(
+            cumulative[0].before,
+            "v1
+line"
+        );
+        assert_eq!(cumulative[0].after, "v2");
+        kernel.shutdown().await.unwrap();
     }
 
     async fn seed_terminal_run(kernel: &Arc<Kernel>, session_id: i64) -> i64 {

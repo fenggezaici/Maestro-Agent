@@ -76,6 +76,35 @@ pub struct RunFileChange {
     pub created_at: i64,
 }
 
+/// Database-level row used only to build session projections. Unlike the
+/// public `RunFileChange`, it carries run ownership and revert state so the
+/// kernel can produce both per-turn cards and the cumulative session view
+/// without issuing one query per run.
+#[derive(Debug, Clone)]
+pub struct SessionFileChangeRow {
+    pub run_id: i64,
+    pub path: String,
+    pub added: i64,
+    pub removed: i64,
+    pub before: String,
+    pub after: String,
+    pub created_at: i64,
+    pub reverted_at: Option<i64>,
+}
+
+impl SessionFileChangeRow {
+    pub fn as_file_change(&self) -> RunFileChange {
+        RunFileChange {
+            path: self.path.clone(),
+            added: self.added,
+            removed: self.removed,
+            before: self.before.clone(),
+            after: self.after.clone(),
+            created_at: self.created_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevertResult {
@@ -86,6 +115,16 @@ pub struct RevertResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunChangeSummary {
+    pub files: i64,
+    pub additions: i64,
+    pub deletions: i64,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunChangeSummaryEntry {
+    pub run_id: i64,
     pub files: i64,
     pub additions: i64,
     pub deletions: i64,

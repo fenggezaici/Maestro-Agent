@@ -967,6 +967,14 @@ impl Database {
         let payload = serde_json::to_string(&draft).map_err(|error| error.to_string())?;
         self.call(move |connection| {
             let transaction = connection.transaction().map_err(db_error)?;
+            // 同一会话只应有一个待确认计划：修订版出现时，旧版本立即失效。
+            // 这比在反馈发出时提前拒绝旧计划更安全——若修订 run 失败，旧计划
+            // 在新计划真正产生前仍可作为回退继续审批。
+            transaction.execute(
+                "UPDATE plan_cards SET status = 'invalidated', decided_at = unixepoch()
+                 WHERE session_id = ?1 AND status = 'pending'",
+                [run.session_id],
+            ).map_err(db_error)?;
             let changed = transaction.execute(
                 "INSERT INTO plan_cards (session_id, run_id, draft, status)
                  SELECT session_id, id, ?1, 'pending' FROM runs WHERE id = ?2 AND session_id = ?3 AND status = 'running'",
@@ -1335,6 +1343,36 @@ impl Database {
             })).map_err(db_error)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
         }).await
+    }
+
+    pub async fn session_file_change_rows(
+        &self,
+        session_id: i64,
+    ) -> AppResult<Vec<crate::domain::SessionFileChangeRow>> {
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT run_id, path, added, removed, before, after, created_at, reverted_at
+                 FROM run_file_changes WHERE session_id = ?1 ORDER BY id",
+                )
+                .map_err(db_error)?;
+            let rows = statement
+                .query_map([session_id], |row| {
+                    Ok(crate::domain::SessionFileChangeRow {
+                        run_id: row.get(0)?,
+                        path: row.get(1)?,
+                        added: row.get(2)?,
+                        removed: row.get(3)?,
+                        before: row.get(4)?,
+                        after: row.get(5)?,
+                        created_at: row.get(6)?,
+                        reverted_at: row.get(7)?,
+                    })
+                })
+                .map_err(db_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+        })
+        .await
     }
 
     pub async fn activity_snapshot(&self, project_id: Option<i64>) -> AppResult<ActivitySnapshot> {

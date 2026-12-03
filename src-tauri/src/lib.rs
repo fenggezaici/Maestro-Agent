@@ -182,6 +182,8 @@ pub fn run() {
             commands::agents::save_agent_defaults,
             commands::activity::run_change_summary,
             commands::activity::run_changes,
+            commands::activity::session_run_change_summaries,
+            commands::activity::session_changes,
             commands::activity::preview_revert_run_changes,
             commands::activity::revert_run_changes,
             commands::kernel::set_mode,

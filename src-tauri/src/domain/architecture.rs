@@ -857,7 +857,7 @@ const READ_TOOLS: &[&str] = &[
 ];
 const PATH_READ_TOOLS: &[&str] = &["read_file", "list_dir"];
 const COMMAND_TOOLS: &[&str] = &["run_command", "task_stop"];
-const PLAN_TOOLS: &[&str] = &["update_plan", "ask_user"];
+const PLAN_TOOLS: &[&str] = &["update_plan", "exit_plan_mode", "ask_user"];
 const NETWORK_TOOLS: &[&str] = &["web_fetch", "web_search"];
 /// 验收欠账期间的无害放行集：查看/规划/提问/加载技能都不构成实质动作，
 /// 不满足验收也不拦截（满足验收的调用另有 satisfies 判定放行）。
@@ -870,6 +870,7 @@ const POST_EXEMPT: &[&str] = &[
     "read_session",
     "task_output",
     "update_plan",
+    "exit_plan_mode",
     "ask_user",
     "load_skill",
 ];

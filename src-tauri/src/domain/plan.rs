@@ -80,6 +80,7 @@ pub struct PlanDraft {
     pub title: String,
     pub summary: String,
     pub steps: Vec<String>,
+    #[serde(default)]
     pub diffs: Vec<ProposedDiff>,
 }
 

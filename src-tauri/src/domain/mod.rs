@@ -39,7 +39,7 @@ pub use architecture::{
 };
 pub use change::{
     line_change_counts, merge_file_changes, RevertIssue, RevertPreview, RevertResult,
-    RunChangeSummary, RunFileChange,
+    RunChangeSummary, RunChangeSummaryEntry, RunFileChange, SessionFileChangeRow,
 };
 pub use compaction::ContextCompaction;
 pub use connector::{

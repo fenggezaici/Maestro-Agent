@@ -5,7 +5,8 @@ use tauri::{State, WebviewWindow};
 use crate::{
     commands::require_main,
     domain::{
-        ActivitySnapshot, AppResult, RevertPreview, RevertResult, RunChangeSummary, RunFileChange,
+        ActivitySnapshot, AppResult, RevertPreview, RevertResult, RunChangeSummary,
+        RunChangeSummaryEntry, RunFileChange,
     },
     services::kernel::Kernel,
 };
@@ -49,6 +50,26 @@ pub async fn run_change_summary(
 ) -> AppResult<RunChangeSummary> {
     require_main(&window)?;
     kernel.run_change_summary(run_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn session_run_change_summaries(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    session_id: i64,
+) -> AppResult<Vec<RunChangeSummaryEntry>> {
+    require_main(&window)?;
+    kernel.session_run_change_summaries(session_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn session_changes(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    session_id: i64,
+) -> AppResult<Vec<RunFileChange>> {
+    require_main(&window)?;
+    kernel.session_changes(session_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

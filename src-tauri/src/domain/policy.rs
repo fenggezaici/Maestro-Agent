@@ -29,9 +29,8 @@ pub fn classify(tool: &str) -> AppResult<ToolEffect> {
         // task_stop 只能终止本进程拉起的后台任务，归为只读类（Plan 下也无可停任务）。
         "read_session" | "list_sessions" | "load_skill" | "list_dir" | "read_file"
         | "glob_files" | "grep_files" | "repo_map" | "task_output" | "task_stop"
-        | "update_plan" | "spawn_subagent" | "ask_user" | "list_memory" | "read_memory" => {
-            ToolEffect::ReadOnly
-        }
+        | "update_plan" | "exit_plan_mode" | "spawn_subagent" | "ask_user" | "list_memory"
+        | "read_memory" => ToolEffect::ReadOnly,
         // 记忆写入落在工作区外的用户数据目录，但门控矩阵与工作区写入同语义：
         // Plan 物理剥离、Code/Auto 直放、Confirm 逐项审批。
         "apply_patch" | "write_file" | "save_memory" | "forget_memory" => {
@@ -71,6 +70,11 @@ pub fn gate(mode: Mode, effect: ToolEffect) -> ToolGate {
 /// cannot be argument-aware, and allowlisted read-only commands are callable
 /// there (each call suspends for approval). Everything else stays hidden.
 pub fn spec_visible(mode: Mode, tool: &str, effect: ToolEffect) -> bool {
+    // ExitPlanMode 对齐 ZCode：只读计划模式下提交实施计划的专用出口。
+    // 其他模式不需要也不应该看到它（即便它本身没有工作区副作用）。
+    if tool == "exit_plan_mode" {
+        return mode == Mode::Plan;
+    }
     match gate(mode, effect) {
         ToolGate::Deny => {
             mode == Mode::Plan && tool == "run_command" && effect == ToolEffect::ProcessExecution
@@ -88,6 +92,13 @@ pub fn spec_visible(mode: Mode, tool: &str, effect: ToolEffect) -> bool {
 /// - Code: commands not flagged dangerous run without asking (ZCode 自主模式).
 /// - Confirm still asks for everything, Auto already allows everything.
 pub fn gate_call(mode: Mode, tool: &str, effect: ToolEffect, command: Option<&str>) -> ToolGate {
+    if tool == "exit_plan_mode" {
+        return if mode == Mode::Plan {
+            ToolGate::Allow
+        } else {
+            ToolGate::Deny
+        };
+    }
     if mode == Mode::Plan
         && tool == "run_command"
         && effect == ToolEffect::ProcessExecution
@@ -275,6 +286,16 @@ mod tests {
         ));
         // 其它模式的可见性与 gate 结果一致。
         assert!(spec_visible(
+            Mode::Plan,
+            "exit_plan_mode",
+            ToolEffect::ReadOnly
+        ));
+        assert!(!spec_visible(
+            Mode::Code,
+            "exit_plan_mode",
+            ToolEffect::ReadOnly
+        ));
+        assert!(spec_visible(
             Mode::Code,
             "run_command",
             ToolEffect::ProcessExecution
@@ -284,6 +305,20 @@ mod tests {
             "write_file",
             ToolEffect::WorkspaceWrite
         ));
+    }
+
+    #[test]
+    fn exit_plan_mode_is_plan_only_even_for_hallucinated_calls() {
+        assert_eq!(
+            gate_call(Mode::Plan, "exit_plan_mode", ToolEffect::ReadOnly, None),
+            ToolGate::Allow
+        );
+        for mode in [Mode::Code, Mode::Confirm, Mode::Auto] {
+            assert_eq!(
+                gate_call(mode, "exit_plan_mode", ToolEffect::ReadOnly, None),
+                ToolGate::Deny
+            );
+        }
     }
 
     #[test]
