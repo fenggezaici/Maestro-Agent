@@ -98,6 +98,66 @@ fn plan_steps(arguments: &serde_json::Value) -> AppResult<Vec<PlanStep>> {
     Ok(steps)
 }
 
+fn patch_hunks_from_arguments(arguments: &serde_json::Value) -> Option<Vec<(String, String)>> {
+    if let Some(edits) = arguments.get("edits").and_then(|value| value.as_array()) {
+        if edits.is_empty() || edits.len() > 50 {
+            return None;
+        }
+        let mut hunks = Vec::with_capacity(edits.len());
+        for edit in edits {
+            hunks.push((
+                edit.get("before")?.as_str()?.to_string(),
+                edit.get("after")?.as_str()?.to_string(),
+            ));
+        }
+        Some(hunks)
+    } else {
+        Some(vec![(
+            arguments.get("before")?.as_str()?.to_string(),
+            arguments.get("after")?.as_str()?.to_string(),
+        )])
+    }
+}
+
+/// Simulate exactly what the model-facing write path would store. Existing
+/// files keep their dominant line ending; new files use the supplied text.
+fn simulated_write_content(root: &Path, rel: &str, content: &str) -> Option<String> {
+    let target = fs::scoped_write_path(root, rel).ok()?;
+    if !target.is_file() {
+        return Some(content.to_string());
+    }
+    let before = fs::read_file_full(root, rel).ok()?;
+    Some(fs::edit_match::encode_line_endings(
+        &fs::edit_match::normalize_line_endings(content),
+        fs::edit_match::detect_line_ending(&before),
+    ))
+}
+
+fn simulated_patch_content(
+    root: &Path,
+    rel: &str,
+    arguments: &serde_json::Value,
+) -> Option<String> {
+    let hunks = patch_hunks_from_arguments(arguments)?;
+    if let Some((_, after)) = hunks.iter().find(|(before, _)| before.is_empty()) {
+        if hunks.len() != 1 {
+            return None;
+        }
+        let target = fs::scoped_write_path(root, rel).ok()?;
+        return (!target.exists()).then(|| after.clone());
+    }
+    let original = fs::read_file_full(root, rel).ok()?;
+    let refs = hunks
+        .iter()
+        .map(|(before, after)| (before.as_str(), after.as_str()))
+        .collect::<Vec<_>>();
+    let (normalized, _) = fs::edit_match::apply_patch_text(&original, &refs).ok()?;
+    Some(fs::edit_match::encode_line_endings(
+        &normalized,
+        fs::edit_match::detect_line_ending(&original),
+    ))
+}
+
 /// `3/5 · 当前步骤` summary for the tool row.
 fn plan_summary(steps: &[PlanStep]) -> String {
     let completed = steps
@@ -637,42 +697,14 @@ impl ToolRouter {
         arguments: &serde_json::Value,
     ) -> Option<String> {
         match tool {
-            "write_file" => arguments
-                .get("content")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
+            "write_file" => {
+                let rel = arguments.get("path")?.as_str()?;
+                let content = arguments.get("content")?.as_str()?;
+                simulated_write_content(workspace_root?, rel, content)
+            }
             "apply_patch" => {
                 let rel = arguments.get("path")?.as_str()?;
-                let root = workspace_root?;
-                let original = fs::read_file_full(root, rel).ok();
-                if let Some(edits) = arguments.get("edits").and_then(|v| v.as_array()) {
-                    let mut current = original.clone().unwrap_or_default();
-                    for edit in edits {
-                        let before = edit.get("before")?.as_str()?;
-                        let after = edit.get("after")?.as_str()?;
-                        if before.is_empty() {
-                            current = after.to_string();
-                        } else {
-                            if current.matches(before).count() != 1 {
-                                return None;
-                            }
-                            current = current.replacen(before, after, 1);
-                        }
-                    }
-                    Some(current)
-                } else {
-                    let before = arguments.get("before")?.as_str()?;
-                    let after = arguments.get("after")?.as_str()?;
-                    if before.is_empty() {
-                        Some(after.to_string())
-                    } else {
-                        let original = original?;
-                        if original.matches(before).count() != 1 {
-                            return None;
-                        }
-                        Some(original.replacen(before, after, 1))
-                    }
-                }
+                simulated_patch_content(workspace_root?, rel, arguments)
             }
             "run_command" => arguments
                 .get("command")
@@ -885,7 +917,7 @@ impl ToolRouter {
         });
         tools.push(ToolSpec {
             name: "read_file".into(),
-            description: "读取工作区文件内容（只读，限文本，带行号）。path 为相对路径；offset 为起始行号（默认 1），limit 限制返回行数（最多 2000）。".into(),
+            description: "读取工作区文件内容（只读，限文本，带行号）。path 为相对路径；offset 为起始行号（默认 1），limit 限制返回行数（最多 2000）。行号仅用于定位，不属于文件内容；文件可能实际使用 CRLF 行尾，写入补丁时使用普通换行即可，系统会自动匹配并保留原行尾。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -957,7 +989,7 @@ impl ToolRouter {
         });
         tools.push(ToolSpec {
             name: "write_file".into(),
-            description: "在工作区内创建或覆盖一个文本文件（有副作用；是否需批准取决于当前模式）。path 为相对路径。".into(),
+            description: "在工作区内创建或覆盖一个文本文件（有副作用；是否需批准取决于当前模式）。path 为相对路径；覆盖已有文件时保留其原有 CRLF/LF 行尾。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1029,7 +1061,7 @@ impl ToolRouter {
         });
         tools.push(ToolSpec {
             name: "apply_patch".into(),
-            description: "在工作区文本文件内做精确替换（有副作用；是否需批准取决于当前模式）。before 须在原文件中恰好出现一次；before 为空字符串时新建文件（目标须不存在）。".into(),
+            description: "在工作区文本文件内做替换（有副作用；是否需批准取决于当前模式）。before 须定位到唯一位置；可使用普通换行，系统会处理 CRLF/LF 差异并保留原行尾；read_file 的行号仅用于定位，不是文件内容，粘贴片段时不要包含行号（即使误带也会尝试剥离）。before 为空字符串时新建文件（目标须不存在）。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1131,6 +1163,36 @@ impl ToolRouter {
                     }
                 },
                 "required": ["questions"]
+            }),
+        });
+        tools.push(ToolSpec {
+            name: "exit_plan_mode".into(),
+            description: "提交完整的实施计划供用户审批（仅 Plan 模式；不写文件、不执行命令）。仅在修改类任务的计划已经完整、包含可执行步骤后调用一次；调用后简短说明并结束本轮。diffs 可选，仅作为建议变更预览，审批不会直接应用。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "计划标题，1–256 字符" },
+                    "summary": { "type": "string", "description": "计划摘要与关键约束" },
+                    "steps": {
+                        "type": "array",
+                        "description": "1–20 个可执行实施步骤",
+                        "items": { "type": "string" }
+                    },
+                    "diffs": {
+                        "type": "array",
+                        "description": "可选的建议变更预览（最多 20 个文件）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "before": { "type": "string" },
+                                "after": { "type": "string" }
+                            },
+                            "required": ["path", "before", "after"]
+                        }
+                    }
+                },
+                "required": ["title", "summary", "steps"]
             }),
         });
         tools.push(ToolSpec {
@@ -1270,6 +1332,7 @@ impl ToolRouter {
                 .and_then(|value| value.as_str())
                 .unwrap_or("提问")
                 .to_string(),
+            "exit_plan_mode" => arg("title").unwrap_or("实施计划").to_string(),
             "update_plan" => arguments
                 .get("steps")
                 .cloned()
@@ -1324,25 +1387,15 @@ impl ToolRouter {
                     None => (false, String::new()),
                 };
                 let new = if tool == "write_file" {
-                    arguments
+                    let content = arguments
                         .get("content")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string()
+                        .unwrap_or("");
+                    root.and_then(|root| simulated_write_content(root, rel, content))
+                        .unwrap_or_else(|| content.to_string())
                 } else {
-                    let before = arguments
-                        .get("before")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let after = arguments
-                        .get("after")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if before.is_empty() {
-                        after.to_string()
-                    } else {
-                        old.replacen(before, after, 1)
-                    }
+                    root.and_then(|root| simulated_patch_content(root, rel, &arguments))
+                        .unwrap_or_else(|| old.clone())
                 };
                 json!({
                     "kind": "write",
@@ -1470,7 +1523,7 @@ impl ToolRouter {
                     }
                 }
                 let report = if tool == "write_file" {
-                    fs::write_file(root, rel, arg("content", tool)?)?
+                    fs::write_file_preserving_line_endings(root, rel, arg("content", tool)?)?
                 } else {
                     let hunks =
                         if let Some(edits) = arguments.get("edits").and_then(|v| v.as_array()) {
@@ -2344,6 +2397,43 @@ mod tests {
         );
         // drain 一次性——再次取必须为空
         assert!(router.take_bg_completions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_preview_supports_multi_hunk_patch_and_preserves_crlf() {
+        let (router, workspace) = test_router().await;
+        std::fs::write(
+            workspace.path().join("multi.txt"),
+            "one\r\ntwo\r\nthree\r\nfour\r\n",
+        )
+        .unwrap();
+        let arguments = serde_json::json!({
+            "path": "multi.txt",
+            "edits": [
+                { "before": "one\ntwo", "after": "1\n2" },
+                { "before": "three\nfour", "after": "3\n4" }
+            ]
+        })
+        .to_string();
+        let preview = router
+            .approval_preview(Some(workspace.path()), "apply_patch", &arguments)
+            .await;
+        let json: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        let new = json["new"].as_str().unwrap();
+        assert_eq!(new, "1\r\n2\r\n3\r\n4\r\n");
+        // 架构 Restriction 的模拟必须走同一语义，而不是旧的 exact-only replacen。
+        let args: serde_json::Value = serde_json::from_str(&arguments).unwrap();
+        let simulated =
+            ToolRouter::simulated_content(Some(workspace.path()), "apply_patch", &args).unwrap();
+        assert_eq!(simulated, new);
+    }
+
+    #[test]
+    fn simulated_write_content_preserves_existing_crlf() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::write(base.path().join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        let simulated = simulated_write_content(base.path(), "a.txt", "1\n2\n").unwrap();
+        assert_eq!(simulated, "1\r\n2\r\n");
     }
 
     fn classify_is_network_egress() -> bool {

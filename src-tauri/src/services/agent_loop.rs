@@ -34,14 +34,6 @@ use crate::{
     },
 };
 
-/// Safety cap for one run; can be raised with MAESTRO_MAX_TOOL_ROUNDS.
-fn max_tool_rounds() -> usize {
-    std::env::var("MAESTRO_MAX_TOOL_ROUNDS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value >= 8)
-        .unwrap_or(64)
-}
 const MAX_TOOL_RESULT_BYTES: usize = 65536;
 
 /// 停滞检测：同一工具调用（名称 + 参数字节完全一致）连续出现时的渐进处置。
@@ -292,7 +284,7 @@ fn compose_subagent_partial(notes: &str, messages: &[ChatMessage]) -> String {
 const HISTORY_HINT: &str =
     "历史中被中断的轮次只包含部分输出；它们是已完成的工作记录，不要重复执行，除非用户要求。";
 
-const TASK_PLAN_HINT: &str = "在执行涉及多个文件或步骤的复杂任务前，必须先调用 update_plan 列出计划（每个步骤包含 id、description、status；初始为 pending，当前要做的步骤为 in_progress）。在后续执行中，每完成一步，必须重新调用 update_plan 提交完整步骤列表并更新各步状态；全部完成时所有步骤都应为 completed。简单的单步任务可以跳过。";
+const TASK_PLAN_HINT: &str = "在执行涉及多个文件或步骤的复杂任务前，必须先调用 update_plan 列出计划（每个步骤包含 id、description、status；初始为 pending，当前要做的步骤为 in_progress）。在后续执行中，每完成一步，必须重新调用 update_plan 提交完整步骤列表并更新各步状态；只有该步骤的实际工作和必要验证都完成后，才能把它标为 completed；不得批量提前标记后续实现、审查或验收步骤。简单的单步任务可以跳过。";
 
 /// 项目记忆说明段（对齐 ZCode `# Memory`）：仅在记忆启用且有工作区时注入。
 /// 索引正文作为独立 system 消息跟随其后——模型看索引行自行决定 read_memory，
@@ -328,7 +320,7 @@ pub fn conversation(
     context_window: Option<u64>,
 ) -> Vec<ChatMessage> {
     let policy = match run.mode {
-        Mode::Plan => "你处于计划模式。只读工具直接执行；白名单只读命令（git/rg/cat/ls 等）可经 run_command 调用，但每次调用都会挂起等待用户逐项批准，批准后才会真实执行。写文件、补丁、非白名单命令与非只读扩展工具不可用，也不得声称已应用变更或已执行。",
+        Mode::Plan => "你处于计划模式。只读工具直接执行；白名单只读命令（git/rg/cat/ls 等）经 run_command 严格 argv/no-shell 直接执行。写文件、补丁、非白名单命令与非只读扩展工具不可用，也不得声称已应用变更或已执行。修改类任务在完成只读调研后必须调用 exit_plan_mode 提交结构化实施计划（含 title/summary/steps，必要时含建议 diffs），然后简短说明并结束本轮；纯问答或解释类任务不需要调用。",
         Mode::Code => "你处于 Code 模式。读操作和写文件/补丁直接执行；只有危险命令会挂起等待批准，安全命令直接执行——以工具结果为准，不得声称已应用未成功的修改。",
         Mode::Confirm => "你处于 Confirm 模式。每个工具调用（含只读）都会挂起等待用户逐项确认后才执行；以工具结果为准，不得声称已执行未经确认的操作。",
         Mode::Execute => "你处于历史 execute 模式（遗留记录）。仅可使用实际开放且授权的能力。",
@@ -2339,7 +2331,6 @@ pub(crate) async fn run(
             tools.extend(kernel.memory_tools(run.mode).await);
         }
         let provider = kernel.llm_provider(&config);
-        let max_rounds = max_tool_rounds();
         let mut last_input_tokens: Option<u64> = None;
         let mut compaction_failures = 0u32;
         // 事后验收追问上限：模型无视欠账连续收尾时避免死循环，2 次后放行。
@@ -2351,10 +2342,13 @@ pub(crate) async fn run(
         let mut empty_nudges = 0u32;
         const EMPTY_NUDGE_LIMIT: u32 = 2;
         // 停滞检测：同名同参调用连续出现时软警告→拦截→硬终止，
-        // 防止模型对同一失败调用原样重试烧完整个 max_rounds 预算。
+        // 防止模型对同一失败调用原样重试并无限消耗。
         let mut doom = DoomGuard::default();
         let mut doom_block_audited = false;
-        for _round in 0..max_rounds {
+        // 一个 Plan Run 只能提交一个待确认实施计划；重复调用会被明确拒绝，
+        // 修订应发生在用户反馈后的下一轮 Run。
+        let mut exit_plan_submitted = false;
+        loop {
             if kernel.is_cancelled(run.id).await {
                 return Ok(false);
             }
@@ -2596,6 +2590,26 @@ pub(crate) async fn run(
                         }
                         Err(reason) => results[index] = Some(Err(reason)),
                     }
+                } else if call.name == "exit_plan_mode" {
+                    if exit_plan_submitted {
+                        results[index] = Some(Err("本轮已经提交过实施计划；如需修改，请等待用户反馈后在下一轮提交修订版".into()));
+                        continue;
+                    }
+                    match kernel
+                        .architecture_check_special(run.id, run.session_id, "exit_plan_mode", &call.arguments, &run.prompt)
+                        .await
+                    {
+                        Ok(reminder) => {
+                            let result = kernel.submit_exit_plan(run.id, &call.arguments).await;
+                            if result.is_ok() {
+                                exit_plan_submitted = true;
+                            }
+                            results[index] = Some(result.map(|text| {
+                                (reminder.map(|r| format!("{text}\n\n{r}")).unwrap_or(text), Vec::new())
+                            }));
+                        }
+                        Err(reason) => results[index] = Some(Err(reason)),
+                    }
                 } else {
                     normal_calls.push((call.name.clone(), call.arguments.clone()));
                     normal_indices.push(index);
@@ -2701,27 +2715,6 @@ pub(crate) async fn run(
                 return Ok(true);
             }
         }
-        // Tool budget exhausted — give the model one final no-tools turn to
-        // summarize what it already gathered instead of failing the run.
-        messages.push(ChatMessage::text(
-            "user",
-            format!("本轮工具调用达到上限（{max_rounds} 轮），任务可能未完成。请基于已收集的信息总结，并提示用户发送「继续」开始新一轮；本轮不要再调用工具。"),
-        ));
-        let mut final_cancel = cancel.clone();
-        let final_turn = tokio::select! {
-            biased;
-            _ = final_cancel.changed() => return Ok(false),
-            outcome = stream_turn(
-                &kernel,
-                &provider,
-                &config,
-                &messages,
-                &[],
-                &mut cancel,
-                run.id,
-            ) => outcome?,
-        };
-        Ok(final_turn.done)
     }
     .await;
     let (status, error) = match result {

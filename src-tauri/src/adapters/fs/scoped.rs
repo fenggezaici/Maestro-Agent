@@ -3,6 +3,10 @@
 //! escapes, and absolute paths).
 use std::path::{Path, PathBuf};
 
+use super::edit_match::{
+    apply_patch_text, detect_line_ending, encode_line_endings, normalize_line_endings,
+    EditMatchStrategy,
+};
 use crate::domain::AppResult;
 
 const MAX_DIR_ENTRIES: usize = 200;
@@ -552,7 +556,16 @@ pub fn remove_file(root: &Path, rel: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// `write_file` tool body: create or overwrite a text file inside the workspace.
+fn write_failure(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        format!("文件写入失败：{error}（目标可能是 Windows 只读文件或权限不足）")
+    } else {
+        format!("文件写入失败：{error}")
+    }
+}
+
+/// Exact byte-level writer used by revert/checkpoint restoration. Model-facing
+/// writes should use `write_file_preserving_line_endings` instead.
 pub fn write_file(root: &Path, rel: &str, content: &str) -> AppResult<WriteReport> {
     if is_sensitive_path(rel) {
         return Err(sensitive_denied());
@@ -566,7 +579,7 @@ pub fn write_file(root: &Path, rel: &str, content: &str) -> AppResult<WriteRepor
     } else {
         String::new()
     };
-    std::fs::write(&file, content).map_err(|_| "文件写入失败".to_string())?;
+    std::fs::write(&file, content).map_err(write_failure)?;
     Ok(WriteReport {
         path: rel.to_string(),
         summary: format!("已写入 {}（{} bytes）", rel, content.len()),
@@ -575,8 +588,49 @@ pub fn write_file(root: &Path, rel: &str, content: &str) -> AppResult<WriteRepor
     })
 }
 
-/// `apply_patch` tool body: exact-match replacement. `before` must occur
-/// exactly once in the file; an empty `before` creates a new file with
+/// `write_file` tool body for model writes. The model only sees the
+/// LF-rendered read view, so overwriting an existing CRLF file with that view
+/// must not silently convert the whole file to LF. New files are written as
+/// supplied; existing files keep their dominant original line ending.
+pub fn write_file_preserving_line_endings(
+    root: &Path,
+    rel: &str,
+    content: &str,
+) -> AppResult<WriteReport> {
+    if is_sensitive_path(rel) {
+        return Err(sensitive_denied());
+    }
+    if content.len() > MAX_FILE_BYTES as usize {
+        return Err("内容超过 256KB 限制".into());
+    }
+    let file = scoped_write_path(root, rel)?;
+    let before = if file.is_file() {
+        read_file_full(root, rel).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let stored = if file.is_file() {
+        encode_line_endings(
+            &normalize_line_endings(content),
+            detect_line_ending(&before),
+        )
+    } else {
+        content.to_string()
+    };
+    if stored.len() > MAX_FILE_BYTES as usize {
+        return Err("内容超过 256KB 限制".into());
+    }
+    std::fs::write(&file, &stored).map_err(write_failure)?;
+    Ok(WriteReport {
+        path: rel.to_string(),
+        summary: format!("已写入 {}（{} bytes）", rel, stored.len()),
+        before,
+        after: stored,
+    })
+}
+
+/// `apply_patch` tool body: unique-match replacement using the shared Edit
+/// matcher cascade. An empty `before` creates a new file with
 /// `after` as its content (the target must not exist yet).
 pub fn apply_patch(root: &Path, rel: &str, before: &str, after: &str) -> AppResult<WriteReport> {
     apply_patch_multi(root, rel, &[(before, after)])
@@ -608,7 +662,7 @@ pub fn apply_patch_multi(root: &Path, rel: &str, hunks: &[(&str, &str)]) -> AppR
         if file.exists() {
             return Err("目标文件已存在，无法新建".into());
         }
-        std::fs::write(&file, after).map_err(|_| "文件写入失败".to_string())?;
+        std::fs::write(&file, after).map_err(write_failure)?;
         return Ok(WriteReport {
             path: rel.to_string(),
             summary: format!("已新建 {}（{} bytes）", rel, after.len()),
@@ -617,30 +671,34 @@ pub fn apply_patch_multi(root: &Path, rel: &str, hunks: &[(&str, &str)]) -> AppR
         });
     }
     let original = read_file_full(root, rel)?;
-    let mut updated = original.clone();
-    for (index, (before, after)) in hunks.iter().enumerate() {
-        let matches = updated.matches(before).count();
-        if matches != 1 {
-            return Err(format!(
-                "补丁第 {} 个 hunk 定位失败：before 出现 {matches} 次（需要恰好 1 次）",
-                index + 1
-            ));
-        }
-        updated = updated.replacen(before, after, 1);
-    }
+    let (normalized, reports) = apply_patch_text(&original, hunks)?;
+    let updated = encode_line_endings(&normalized, detect_line_ending(&original));
     if updated.len() > MAX_FILE_BYTES as usize {
         return Err("修改后文件超过 256KB 限制".into());
     }
     let file = scoped_write_path(root, rel)?;
-    std::fs::write(&file, &updated).map_err(|_| "文件写入失败".to_string())?;
+    std::fs::write(&file, &updated).map_err(write_failure)?;
+    let relaxed = reports
+        .iter()
+        .enumerate()
+        .filter(|(_, report)| report.strategy != EditMatchStrategy::Exact)
+        .map(|(index, report)| format!("hunk{}={}", index + 1, report.strategy.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let strategy_note = if relaxed.is_empty() {
+        String::new()
+    } else {
+        format!("；宽松匹配 {relaxed}")
+    };
     Ok(WriteReport {
         path: rel.to_string(),
         summary: format!(
-            "已修改 {}（{} 个 hunk，{} → {} bytes）",
+            "已修改 {}（{} 个 hunk，{} → {} bytes{}）",
             rel,
             hunks.len(),
             original.len(),
-            updated.len()
+            updated.len(),
+            strategy_note
         ),
         before: original,
         after: updated,
@@ -723,6 +781,56 @@ mod tests {
         std::fs::write(root.join("big.txt"), &content).unwrap();
         let report = write_file(root, "big.txt", "new").unwrap();
         assert_eq!(report.before, content);
+    }
+
+    #[test]
+    fn apply_patch_matches_lf_patch_in_crlf_file_and_preserves_crlf() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        std::fs::write(root.join("crlf.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
+        let report = apply_patch(root, "crlf.txt", "two\nthree", "2\n3").unwrap();
+        assert_eq!(report.after, "one\r\n2\r\n3\r\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("crlf.txt")).unwrap(),
+            "one\r\n2\r\n3\r\n"
+        );
+    }
+
+    #[test]
+    fn model_write_preserves_existing_crlf_but_exact_write_does_not() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        std::fs::write(root.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        let report = write_file_preserving_line_endings(root, "a.txt", "1\n2\n").unwrap();
+        assert_eq!(report.after, "1\r\n2\r\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "1\r\n2\r\n"
+        );
+        // revert/checkpoint 使用的 exact writer 不猜行尾，确保快照逐字节恢复。
+        write_file(root, "a.txt", "one\ntwo\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+    }
+
+    #[test]
+    fn multi_hunk_failure_remains_atomic_with_lenient_matchers() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        let original = "one\r\ntwo\r\nthree\r\n";
+        std::fs::write(root.join("atomic.txt"), original).unwrap();
+        assert!(apply_patch_multi(
+            root,
+            "atomic.txt",
+            &[("one\ntwo", "1\n2"), ("missing", "x")]
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("atomic.txt")).unwrap(),
+            original
+        );
     }
 
     #[test]
