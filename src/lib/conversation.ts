@@ -127,8 +127,9 @@ export type TimelineItem =
   | { kind: 'content'; text: string }
   | { kind: 'steering'; text: string };
 
-export function appendContent(items: TimelineItem[] | undefined, token: string): TimelineItem[] {
-  const list = [...(items ?? [])];
+export function appendContent(items: TimelineItem[] | undefined, token: string, now: number): TimelineItem[] {
+  // 正文开始是 reasoning 的硬边界；必须原子封口，不能依赖调用方之后再补。
+  const list = [...(closeReasoning(items, now) ?? [])];
   const last = list[list.length - 1];
   if (last?.kind === 'content') list[list.length - 1] = { kind: 'content', text: last.text + token };
   else list.push({ kind: 'content', text: token });
@@ -136,8 +137,9 @@ export function appendContent(items: TimelineItem[] | undefined, token: string):
 }
 
 /// 运行中插话入时间线：渲染为用户气泡（「插话」徽标）穿插在工具/正文之间。
-export function appendSteering(items: TimelineItem[] | undefined, text: string): TimelineItem[] {
-  return [...(items ?? []), { kind: 'steering', text }];
+export function appendSteering(items: TimelineItem[] | undefined, text: string, now: number): TimelineItem[] {
+  // 插话切分工作段；前一段正在进行的 reasoning 到此处结束。
+  return [...(closeReasoning(items, now) ?? []), { kind: 'steering', text }];
 }
 
 export function appendReasoning(items: TimelineItem[] | undefined, token: string, now: number): TimelineItem[] {
@@ -236,47 +238,81 @@ function writeResult(detail: string): { path: string; before: string; after: str
   }
 }
 
-/// Flatten every diff-shaped thing the run produced into one ordered list —
-/// pending write beats applied beats proposal for the same path.
-/// `runId` scopes applied rows to the summary run: liveTools accumulates every
-/// run of the session, and the card counts only one run's DB records.
+/// Flatten the diff-shaped things in the caller-selected change scope into one
+/// ordered list. Precedence is explicit: pending write > applied write > latest
+/// valid plan proposal. The caller decides whether applied rows mean the latest
+/// turn or session-cumulative database facts; live tool events only overlay the
+/// run ids supplied for that same scope while the terminal DB refresh is pending.
 export function reviewFiles(input: {
   liveTools: Record<number, ToolCallView[]> | undefined;
   pending: PendingApprovalView | null;
-  plans: { id: number; draft: { diffs: { path: string; before: string; after: string }[] } }[];
-  runId?: number | null;
+  plans: { id: number; status?: string; draft: { diffs: { path: string; before: string; after: string }[] } }[];
+  appliedChanges?: { path: string; before: string; after: string; added?: number; removed?: number }[];
+  liveOverlayRunIds?: readonly number[];
+  revertedRunIds?: readonly number[];
 }): ReviewFile[] {
   const files: ReviewFile[] = [];
-  const seen = new Set<string>();
-  const push = (file: ReviewFile) => {
-    if (file.path && !seen.has(file.path)) { seen.add(file.path); files.push(file); }
+  const indexByPath = new Map<string, number>();
+  const upsert = (file: ReviewFile, overwrite: boolean) => {
+    if (!file.path) return;
+    const existing = indexByPath.get(file.path);
+    if (existing === undefined) {
+      indexByPath.set(file.path, files.length);
+      files.push(file);
+    } else if (overwrite) {
+      files[existing] = file;
+    }
   };
+
+  // Only the newest still-actionable plan is a proposal source. Rejected and
+  // invalidated drafts are historical UI state, not pending work.
+  const proposalPlan = input.plans
+    .filter((plan) => plan.status === undefined || plan.status === 'pending' || plan.status === 'approved')
+    .reduce<(typeof input.plans)[number] | null>((latest, plan) => latest === null || plan.id > latest.id ? plan : latest, null);
+  for (const diff of proposalPlan?.draft.diffs ?? []) {
+    upsert({ path: diff.path, before: diff.before, after: diff.after, status: 'proposal', tool: 'plan' }, false);
+  }
+
+  for (const row of input.appliedChanges ?? []) {
+    upsert({
+      path: row.path,
+      before: row.before,
+      after: row.after,
+      status: 'applied',
+      tool: 'write_file',
+      added: row.added,
+      removed: row.removed,
+      netAdded: row.added,
+      netRemoved: row.removed,
+    }, true);
+  }
+
+  const sessionRuns = new Set(input.liveOverlayRunIds ?? []);
+  const revertedRuns = new Set(input.revertedRunIds ?? []);
+  for (const runId of sessionRuns) {
+    if (revertedRuns.has(runId)) continue;
+    for (const call of input.liveTools?.[runId] ?? []) {
+      if (!call.allowed || call.pending || call.awaitingApproval) continue;
+      const result = writeResult(call.detail);
+      if (!result) continue;
+      const existing = indexByPath.get(result.path);
+      const previous = existing === undefined ? undefined : files[existing];
+      upsert({
+        path: result.path,
+        before: previous?.status === 'applied' ? previous.before : result.before,
+        after: result.after,
+        status: 'applied',
+        runId: call.runId,
+        tool: call.tool,
+        netAdded: result.netAdded,
+        netRemoved: result.netRemoved,
+      }, true);
+    }
+  }
+
   if (input.pending?.preview?.kind === 'write') {
     const preview = input.pending.preview;
-    push({ path: preview.path, before: preview.old, after: preview.new, status: 'pending', runId: input.pending.runId, exists: preview.exists, tool: input.pending.tool });
-  }
-  const appliedByPath = new Map<string, number>();
-  for (const call of input.runId != null ? input.liveTools?.[input.runId] ?? [] : []) {
-    if (!call.allowed || call.pending || call.awaitingApproval) continue;
-    const result = writeResult(call.detail);
-    if (!result) continue;
-    // Same path written repeatedly → merge into a cumulative diff
-    // (first before → latest after) so the panel never goes stale.
-    const previous = appliedByPath.get(result.path);
-    if (previous !== undefined) {
-      // Per-write counts no longer apply to a merged row; the kernel's
-      // cumulative net counts do — they survive before/after truncation.
-      files[previous] = { ...files[previous], after: result.after, runId: call.runId, added: undefined, removed: undefined, netAdded: result.netAdded, netRemoved: result.netRemoved };
-    } else if (!seen.has(result.path)) {
-      seen.add(result.path);
-      appliedByPath.set(result.path, files.length);
-      files.push({ path: result.path, before: result.before, after: result.after, status: 'applied', runId: call.runId, tool: call.tool, added: result.added, removed: result.removed, netAdded: result.netAdded, netRemoved: result.netRemoved });
-    }
-  }
-  for (const plan of input.plans) {
-    for (const diff of plan.draft.diffs) {
-      push({ path: diff.path, before: diff.before, after: diff.after, status: 'proposal', tool: 'plan' });
-    }
+    upsert({ path: preview.path, before: preview.old, after: preview.new, status: 'pending', runId: input.pending.runId, exists: preview.exists, tool: input.pending.tool }, true);
   }
   return files;
 }

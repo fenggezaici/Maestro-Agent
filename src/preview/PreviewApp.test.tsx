@@ -19,15 +19,57 @@ it('shows explicit preview data without making Rust calls or enabling backend mu
   expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
   // 遗留计划审批卡挂在「Improve event dispatch」会话上（见 fixtures）。
   fireEvent.click(screen.getByRole('button', { name: /Improve event dispatch/ }));
-  expect(screen.getByRole('button', { name: '批准计划' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '实施计划' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '修改计划' })).toBeDisabled();
   expect(screen.getByRole('button', { name: '在项目 Maestro-Agent 下新建会话' })).toBeEnabled();
-  expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('代码');
+  expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('计划');
   expect(screen.getByRole('button', { name: 'src/bridge/BridgeSession.h' })).toHaveAttribute('aria-pressed', 'true');
   fireEvent.click(screen.getByRole('button', { name: 'tests/BridgeSession.test.cpp' }));
   expect(screen.getByLabelText('Diff tests/BridgeSession.test.cpp')).toHaveTextContent('stop_is_idempotent');
   expect(screen.getByRole('button', { name: /Improve event dispatch/ })).toHaveAttribute('aria-pressed', 'true');
   expect(ipc.invoke).not.toHaveBeenCalled();
   expect(ipc.listen).not.toHaveBeenCalled();
+});
+
+it('defaults the change list to the latest turn and can switch to session cumulative', () => {
+  render(<PreviewApp />);
+  fireEvent.click(screen.getByRole('button', { name: '切换右侧面板' }));
+  expect(screen.getByRole('button', { name: 'src/bridge/BridgeSession.cpp' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'docs/earlier-turn.md' })).not.toBeInTheDocument();
+  expect(screen.getByText('第 1 轮 · 已结束')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '会话累计' }));
+  expect(screen.getByRole('button', { name: 'docs/earlier-turn.md' })).toBeInTheDocument();
+  expect(screen.getByText('会话累计 · 净差异')).toBeInTheDocument();
+});
+
+it('keeps the per-turn change summary embedded and expandable in preview', () => {
+  render(<PreviewApp />);
+  const card = screen.getByRole('button', { name: /2 个文件已更改/ });
+  expect(card).toHaveAttribute('aria-expanded', 'false');
+  fireEvent.click(card);
+  expect(screen.getByText('BridgeSession.cpp')).toBeInTheDocument();
+  expect(screen.getByText('BridgeSession.test.cpp')).toBeInTheDocument();
+});
+
+it('reviews the per-turn snapshot without switching the selected change scope', () => {
+  render(<PreviewApp />);
+  fireEvent.click(screen.getByRole('button', { name: /2 个文件已更改/ }));
+  fireEvent.click(screen.getAllByRole('button', { name: '审查' })[0]);
+  expect(screen.getByLabelText('Diff src/bridge/BridgeSession.cpp')).toHaveTextContent('running_ = false');
+  expect(screen.getByRole('button', { name: '最新一轮' })).toHaveAttribute('aria-pressed', 'true');
+  expect(ipc.invoke).not.toHaveBeenCalled();
+});
+
+it('folds the completed execution process and keeps only the final answer outside', () => {
+  render(<PreviewApp />);
+  const summary = screen.getByRole('button', { name: /2 个工具/ });
+  expect(summary).toHaveAttribute('aria-expanded', 'false');
+  expect(screen.queryByText('已定位生命周期边界，接下来检查调用方并实施最小修改。')).not.toBeInTheDocument();
+  const finalAnswer = screen.getByText(/建议保留公共 API/);
+  expect(finalAnswer.closest('.execution-body')).toBeNull();
+  fireEvent.click(summary);
+  expect(screen.getByText('已定位生命周期边界，接下来检查调用方并实施最小修改。')).toBeInTheDocument();
+  expect(screen.getByText(/建议保留公共 API/)).toBeInTheDocument();
 });
 
 it('supports search, settings and navigation without pretending unsupported backend features work', () => {
@@ -120,7 +162,7 @@ it('supports composer mock controls, two-column Settings and shortcut rebinding 
   localStorage.setItem('maestro.ui.v1.preview', JSON.stringify({ provider: 'openai', previewModel: 'deepseek-chat' }));
   localStorage.setItem('maestro.llm.models.openai', JSON.stringify([{ id: 'gpt-5.2', enabled: true }]));
   render(<PreviewApp />);
-  expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('代码');
+  expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('计划');
   expect(screen.getByLabelText('选择模型')).toHaveTextContent('deepseek-chat');
   expect(screen.getByLabelText('会话统计')).toHaveTextContent(/轮.*步.*tok\/s/);
   expect(screen.getByLabelText('会话统计')).not.toHaveTextContent('上下文用量不可用');

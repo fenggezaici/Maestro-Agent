@@ -7,6 +7,7 @@ import type { FileNode } from '../api/workspace';
 import { pickDirectory } from '../api/dialog';
 import type { PlanCard, PlanStep, SubagentView } from '../api/types';
 import type { ReviewFile } from '../lib/conversation';
+import type { RunFileChange } from '../api/changes';
 import { useWorkspaceState } from '../hooks/useWorkspace';
 import { useKernelStore } from '../stores/useKernelStore';
 import { mockExplorerFiles, type ExplorerFile } from './workbenchMock';
@@ -23,7 +24,8 @@ import type { UiPreferences } from '../uiPreferences';
 import { preloadViewer } from '../viewer/loader';
 
 export type ListTab = 'explorer' | 'changes' | 'tasks' | 'subagents' | 'browser' | 'git';
-export interface ActiveFile { kind: 'workspace' | 'change'; path: string }
+export type ChangeScope = 'latest' | 'session';
+export type ActiveFile = { kind: 'workspace' | 'change'; path: string } | { kind: 'run-change'; path: string; runId: number }
 
 interface ListNode { id: string; name: string; children: ListNode[]; leaf?: { path: string; file?: ExplorerFile } }
 
@@ -99,8 +101,8 @@ const ListNodes = memo(function ListNodesImpl({ nodes, depth, closed, onToggle, 
 
 const STATUS_LABEL: Record<ReviewFile['status'], string> = { pending: '待批准', applied: '已应用', proposal: '提议' };
 
-function ChangesList({ files, activePath, onPick }: { files: ReviewFile[]; activePath: string | null; onPick: (path: string) => void }) {
-  if (!files.length) return <p className="review-files-empty">暂无变更</p>;
+function ChangesList({ files, activePath, onPick, emptyText = '暂无变更' }: { files: ReviewFile[]; activePath: string | null; onPick: (path: string) => void; emptyText?: string }) {
+  if (!files.length) return <p className="review-files-empty">{emptyText}</p>;
   return <>{files.map((item) => {
     // Net cumulative counts win (merged multi-write rows); per-write counts
     // are still authoritative for single-write rows; text diff is last resort.
@@ -127,7 +129,7 @@ function ChangesList({ files, activePath, onPick }: { files: ReviewFile[]; activ
 /// toggled by a compact segmented header) + a right preview column that shows
 /// CodeViewer for workspace files, LightweightDiffPreview for changed files, and a slim
 /// approval bar while a call is suspended.
-const RightPanel = memo(function RightPanel({ listTab, onListTabChange, openTabs, onAddTab, onCloseTab, activeFile, onActiveFile, reviewFiles, plans, planSteps, planRunning, preview, explorerView, onExplorerViewChange, scope, fontSize, fontFamily, subagents, activeSubagentId, onActiveSubagent, onCancelSubagent, reasoningDisplay, light, onOpenWorkspaceFile, browserStorageKey }: {
+const RightPanel = memo(function RightPanel({ listTab, onListTabChange, openTabs, onAddTab, onCloseTab, activeFile, onActiveFile, reviewFiles, plans, planSteps, planRunning, preview, explorerView, onExplorerViewChange, scope, fontSize, fontFamily, subagents, activeSubagentId, onActiveSubagent, onCancelSubagent, reasoningDisplay, light, onOpenWorkspaceFile, browserStorageKey, changeScope, onChangeScope, changeScopeLabel, runChangesByRun }: {
   listTab: ListTab; onListTabChange: (tab: ListTab) => void;
   openTabs: ListTab[]; onAddTab: (tab: ListTab) => void; onCloseTab: (tab: ListTab) => void;
   activeFile: ActiveFile | null; onActiveFile: (file: ActiveFile | null) => void;
@@ -139,6 +141,8 @@ const RightPanel = memo(function RightPanel({ listTab, onListTabChange, openTabs
   subagents: SubagentView[]; activeSubagentId: string | null; onActiveSubagent: (id: string) => void;
   onCancelSubagent?: (id: string) => void; reasoningDisplay: UiPreferences['reasoningDisplay']; light: boolean;
   onOpenWorkspaceFile?: (path: string) => void;
+  changeScope: ChangeScope; onChangeScope: (scope: ChangeScope) => void; changeScopeLabel: string;
+  runChangesByRun: Record<number, RunFileChange[]>;
 }) {
   const t = useT();
   const workspace = useWorkspaceState();
@@ -179,12 +183,15 @@ const RightPanel = memo(function RightPanel({ listTab, onListTabChange, openTabs
   const tree = useMemo<ListNode[]>(() => preview ? flatTree(previewFiles, scope) : liveTree(workspace.tree), [preview, previewFiles, scope, workspace.tree]);
 
   const workspacePath = activeFile?.kind === 'workspace' ? activeFile.path : null;
+  const runChange = activeFile?.kind === 'run-change'
+    ? runChangesByRun[activeFile.runId]?.find((item) => item.path === activeFile.path)
+    : undefined;
   const change = activeFile?.kind === 'change'
     ? reviewFiles.find((item) => item.path === activeFile.path)
     : (activeFile ? undefined : reviewFiles[0]);
   const previewFile = preview && workspacePath ? previewFiles.find((item) => item.path === workspacePath) : undefined;
   const liveFile = !preview && workspacePath ? (workspace.file?.path === workspacePath ? workspace.file : undefined) : undefined;
-  const previewPath = change?.path ?? workspacePath ?? '';
+  const previewPath = runChange?.path ?? change?.path ?? workspacePath ?? '';
 
 
   const pickWorkspace = useCallback((picked: string, file?: ExplorerFile) => {
@@ -298,7 +305,12 @@ const RightPanel = memo(function RightPanel({ listTab, onListTabChange, openTabs
                 <small>{trace.toolCount}</small>
               </button>)}
           </nav> : <nav aria-label="变更文件列表" className="review-files">
-            <ChangesList files={reviewFiles} activePath={change?.path ?? null} onPick={(picked) => onActiveFile({ kind: 'change', path: picked })} />
+            <div className="change-scope-switch" role="group" aria-label="变更范围">
+              <button type="button" aria-pressed={changeScope === 'latest'} onClick={() => onChangeScope('latest')}>最新一轮</button>
+              <button type="button" aria-pressed={changeScope === 'session'} onClick={() => onChangeScope('session')}>会话累计</button>
+            </div>
+            <p className="change-scope-label">{changeScopeLabel}</p>
+            <ChangesList files={reviewFiles} activePath={change?.path ?? null} emptyText={changeScope === 'latest' ? '最新一轮暂无文件变更。历史变更保留在对话轮次卡片中，可切换到会话累计查看。' : '暂无会话累计变更。'} onPick={(picked) => onActiveFile({ kind: 'change', path: picked })} />
           </nav>}
         </div>
       </div>
@@ -324,6 +336,7 @@ const RightPanel = memo(function RightPanel({ listTab, onListTabChange, openTabs
                 : <div className="editor-empty"><Bot size={34} strokeWidth={1} /><h3>子智能体</h3><p>左侧选择一个子智能体查看它的调研过程。</p></div>;
             })()
             : (() => {
+              if (runChange) return <LightweightDiffPreview key={`run-${activeFile?.kind === 'run-change' ? activeFile.runId : 0}:${runChange.path}:${runChange.before}:${runChange.after}`} path={runChange.path} before={runChange.before} after={runChange.after} fontSize={fontSize} />;
               if (change) return <LightweightDiffPreview key={`${change.path}:${change.before}:${change.after}`} path={change.path} before={change.before} after={change.after} fontSize={fontSize} />;
               if (previewFile) return <CodeViewer file={previewFile} fontSize={fontSize} fontFamily={fontFamily} />;
               if (liveFile) return <CodeViewer file={liveFile} fontSize={fontSize} fontFamily={fontFamily} />;

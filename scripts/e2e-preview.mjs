@@ -124,6 +124,56 @@ try {
     await page.locator('.project-name', { hasText: `${name}-改` }).first().waitFor({ timeout: 5_000 });
   });
 
+  await check('completed execution folds into one ruled summary and leaves the final answer visible', async () => {
+    const summaries = page.locator('.execution-summary');
+    assert.equal(await summaries.count(), 1);
+    const summary = summaries.first();
+    assert.equal(await summary.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.getByText('已定位生命周期边界，接下来检查调用方并实施最小修改。').count(), 0);
+    await page.getByText(/建议保留公共 API/).waitFor({ timeout: 5_000 });
+    const rule = await summary.evaluate((element) => getComputedStyle(element).borderBottomWidth);
+    assert.equal(rule, '1px');
+    await summary.click();
+    await page.getByText('已定位生命周期边界，接下来检查调用方并实施最小修改。').waitFor({ timeout: 5_000 });
+    await summary.click();
+    assert.equal(await summary.getAttribute('aria-expanded'), 'false');
+    await page.screenshot({ path: path.join(output, 'preview-execution-fold.png'), fullPage: false });
+  });
+
+  await check('change scope defaults to latest turn and switches to cumulative', async () => {
+    await page.getByRole('button', { name: '切换右侧面板' }).click();
+    await page.getByRole('button', { name: 'src/bridge/BridgeSession.cpp' }).waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByRole('button', { name: 'docs/earlier-turn.md' }).count(), 0);
+    await page.getByRole('button', { name: '会话累计' }).click();
+    await page.getByRole('button', { name: 'docs/earlier-turn.md' }).waitFor({ timeout: 5_000 });
+    await page.getByRole('button', { name: '最新一轮' }).click();
+    assert.equal(await page.getByRole('button', { name: 'docs/earlier-turn.md' }).count(), 0);
+  });
+
+  await check('per-turn change summary remains embedded and expands details', async () => {
+    const card = page.getByRole('button', { name: /2 个文件已更改/ }).first();
+    await card.waitFor({ timeout: 5_000 });
+    assert.equal(await card.evaluate((element) => element.closest('[data-turn-id]')?.getAttribute('data-turn-id')), '1001');
+    assert.equal(await card.getAttribute('aria-expanded'), 'false');
+    await card.click();
+    const turns = page.getByRole('region', { name: '对话轮次' });
+    await turns.getByText('BridgeSession.cpp').first().waitFor({ timeout: 5_000 });
+    await turns.getByText('BridgeSession.test.cpp').first().waitFor({ timeout: 5_000 });
+    await turns.getByRole('button', { name: '审查' }).first().click();
+    await page.locator('[aria-label="Diff src/bridge/BridgeSession.cpp"]').waitFor({ timeout: 5_000 });
+  });
+
+  await check('plan card exposes implement and revise actions in preview', async () => {
+    await page.getByRole('button', { name: /Improve event dispatch/ }).click();
+    const implement = page.getByRole('button', { name: '实施计划' });
+    const revise = page.getByRole('button', { name: '修改计划' });
+    await implement.waitFor({ timeout: 5_000 });
+    await revise.waitFor({ timeout: 5_000 });
+    assert.equal(await implement.isDisabled(), true);
+    assert.equal(await revise.isDisabled(), true);
+    await page.getByText('静态预览：按钮仅供展示，不执行或应用修改。').waitFor({ timeout: 5_000 });
+  });
+
   await check('light theme thought label and readable conversation contrast', async () => {
     const lightPage = await browser.newPage({ viewport: { width: 1480, height: 920 }, reducedMotion: 'reduce' });
     await lightPage.addInitScript(() => {

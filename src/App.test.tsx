@@ -39,8 +39,21 @@ beforeEach(() => {
         const days = Array.from({ length: 364 }, (_, index) => ({ date: `2026-01-${String((index % 28) + 1).padStart(2, '0')}`, shortDate: '01-01', lines: 0, tokens: 0, plans: 0, level: 0 }));
         return { source: 'live', start: days[0].date, end: days.at(-1)!.date, totalLines: 0, approvedPlans: 0, totalTokens: 0, peakTokens: 0, longestRunMs: 0, cost: null, todayLines: 0, days, trend: days.slice(-30), models: [], modelTrend: [] };
       }
-      case 'run_change_summary': return { files: 2, additions: 3, deletions: 1, state: 'applied' };
-      case 'run_changes': return [
+      case 'session_run_change_summaries': {
+        return history
+          .filter((run) => run.sessionId === args!.session_id && run.status !== 'running')
+          .map((run) => ({ runId: run.id, files: 2, additions: 3, deletions: 1, state: 'applied' }));
+      }
+      case 'session_changes': return [
+        { path: 'src/old.ts', added: 4, removed: 1, before: 'older before', after: 'older after', createdAt: 1 },
+        { path: 'src/a.ts', added: 2, removed: 1, before: 'old', after: 'new', createdAt: 1 },
+        { path: 'README.md', added: 1, removed: 0, before: '', after: 'docs', createdAt: 1 },
+      ];
+      case 'preview_revert_run_changes': return { safeFiles: ['src/a.ts'], unsafeFiles: [], ignoredFiles: [] };
+      case 'revert_run_changes': return { reverted: ['src/a.ts'], conflicts: [] };
+      case 'run_changes': return args!.run_id === 10 ? [
+        { path: 'src/old.ts', added: 4, removed: 1, before: 'older before', after: 'older after', createdAt: 1 },
+      ] : [
         { path: 'src/a.ts', added: 2, removed: 1, before: 'old', after: 'new', createdAt: 1 },
         { path: 'README.md', added: 1, removed: 0, before: '', after: 'docs', createdAt: 1 },
       ];
@@ -76,7 +89,7 @@ beforeEach(() => {
         const plan = plans.find((item) => item.id === args!.planId && item.sessionId === args!.sessionId)!;
         if (plan.status !== 'pending') throw new Error('Plan already decided');
         plan.status = args!.decision === 'approve' ? 'approved' : 'rejected';
-        snapshot = { ...snapshot, sequence: snapshot.sequence + 1 };
+        snapshot = { ...snapshot, mode: args!.decision === 'approve' ? 'code' : snapshot.mode, sequence: snapshot.sequence + 1 };
         receive({ payload: { type: 'plan_updated', plan: structuredClone(plan), sequence: snapshot.sequence } });
         return structuredClone(plan);
       }
@@ -145,6 +158,10 @@ describe('desktop IPC interface', () => {
     expect(screen.getByLabelText('由 Rust 强制执行')).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '停止生成' }));
     await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('abort_chat', { runId: 7 }));
+    const stopped = { ...history.find((run) => run.id === 7)!, status: 'cancelled' as const };
+    history = history.map((run) => run.id === 7 ? stopped : run);
+    snapshot = { ...snapshot, activeRun: null, lastRun: stopped, sequence: 5 };
+    act(() => receive({ payload: { type: 'status', run: stopped, sequence: 5 } }));
     expect(document.querySelector('.agent-status-pill')).toBeNull();
     expect(screen.queryByRole('button', { name: '停止生成' })).not.toBeInTheDocument();
     expect(await screen.findByRole('button', { name: /2 个文件已更改/ })).toBeInTheDocument();
@@ -164,6 +181,79 @@ describe('desktop IPC interface', () => {
     expect(mocks.invoke).toHaveBeenCalledWith('run_changes', { run_id: 11 });
   });
 
+
+  it('keeps per-turn change cards visible when a new run starts', async () => {
+    const first: RunView = { id: 10, sessionId: 1, prompt: 'first', mode: 'code', status: 'completed', output: 'first done', error: null };
+    const second: RunView = { id: 11, sessionId: 1, prompt: 'second', mode: 'code', status: 'completed', output: 'second done', error: null };
+    history = [first, second];
+    render(<App />);
+    await ready();
+    expect((await screen.findAllByRole('button', { name: /2 个文件已更改/ })).length).toBe(2);
+
+    const running: RunView = { id: 12, sessionId: 1, prompt: 'third', mode: 'code', status: 'running', output: '', error: null };
+    history = [...history, running];
+    act(() => receive({ payload: { type: 'status', run: running, sequence: 2 } }));
+    expect(document.querySelector('[data-turn-id="12"]')).not.toBeNull();
+    expect(screen.getAllByRole('button', { name: /2 个文件已更改/ })).toHaveLength(2);
+  });
+
+
+  it('binds each revert action to the owning run', async () => {
+    const first: RunView = { id: 10, sessionId: 1, prompt: 'first', mode: 'code', status: 'completed', output: 'first done', error: null };
+    const second: RunView = { id: 11, sessionId: 1, prompt: 'second', mode: 'code', status: 'completed', output: 'second done', error: null };
+    history = [first, second];
+    render(<App />);
+    await ready();
+    await screen.findAllByRole('button', { name: /2 个文件已更改/ });
+    fireEvent.click(screen.getAllByRole('button', { name: '撤销' })[1]);
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('preview_revert_run_changes', { run_id: 11 }));
+  });
+
+  it('shows only the latest turn by default and switches to session-cumulative changes explicitly', async () => {
+    const first: RunView = { id: 10, sessionId: 1, prompt: 'first', mode: 'code', status: 'completed', output: 'first done', error: null };
+    const second: RunView = { id: 11, sessionId: 1, prompt: 'second', mode: 'code', status: 'completed', output: 'second done', error: null };
+    history = [first, second];
+    render(<App />);
+    await ready();
+    fireEvent.click(screen.getByRole('button', { name: '切换右侧面板' }));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('run_changes', { run_id: 11 }));
+    expect(await screen.findByRole('button', { name: 'src/a.ts' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'src/old.ts' })).not.toBeInTheDocument();
+    expect(screen.getByText('第 2 轮 · 已结束')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '会话累计' }));
+    expect(await screen.findByRole('button', { name: 'src/old.ts' })).toBeInTheDocument();
+    expect(screen.getByText('会话累计 · 净差异')).toBeInTheDocument();
+    expect(localStorage.getItem('maestro.ui.changeScope')).toBe('session');
+  });
+
+  it('does not fall back to old changes when a fresh run starts', async () => {
+    const first: RunView = { id: 10, sessionId: 1, prompt: 'first', mode: 'code', status: 'completed', output: 'first done', error: null };
+    const second: RunView = { id: 11, sessionId: 1, prompt: 'second', mode: 'code', status: 'completed', output: 'second done', error: null };
+    history = [first, second];
+    render(<App />);
+    await ready();
+    fireEvent.click(screen.getByRole('button', { name: '切换右侧面板' }));
+    expect(await screen.findByRole('button', { name: 'src/a.ts' })).toBeInTheDocument();
+    const running: RunView = { id: 12, sessionId: 1, prompt: 'third', mode: 'code', status: 'running', output: '', error: null };
+    history = [...history, running];
+    act(() => receive({ payload: { type: 'status', run: running, sequence: 2 } }));
+    expect(await screen.findByText(/最新一轮暂无文件变更/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'src/a.ts' })).not.toBeInTheDocument();
+    expect(screen.getByText('第 3 轮 · 运行中')).toBeInTheDocument();
+  });
+
+  it('reviews a historical turn snapshot independently of the current change scope', async () => {
+    const first: RunView = { id: 10, sessionId: 1, prompt: 'first', mode: 'code', status: 'completed', output: 'first done', error: null };
+    const second: RunView = { id: 11, sessionId: 1, prompt: 'second', mode: 'code', status: 'completed', output: 'second done', error: null };
+    history = [first, second];
+    render(<App />);
+    await ready();
+    const cards = await screen.findAllByRole('button', { name: /个文件已更改/ });
+    fireEvent.click(cards[0]);
+    fireEvent.click((await screen.findAllByRole('button', { name: '审查' }))[0]);
+    expect(await screen.findByLabelText('Diff src/old.ts')).toHaveTextContent('older after');
+  });
 
   it('queues a new prompt while the previous run is stopping and starts it after terminal status', async () => {
     render(<App />);
@@ -242,7 +332,7 @@ describe('desktop IPC interface', () => {
     expect(screen.getByRole('button', { name: /新会话.*0 轮对话/ })).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('approves a specific plan, preserves Plan Mode, and never invokes execution', async () => {
+  it('implements a pending plan by approving it, entering Code mode, and starting a visible run', async () => {
     const run: RunView = { id: 3, sessionId: 1, prompt: 'request', mode: 'plan', status: 'completed', output: 'answer', error: null };
     history = [run];
     plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: {
@@ -252,33 +342,46 @@ describe('desktop IPC interface', () => {
     render(<App />);
     await ready();
     fireEvent.click(screen.getByRole('button', { name: '切换右侧面板' }));
-    const approve = await screen.findByRole('button', { name: '批准计划' });
     expect(screen.getByLabelText('Diff docs/plan.md')).toHaveTextContent('new line');
-    expect(screen.getByLabelText('Diff docs/plan.md')).toHaveTextContent('old line');
-    fireEvent.click(approve);
+    fireEvent.click(await screen.findByRole('button', { name: '实施计划' }));
     await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('decide_plan', { sessionId: 1, planId: 9, decision: 'approve' }));
-    await screen.findByText('计划已批准，尚未执行任何修改。');
-    expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('计划');
-    expect(mocks.invoke).not.toHaveBeenCalledWith('set_mode', { mode: 'execute' });
-    expect(screen.queryByRole('button', { name: '批准计划' })).not.toBeInTheDocument();
+    await waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === 'stream_chat')).toBe(true));
+    const stream = mocks.invoke.mock.calls.find(([command]) => command === 'stream_chat')!;
+    const messages = (stream[1] as { messages: ChatMessage[] }).messages;
+    expect(messages.at(-1)!.content).toContain('请实施以下已经批准的计划');
+    expect(messages.at(-1)!.content).toContain('# 实现计划');
+    expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('代码');
+    expect(screen.queryByRole('button', { name: '实施计划' })).not.toBeInTheDocument();
   });
 
-  it('rejects a plan and disables decision controls before its run completes', async () => {
+  it('keeps revision in Plan mode and starts a replacement-plan run from user feedback', async () => {
     const run: RunView = { id: 3, sessionId: 1, prompt: 'request', mode: 'plan', status: 'running', output: 'partial', error: null };
     history = [run];
-    snapshot = { ...snapshot, activeRun: run };
+    snapshot = { ...snapshot, mode: 'code', activeRun: run };
     plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: { title: '实现计划', summary: 'proposal', steps: ['review'], diffs: [] } }];
     render(<App />);
     await ready();
-    expect(await screen.findByRole('button', { name: '批准计划' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: '切换右侧面板' }));
+    expect(await screen.findByRole('button', { name: '实施计划' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '修改计划' })).toBeDisabled();
     history = [{ ...run, status: 'completed' }];
-    snapshot = { ...snapshot, activeRun: null, lastRun: history[0], sequence: 2 };
+    snapshot = { ...snapshot, mode: 'code', activeRun: null, lastRun: history[0], sequence: 2 };
     act(() => receive({ payload: { type: 'status', run: history[0], sequence: 2 } }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '拒绝计划' })).toBeEnabled());
-    fireEvent.click(screen.getByRole('button', { name: '拒绝计划' }));
-    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('decide_plan', { sessionId: 1, planId: 9, decision: 'reject' }));
-    await waitFor(() => expect(screen.getByLabelText('计划审批 9')).toHaveTextContent('已拒绝'));
+    await waitFor(() => expect(screen.getByRole('button', { name: '修改计划' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: '修改计划' }));
+    fireEvent.change(screen.getByLabelText('告诉 Agent 需要怎样修改计划'), { target: { value: '先补测试再实施' } });
+    fireEvent.click(screen.getByRole('button', { name: '提交修改' }));
+    await waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === 'stream_chat')).toBe(true));
+    const stream = mocks.invoke.mock.calls.find(([command]) => command === 'stream_chat')!;
+    const messages = (stream[1] as { messages: ChatMessage[] }).messages;
+    expect(messages.at(-1)!.content).toContain('请根据用户反馈修订以下实施计划');
+    expect(messages.at(-1)!.content).toContain('先补测试再实施');
+    expect(mocks.invoke).not.toHaveBeenCalledWith('decide_plan', { sessionId: 1, planId: 9, decision: 'reject' });
+    expect(mocks.invoke).toHaveBeenCalledWith('set_mode', { mode: 'plan' });
+    const setModeOrder = mocks.invoke.mock.calls.findIndex(([command]) => command === 'set_mode');
+    const streamOrder = mocks.invoke.mock.calls.findIndex(([command]) => command === 'stream_chat');
+    expect(setModeOrder).toBeGreaterThanOrEqual(0);
+    expect(streamOrder).toBeGreaterThan(setModeOrder);
+    expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('计划');
   });
 
   it('ignores an old session reply after switching sessions', async () => {
@@ -549,8 +652,8 @@ describe('desktop IPC interface', () => {
         { id: '2', description: '重构核心文件', status: 'completed' },
       ],
     } }));
-    expect(await screen.findByRole('button', { name: /任务 2\/2/ })).toBeInTheDocument();
-    expect((await screen.findAllByText('全部完成')).length).toBeGreaterThan(0);
+    await waitFor(() => expect(document.querySelector('.task-plan-panel')).toBeNull());
+    expect(screen.queryByText('全部完成')).not.toBeInTheDocument();
   });
 
   it('switches right-panel views with tabs and shows Tasks only when a plan exists', async () => {

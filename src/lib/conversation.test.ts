@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { appendReasoning, appendTool, applyToolEventIndexed, closeReasoning, initialSnapshot, kernelReducer, relativeTime } from './conversation';
+import { appendContent, appendReasoning, appendSteering, appendTool, applyToolEventIndexed, closeReasoning, initialSnapshot, kernelReducer, relativeTime } from './conversation';
 
 it('formats relative time for the turn preview card', () => {
   const now = 1_700_000_000_000;
@@ -30,6 +30,23 @@ it('splits reasoning bursts around tool calls and seals each one', () => {
   expect(sealed?.[2]).toEqual({ kind: 'reasoning', segment: { text: 'c', startedAt: 300, endedAt: 450 } });
   expect(closeReasoning(sealed, 500)).toBe(sealed);
   expect(appendTool(sealed, 0, 600)).toEqual(sealed);
+});
+
+it('seals the active reasoning burst atomically before answer content', () => {
+  const items = appendContent(appendReasoning(undefined, 'think', 100), 'answer', 250);
+  expect(items).toEqual([
+    { kind: 'reasoning', segment: { text: 'think', startedAt: 100, endedAt: 250 } },
+    { kind: 'content', text: 'answer' },
+  ]);
+});
+
+it('seals the active reasoning burst before steering splits the work segment', () => {
+  const items = appendSteering(appendReasoning(undefined, 'think', 100), '继续', 200);
+  expect(items).toEqual([
+    { kind: 'reasoning', segment: { text: 'think', startedAt: 100, endedAt: 200 } },
+    { kind: 'steering', text: '继续' },
+  ]);
+  expect(appendReasoning(items, 'next', 300).at(-1)).toEqual({ kind: 'reasoning', segment: { text: 'next', startedAt: 300 } });
 });
 
 it('returns the touched tool row index so the timeline keeps event order', () => {
@@ -99,39 +116,72 @@ describe('pickSummaryRun', () => {
   });
 });
 
-describe('reviewFiles write_result counts', () => {
+describe('reviewFiles scoped change states', () => {
   const detail = (added: number, removed: number, after = 'x', netAdded?: number, netRemoved?: number, path = 'a.py') =>
     JSON.stringify({ kind: 'write_result', path, before: '', after, added, removed, net_added: netAdded, net_removed: netRemoved });
   const call = (runId: number, detailStr: string) => ({
     runId, tool: 'write_file', detail: detailStr, allowed: true, pending: false, awaitingApproval: false,
   }) as never;
 
-  it('carries kernel added/removed and swaps in net counts when merging a second write', async () => {
-    const { reviewFiles } = await import('./conversation');
-    const files = reviewFiles({ liveTools: { 1: [call(1, detail(346, 0, 'x', 346, 0))] }, pending: null, plans: [], runId: 1 });
-    expect(files[0].added).toBe(346);
-    expect(files[0].netAdded).toBe(346);
-
-    const merged = reviewFiles({
-      liveTools: { 1: [call(1, detail(346, 0, 'x', 346, 0)), call(1, detail(5, 1, 'y', 340, 6))] },
-      pending: null, plans: [], runId: 1,
-    });
-    expect(merged).toHaveLength(1);
-    expect(merged[0].after).toBe('y');
-    expect(merged[0].added).toBeUndefined();
-    expect(merged[0].netAdded).toBe(340);
-    expect(merged[0].netRemoved).toBe(6);
-  });
-
-  it('scopes applied rows to the summary run so earlier runs never leak', async () => {
+  it('overlays live writes only for runs in the selected session', async () => {
     const { reviewFiles } = await import('./conversation');
     const liveTools = {
       1: [call(1, detail(54, 0, 'v1', 54, 0, 'verify.py'))],
       2: [call(2, detail(14, 4, 'v2', 14, 4, 'rig.py'))],
     };
-    const files = reviewFiles({ liveTools, pending: null, plans: [], runId: 2 });
+    const files = reviewFiles({ liveTools, pending: null, plans: [], liveOverlayRunIds: [2] });
     expect(files.map((file) => file.path)).toEqual(['rig.py']);
-    // No runId → no applied rows at all (pending/proposal still work).
-    expect(reviewFiles({ liveTools, pending: null, plans: [] })).toEqual([]);
+    expect(files[0].netAdded).toBe(14);
+  });
+
+  it('uses session database rows as applied facts after reload', async () => {
+    const { reviewFiles } = await import('./conversation');
+    const files = reviewFiles({
+      liveTools: {}, pending: null, plans: [], liveOverlayRunIds: [],
+      appliedChanges: [{ path: 'src/a.ts', before: 'old', after: 'new', added: 3, removed: 1 }],
+    });
+    expect(files).toEqual([expect.objectContaining({ path: 'src/a.ts', status: 'applied', before: 'old', after: 'new', netAdded: 3 })]);
+  });
+
+  it('never downgrades an applied path back to a proposal in a later turn', async () => {
+    const { reviewFiles } = await import('./conversation');
+    const files = reviewFiles({
+      liveTools: {}, pending: null, liveOverlayRunIds: [],
+      appliedChanges: [{ path: 'src/a.ts', before: 'old', after: 'new', added: 2, removed: 1 }],
+      plans: [{ id: 9, status: 'approved', draft: { diffs: [{ path: 'src/a.ts', before: 'old', after: 'planned' }] } }],
+    });
+    expect(files).toHaveLength(1);
+    expect(files[0]).toMatchObject({ path: 'src/a.ts', status: 'applied', after: 'new' });
+  });
+
+  it('keeps only the newest valid plan as proposal source and excludes invalidated plans', async () => {
+    const { reviewFiles } = await import('./conversation');
+    const files = reviewFiles({
+      liveTools: {}, pending: null, liveOverlayRunIds: [], appliedChanges: [],
+      plans: [
+        { id: 8, status: 'invalidated', draft: { diffs: [{ path: 'old.ts', before: '', after: 'old' }] } },
+        { id: 9, status: 'approved', draft: { diffs: [{ path: 'new.ts', before: '', after: 'new' }] } },
+      ],
+    });
+    expect(files).toEqual([expect.objectContaining({ path: 'new.ts', status: 'proposal' })]);
+  });
+
+  it('lets a pending approval override the same applied path', async () => {
+    const { reviewFiles } = await import('./conversation');
+    const files = reviewFiles({
+      liveTools: {}, liveOverlayRunIds: [], appliedChanges: [{ path: 'a.ts', before: 'old', after: 'applied' }],
+      plans: [],
+      pending: { runId: 3, tool: 'write_file', count: 1, preview: { kind: 'write', path: 'a.ts', old: 'applied', new: 'pending', exists: true } },
+    });
+    expect(files).toEqual([expect.objectContaining({ path: 'a.ts', status: 'pending', after: 'pending' })]);
+  });
+
+  it('filters live rows from a reverted run', async () => {
+    const { reviewFiles } = await import('./conversation');
+    const files = reviewFiles({
+      liveTools: { 1: [call(1, detail(2, 0, 'v1', 2, 0, 'a.ts'))] },
+      pending: null, plans: [], liveOverlayRunIds: [1], revertedRunIds: [1], appliedChanges: [],
+    });
+    expect(files).toEqual([]);
   });
 });

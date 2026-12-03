@@ -10,13 +10,13 @@ import TaskPlanPanel from './TaskPlanPanel';
 import { preloadViewer } from '../viewer/loader';
 import PlanCard from './PlanCard';
 import ToolCallBlocks from './ToolCallBlocks';
-import type { ActiveFile, ListTab } from './RightPanel';
+import type { ActiveFile, ChangeScope, ListTab } from './RightPanel';
 import { Choice, IconButton } from './ui';
 import WorkbenchLayout from './WorkbenchLayout';
 import ProjectSessions from './ProjectSessions';
 import { createEmptyDashboard, createMockDashboard, type DashboardData } from './activityMock';
 import { activitySnapshotApi } from '../api/activity';
-import { previewRevertRunChangesApi, revertRunChangesApi, runChangeSummaryApi, runChangesApi, type RevertPreview, type RunChangeSummary, type RunFileChange } from '../api/changes';
+import { previewRevertRunChangesApi, revertRunChangesApi, runChangesApi, sessionChangesApi, sessionRunChangeSummariesApi, type RevertPreview, type RunChangeSummary, type RunFileChange } from '../api/changes';
 import ChangeSummaryCard from './ChangeSummaryCard';
 import RevertChangesDialog from './RevertChangesDialog';
 import { lineDiff } from '../lib/lineDiff';
@@ -47,9 +47,10 @@ import CommandCenter, { type PaletteCommand } from './CommandCenter';
 import { OPEN_WORKSPACE_FILE_EVENT } from './MarkdownMessage';
 import { flattenFileTree } from '../commandCenter';
 import { readPinnedSessions, savePinnedSessions } from '../sessionGroups';
-import { mockExplorerFiles } from './workbenchMock';
+import { mockExplorerFiles, mockSessionChanges, mockTurnChangeSummaries, mockTurnChanges } from './workbenchMock';
 import { pickDirectory } from '../api/dialog';
-import { agentStatus, pendingApproval, pickSummaryRun, reviewFiles, type TimelineItem } from '../lib/conversation';
+import { agentStatus, pendingApproval, reviewFiles, type TimelineItem } from '../lib/conversation';
+import { buildPlanImplementationPrompt, buildPlanRevisionPrompt } from '../lib/planActions';
 import { useAppearance } from '../useAppearance';
 import LocalAttachments, { type LocalAttachment } from './LocalAttachments';
 import SessionStats from './SessionStats';
@@ -119,24 +120,6 @@ export interface WorkbenchController {
   dismissTrustPrompt?: () => void;
 }
 
-function fallbackChanges(files: { path: string; before: string; after: string; added?: number; removed?: number; netAdded?: number; netRemoved?: number }[]): RunFileChange[] {
-  return files.map((file) => {
-    // 多次写入的合并行只有净差可信；单次写入净差与逐次计数一致，统一优先净差。
-    const counts = file.netAdded != null && file.netRemoved != null
-      ? { added: file.netAdded, removed: file.netRemoved }
-      : (file.added != null && file.removed != null ? { added: file.added, removed: file.removed } : null);
-    const lines = counts == null ? lineDiff(file.before, file.after) : null;
-    return {
-      path: file.path,
-      added: counts?.added ?? lines!.filter((line) => line.kind === 'added').length,
-      removed: counts?.removed ?? lines!.filter((line) => line.kind === 'removed').length,
-      before: file.before,
-      after: file.after,
-      createdAt: 0,
-    };
-  });
-}
-
 function mergeRunChanges(changes: RunFileChange[]): RunFileChange[] {
   const order: string[] = [];
   const merged = new Map<string, RunFileChange>();
@@ -155,15 +138,6 @@ function mergeRunChanges(changes: RunFileChange[]): RunFileChange[] {
     }
   }
   return order.map((path) => merged.get(path)!);
-}
-
-function summarizeChanges(changes: RunFileChange[]): RunChangeSummary {
-  return {
-    files: changes.length,
-    additions: changes.reduce((total, change) => total + change.added, 0),
-    deletions: changes.reduce((total, change) => total + change.removed, 0),
-    state: 'applied',
-  };
 }
 
 export default function Workbench({ controller: c, source = 'live', projects: suppliedProjects, onCreateProjectSession, sessionActions, extensions: suppliedExtensions }: {
@@ -269,17 +243,26 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const [toastError, setToastError] = useState<string | null>(null);
   const dismissToast = useCallback(() => setToastError(null), []);
   const [activeFile, setActiveFile] = useState<ActiveFile | null>(() => restoredPanel?.activeFile ?? null);
-  const [runSummary, setRunSummary] = useState<RunChangeSummary | null>(null);
-  const [runChanges, setRunChanges] = useState<RunFileChange[]>([]);
-  const [runChangesLoaded, setRunChangesLoaded] = useState(false);
-  const [runChangesLoading, setRunChangesLoading] = useState(false);
-  const [runChangesError, setRunChangesError] = useState<string | null>(null);
+  const [turnSummaries, setTurnSummaries] = useState<Record<number, RunChangeSummary>>(() => preview ? mockTurnChangeSummaries : {});
+  const [turnChanges, setTurnChanges] = useState<Record<number, RunFileChange[]>>(() => preview ? mockTurnChanges : {});
+  const [turnChangesLoading, setTurnChangesLoading] = useState<Record<number, boolean>>({});
+  const [turnChangesError, setTurnChangesError] = useState<Record<number, string | null>>({});
+  const [sessionChanges, setSessionChanges] = useState<RunFileChange[]>(() => preview ? mockSessionChanges : []);
+  const [changeScope, setChangeScopeState] = useState<ChangeScope>(() => {
+    try { return localStorage.getItem('maestro.ui.changeScope') === 'session' ? 'session' : 'latest'; } catch { return 'latest'; }
+  });
+  const setChangeScope = useCallback((scope: ChangeScope) => {
+    setChangeScopeState(scope);
+    try { localStorage.setItem('maestro.ui.changeScope', scope); } catch { /* quota */ }
+  }, []);
+  const [revertRunId, setRevertRunId] = useState<number | null>(null);
   const [revertOpen, setRevertOpen] = useState(false);
   const [revertPreview, setRevertPreview] = useState<RevertPreview | null>(null);
   const [revertLoading, setRevertLoading] = useState(false);
   const [reverting, setReverting] = useState(false);
   const [revertError, setRevertError] = useState<string | null>(null);
   const autoFollowChanges = useRef(true);
+  const changeLedgerRevision = useRef(0);
   const togglePin = useCallback((sessionId: number, pinned: boolean) => {
     setPinnedIds((current) => {
       const next = pinned ? [...current, sessionId] : current.filter((id) => id !== sessionId);
@@ -305,26 +288,35 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const stoppingActiveRun = c.stoppingRunId != null;
   const planRunning = !stoppingActiveRun && (c.planRunning ?? (c.state.activeRun?.status === 'running' && c.state.activeRun.sessionId === c.selectedSessionId));
   const approval = useMemo(() => pendingApproval(c.liveTools), [c.liveTools]);
-  // 与变更卡同一把尺子：applied 行只取 summaryRun 这一轮的事件，
-  // 否则 liveTools 里上一轮 run 的写入会一直残留在面板上。
-  const summaryRun = pickSummaryRun({ activeRun: c.state.activeRun, lastRun: c.state.lastRun, runs: c.runs, sessionId: c.selectedSessionId });
-  const summaryRunId = summaryRun?.id ?? null;
-  const reviewFileList = useMemo(() => reviewFiles({ liveTools: c.liveTools, pending: approval, plans, runId: summaryRunId }), [c.liveTools, approval, plans, summaryRunId]);
-
-  // applied 行以 DB 合并记录为准（完整 before/after + 净差），liveTools 只补
-  // pending/proposal 与 DB 未覆盖行；subagent 写入不走 liveTools，由 DB 兜底。
-  const panelReviewFiles = useMemo(() => {
-    const byPath = new Map(runChanges.map((row) => [row.path, row]));
-    const files = reviewFileList.map((file) => {
-      const row = file.status === 'applied' ? byPath.get(file.path) : undefined;
-      return row ? { ...file, before: row.before, after: row.after, added: row.added, removed: row.removed, netAdded: row.added, netRemoved: row.removed } : file;
-    });
-    const livePaths = new Set(reviewFileList.map((file) => file.path));
-    for (const row of runChanges) {
-      if (!livePaths.has(row.path)) files.push({ path: row.path, before: row.before, after: row.after, status: 'applied' as const, tool: 'write_file', added: row.added, removed: row.removed });
-    }
-    return files;
-  }, [reviewFileList, runChanges]);
+  const sessionRuns = useMemo(() => c.runs.filter((run) => run.sessionId === c.selectedSessionId).sort((a, b) => a.id - b.id), [c.runs, c.selectedSessionId]);
+  const sessionRunIds = useMemo(() => sessionRuns.map((run) => run.id), [sessionRuns]);
+  const focusedRun = useMemo(() => {
+    const active = c.state.activeRun?.status === 'running' && c.state.activeRun.sessionId === c.selectedSessionId ? c.state.activeRun : null;
+    if (active) return active;
+    return sessionRuns.reduce<RunView | null>((latest, run) => {
+      if (run.status === 'running') return latest;
+      return latest == null || run.id > latest.id ? run : latest;
+    }, null);
+  }, [c.state.activeRun, c.selectedSessionId, sessionRuns]);
+  const focusedTurnIndex = focusedRun ? sessionRuns.findIndex((run) => run.id === focusedRun.id) : -1;
+  const revertedRunIds = useMemo(() => Object.entries(turnSummaries).filter(([, summary]) => summary.state === 'reverted').map(([runId]) => Number(runId)), [turnSummaries]);
+  const focusedReverted = focusedRun != null && turnSummaries[focusedRun.id]?.state === 'reverted';
+  const latestAppliedChanges = useMemo(() => focusedRun == null || focusedReverted ? [] : turnChanges[focusedRun.id] ?? [], [focusedRun, focusedReverted, turnChanges]);
+  const appliedChanges = useMemo(() => changeScope === 'latest' ? latestAppliedChanges : sessionChanges, [changeScope, latestAppliedChanges, sessionChanges]);
+  const liveOverlayRunIds = useMemo(() => changeScope === 'latest' ? (focusedRun ? [focusedRun.id] : []) : sessionRunIds, [changeScope, focusedRun, sessionRunIds]);
+  const panelReviewFiles = useMemo(() => reviewFiles({
+    liveTools: c.liveTools,
+    pending: approval,
+    plans,
+    appliedChanges,
+    liveOverlayRunIds,
+    revertedRunIds,
+  }), [c.liveTools, approval, plans, appliedChanges, liveOverlayRunIds, revertedRunIds]);
+  const changeScopeLabel = changeScope === 'session'
+    ? '会话累计 · 净差异'
+    : focusedRun && focusedTurnIndex >= 0
+      ? `第 ${focusedTurnIndex + 1} 轮 · ${focusedRun.status === 'running' ? '运行中' : '已结束'}`
+      : '最新一轮';
   const status = agentStatus({ running: !stoppingActiveRun && (c.state.activeRun?.status === 'running' || (c.runs ?? []).some((run) => run.status === 'running')), liveCalls: c.selectedSessionId != null ? c.liveTools?.[c.selectedSessionId] : undefined, reasoning: Object.values(c.liveTimeline ?? {}).some((items) => items.some((item) => item.kind === 'reasoning' && item.segment.endedAt === undefined)) ? 'x' : '', hasApproval: Boolean(approval) });
   // 架构规则红色拦截反馈：仅展示与当前会话当前运行相关的最近一次 Trace。
   const architectureWarning = useMemo(() => {
@@ -379,77 +371,73 @@ export default function Workbench({ controller: c, source = 'live', projects: su
       .catch((reason) => { if (!cancelled) setActivityError(reason instanceof Error ? reason.message : String(reason)); });
     return () => { cancelled = true; };
   }, [preview, navigation, activityScope]);
-  const panelReviewFilesRef = useRef(panelReviewFiles);
-  useEffect(() => { panelReviewFilesRef.current = panelReviewFiles; }, [panelReviewFiles]);
-  const summaryRunRef = useRef<number | null>(null);
-  useEffect(() => {
-    if (summaryRunRef.current === summaryRunId) return;
-    summaryRunRef.current = summaryRunId;
-    setRunSummary(null); setRunChanges([]); setRunChangesLoaded(false); setRunChangesError(null);
-  }, [summaryRunId, c.selectedSessionId]);
+
+  const refreshChangeLedger = useCallback(async (sessionId: number, revision: number) => {
+    const [summaries, rows] = await Promise.all([
+      sessionRunChangeSummariesApi(sessionId),
+      sessionChangesApi(sessionId),
+    ]);
+    if (revision !== changeLedgerRevision.current) return;
+    setTurnSummaries(Object.fromEntries(summaries.map((entry) => [entry.runId, { files: entry.files, additions: entry.additions, deletions: entry.deletions, state: entry.state }])));
+    setSessionChanges(rows);
+    // 终态刷新是权威事实：清理明细缓存，展开时按 run 重新取，撤销后不会留旧 diff。
+    setTurnChanges({});
+    setTurnChangesError({});
+  }, []);
+
+  const terminalLedgerKey = `${c.state.lastRun?.id ?? 0}:${c.state.lastRun?.status ?? ''}`;
   useEffect(() => {
     if (preview) return;
-    if (!summaryRun || summaryRun.sessionId !== c.selectedSessionId) return;
+    const revision = ++changeLedgerRevision.current;
+    if (c.selectedSessionId == null) { setTurnSummaries({}); setSessionChanges([]); setTurnChanges({}); return; }
     let cancelled = false;
-    const terminal = summaryRun.status !== 'running';
-    if (!terminal) return;
-    const fallback = () => {
-      if (cancelled || !terminal) return;
-      const rows = fallbackChanges(panelReviewFilesRef.current);
-      if (rows.length) {
-        setRunSummary(summarizeChanges(rows));
-        setRunChanges(rows);
-        setRunChangesLoaded(true);
-        setRunChangesError('后端未返回变更记录，显示当前会话内存中的文件列表；撤销不可用。');
-      }
-    };
-    void runChangeSummaryApi(summaryRun.id)
-      .then((summary) => {
-        if (cancelled) return;
-        if (summary.files > 0) {
-          setRunSummary(summary);
-          // 面板 applied 行以 DB 为准：终态即预取明细，不再等卡片展开。
-          void runChangesApi(summaryRun.id)
-            .then((rows) => { if (!cancelled) { setRunChanges(mergeRunChanges(rows)); setRunChangesLoaded(true); } })
-            .catch(() => { setRunChangesLoaded(false); });
-        } else if (terminal) fallback();
-      })
-      .catch(() => { if (terminal) fallback(); });
+    const sessionId = c.selectedSessionId;
+    void refreshChangeLedger(sessionId, revision).catch(() => {
+      if (!cancelled) setToastError('读取会话变更记录失败');
+    });
     return () => { cancelled = true; };
-  }, [preview, summaryRun?.id, summaryRun?.status, summaryRun?.sessionId, c.selectedSessionId, c.lastChangedPath, c.workspaceTick ?? 0]);
+  }, [preview, c.selectedSessionId, terminalLedgerKey, refreshChangeLedger]);
 
-  const loadRunChanges = () => {
-    if (!summaryRun || runChangesLoaded || runChangesLoading) return;
-    setRunChangesLoading(true); setRunChangesError(null);
-    void runChangesApi(summaryRun.id)
-      .then((rows) => { setRunChanges(mergeRunChanges(rows)); setRunChangesLoaded(true); })
-      .catch(() => {
-        const rows = fallbackChanges(panelReviewFilesRef.current);
-        setRunChanges(rows); setRunChangesLoaded(true);
-        setRunChangesError('读取变更明细失败，显示当前会话内存中的文件列表；撤销不可用。');
-      })
-      .finally(() => setRunChangesLoading(false));
-  };
+  const loadRunChanges = useCallback((runId: number) => {
+    if (turnChanges[runId] || turnChangesLoading[runId]) return;
+    setTurnChangesLoading((current) => ({ ...current, [runId]: true }));
+    setTurnChangesError((current) => ({ ...current, [runId]: null }));
+    void runChangesApi(runId)
+      .then((rows) => setTurnChanges((current) => ({ ...current, [runId]: mergeRunChanges(rows) })))
+      .catch(() => setTurnChangesError((current) => ({ ...current, [runId]: '读取变更明细失败' })))
+      .finally(() => setTurnChangesLoading((current) => ({ ...current, [runId]: false })));
+  }, [turnChanges, turnChangesLoading]);
 
-  const previewRevert = () => {
-    if (!summaryRun) return;
+  useEffect(() => {
+    if (preview || changeScope !== 'latest' || !focusedRun || focusedRun.status === 'running') return;
+    loadRunChanges(focusedRun.id);
+  }, [preview, changeScope, focusedRun?.id, focusedRun?.status, loadRunChanges]);
+  const activeRunChangeId = activeFile?.kind === 'run-change' ? activeFile.runId : null;
+  useEffect(() => {
+    if (!preview && activeRunChangeId != null) loadRunChanges(activeRunChangeId);
+  }, [preview, activeRunChangeId, loadRunChanges]);
+
+
+  const previewRevert = useCallback((runId: number) => {
+    setRevertRunId(runId);
     setRevertOpen(true); setRevertLoading(true); setRevertError(null); setRevertPreview(null);
-    void previewRevertRunChangesApi(summaryRun.id)
+    void previewRevertRunChangesApi(runId)
       .then(setRevertPreview)
       .catch((reason) => setRevertError(reason instanceof Error ? reason.message : String(reason)))
       .finally(() => setRevertLoading(false));
-  };
+  }, []);
 
   const applyRevert = () => {
-    if (!summaryRun || c.selectedSessionId == null) return;
+    if (revertRunId == null || c.selectedSessionId == null) return;
+    const runId = revertRunId;
+    const sessionId = c.selectedSessionId;
     setReverting(true); setRevertError(null);
-    void revertRunChangesApi(summaryRun.id, c.selectedSessionId)
+    void revertRunChangesApi(runId, sessionId)
       .then((result) => {
-        setRunSummary((current) => current ? { ...current, state: 'reverted' } : current);
-        setRunChangesLoaded(false);
         if (result.conflicts.length) setToastError(`以下文件未撤销：${result.conflicts.join('、')}`);
-        setRevertOpen(false); setRevertPreview(null);
+        setRevertOpen(false); setRevertPreview(null); setRevertRunId(null);
         void useWorkspaceStore.getState().refresh();
+        void refreshChangeLedger(sessionId, ++changeLedgerRevision.current).catch(() => {});
       })
       .catch((reason) => setRevertError(reason instanceof Error ? reason.message : String(reason)))
       .finally(() => setReverting(false));
@@ -544,10 +532,18 @@ export default function Workbench({ controller: c, source = 'live', projects: su
     if (!preview && c.state.ready && c.refreshTrustStatus) void c.refreshTrustStatus().catch(() => {});
   }, [preview, c.state.ready, currentProject.id]);
   useEffect(() => { autoFollowChanges.current = true; }, [c.state.activeRun?.id]);
+  const changeViewKey = `${c.selectedSessionId ?? 0}:${changeScope}:${focusedRun?.id ?? 0}`;
+  const previousChangeViewKey = useRef(changeViewKey);
+  useEffect(() => {
+    if (previousChangeViewKey.current === changeViewKey) return;
+    previousChangeViewKey.current = changeViewKey;
+    setActiveFile((current) => current?.kind === 'change' ? null : current);
+  }, [changeViewKey]);
   useEffect(() => {
     if (!reviewOpen || listTab !== 'changes' || !autoFollowChanges.current || !lastChangedPath) return;
+    if (!panelReviewFiles.some((file) => file.path === lastChangedPath)) return;
     setActiveFile({ kind: 'change', path: lastChangedPath });
-  }, [lastChangedPath, reviewOpen, listTab]);
+  }, [lastChangedPath, reviewOpen, listTab, panelReviewFiles]);
   useEffect(() => {
     // Warm the viewer chunk as soon as the first frame settles so the first
     // file click does not pay the import. requestIdleCallback keeps it off the
@@ -665,9 +661,23 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
   const scrollApi = useRef(scroll);
   scrollApi.current = scroll;
   const compactions = useMemo(() => c.compactions ?? [], [c.compactions]);
-  const handleDecidePlan = useCallback((plan: Parameters<NonNullable<typeof c.decidePlan>>[0], decision: Parameters<NonNullable<typeof c.decidePlan>>[1]) => {
-    void c.decidePlan?.(plan, decision);
-  }, [c.decidePlan]);
+  const implementPlan = useCallback((plan: Plan) => {
+    if (preview) return;
+    void (async () => {
+      const decided = await c.decidePlan?.(plan, 'approve');
+      // decidePlan 的失败已写入全局错误条；只有审批真正落库后才允许自动开工。
+      if (!decided) return;
+      await c.start(buildPlanImplementationPrompt(plan));
+    })();
+  }, [c.decidePlan, c.start, preview]);
+  const revisePlan = useCallback((plan: Plan, feedback: string) => {
+    if (preview) return;
+    void (async () => {
+      // 修订必须是只读规划运行；用户可能在计划生成后手动切走过模式。
+      if (c.state.mode !== 'plan') await c.setMode?.('plan');
+      await c.start(buildPlanRevisionPrompt(plan, feedback));
+    })();
+  }, [c.start, c.setMode, c.state.mode, preview]);
   const handleEditPrompt = useCallback((text: string) => { composerRef.current?.setText(text); }, []);
   const handleJumpToTurn = useCallback((runId: number) => {
     const root = history.current;
@@ -679,11 +689,20 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
   const handleResolveApproval = useCallback((runId: number, decision: Parameters<NonNullable<typeof c.resolveApproval>>[1], commandScope?: Parameters<NonNullable<typeof c.resolveApproval>>[2], feedback?: string) => {
     void c.resolveApproval?.(runId, decision, commandScope, feedback);
   }, [c.resolveApproval]);
-  const footerNode = useMemo(() => runSummary && runSummary.files > 0 && !running && summaryRun?.sessionId === c.selectedSessionId ? <ChangeSummaryCard summary={runSummary} changes={runChanges}
-    loading={runChangesLoading} error={runChangesError} running={running} onExpand={loadRunChanges}
-    onReview={(path) => { setListTab('changes'); setReviewOpen(true); setActiveFile({ kind: 'change', path }); }}
-    onOpen={openWorkspaceFile}
-    onRevert={previewRevert} /> : null, [runSummary, runChanges, runChangesLoading, runChangesError, running, preview, openWorkspaceFile, summaryRun?.sessionId, c.selectedSessionId]);
+  const renderRunFooter = useCallback((run: RunView) => {
+    const summary = turnSummaries[run.id];
+    if (!summary || summary.files === 0 || run.status === 'running' || run.sessionId !== c.selectedSessionId) return null;
+    return <ChangeSummaryCard summary={summary} changes={turnChanges[run.id] ?? []}
+      loading={turnChangesLoading[run.id] === true} error={turnChangesError[run.id] ?? null} running={running}
+      onExpand={() => { if (!preview) loadRunChanges(run.id); }}
+      onReview={(path) => {
+        if (!preview) loadRunChanges(run.id);
+        setListTab('changes'); setReviewOpen(true);
+        setActiveFile({ kind: 'run-change', path, runId: run.id });
+      }}
+      onOpen={openWorkspaceFile}
+      onRevert={() => { if (!preview) previewRevert(run.id); }} />;
+  }, [turnSummaries, turnChanges, turnChangesLoading, turnChangesError, running, preview, loadRunChanges, openWorkspaceFile, previewRevert, c.selectedSessionId]);
 
   useEffect(() => {
     const open = (event: Event) => {
@@ -854,7 +873,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
               detailTools={c.detail?.tools} detailReasoning={c.detail?.reasoning} detailParts={c.detail?.parts} liveTools={c.liveTools} liveTimeline={c.liveTimeline}
               plans={plans} reasoningDisplay={preferences.reasoningDisplay} theme={theme} preview={preview}
               messageAttachments={messageAttachments} pending={c.pending}
-              onCopyError={setToastError} onReviewPlan={reviewPlan} onDecidePlan={handleDecidePlan}
+              onCopyError={setToastError} onReviewPlan={reviewPlan} onImplementPlan={implementPlan} onRevisePlan={revisePlan}
               onSelectFile={selectReviewFile}
               onOpenFile={openWorkspaceFile}
               onOpenSubagent={openSubagent} subagentById={subagentById}
@@ -862,7 +881,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
               onJumpToTurn={handleJumpToTurn}
               onResolveApproval={preview || !c.resolveApproval ? undefined : handleResolveApproval}
               compactions={compactions}
-              footer={footerNode}
+              runFooter={renderRunFooter}
               onScroll={scroll.onScroll} />
             {!preview && c.trustPrompt && (
               <TrustBanner prompt={c.trustPrompt} pending={c.pending}
@@ -893,7 +912,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
             </div>
           </>}
       </main>
-      } review={reviewOpen ? <RightPanel listTab={listTab} onListTabChange={setListTab} openTabs={openTabs} onAddTab={addTab} onCloseTab={closeTab} activeFile={activeFile} onActiveFile={setActiveFile} reviewFiles={panelReviewFiles} plans={plans} planSteps={planSteps} planRunning={planRunning} explorerView={explorerView} onExplorerViewChange={setExplorerView} scope={`${currentProject.id}:${c.selectedSessionId}`} fontSize={preferences.editorFontSize} fontFamily={preferences.editorFont} preview={preview} subagents={sessionSubagents} activeSubagentId={activeSubagentId} onActiveSubagent={setActiveSubagentId} onCancelSubagent={cancelSubagent} reasoningDisplay={preferences.reasoningDisplay} light={theme === 'light'} onOpenWorkspaceFile={openWorkspaceFile} browserStorageKey={`maestro.browser-url.${currentProject.id}`} /> : null} />
+      } review={reviewOpen ? <RightPanel listTab={listTab} onListTabChange={setListTab} openTabs={openTabs} onAddTab={addTab} onCloseTab={closeTab} activeFile={activeFile} onActiveFile={setActiveFile} reviewFiles={panelReviewFiles} changeScope={changeScope} onChangeScope={setChangeScope} changeScopeLabel={changeScopeLabel} runChangesByRun={turnChanges} plans={plans} planSteps={planSteps} planRunning={planRunning} explorerView={explorerView} onExplorerViewChange={setExplorerView} scope={`${currentProject.id}:${c.selectedSessionId}`} fontSize={preferences.editorFontSize} fontFamily={preferences.editorFont} preview={preview} subagents={sessionSubagents} activeSubagentId={activeSubagentId} onActiveSubagent={setActiveSubagentId} onCancelSubagent={cancelSubagent} reasoningDisplay={preferences.reasoningDisplay} light={theme === 'light'} onOpenWorkspaceFile={openWorkspaceFile} browserStorageKey={`maestro.browser-url.${currentProject.id}`} /> : null} />
     </div>
     <SettingsPanel open={settingsOpen} onOpenChange={setSettingsOpen} preview={preview} preferences={preferences} onPreferences={updatePreferences} onModelsChanged={() => setSettingsVersion((value) => value + 1)} agentFocus={agentFocus} />
     <CommandCenter open={paletteOpen} onOpenChange={setPaletteOpen} source={source} projects={projects} commands={paletteCommands}

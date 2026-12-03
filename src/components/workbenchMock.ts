@@ -10,6 +10,32 @@ export const mockExplorerFiles: ExplorerFile[] = [
   { id: 'readme', path: 'README.md', source: 'mock', content: '# Maestro-Agent\n\nThis is a virtual file preview.\nNo filesystem access or edits are performed.\n' },
 ];
 
+
+export const mockTurnChangeSummaries: Record<number, { files: number; additions: number; deletions: number; state: 'applied' | 'reverted' }> = {
+  1001: { files: 2, additions: 38, deletions: 12, state: 'applied' },
+};
+
+export const mockTurnChanges = {
+  1001: [
+    { path: 'src/bridge/BridgeSession.cpp', added: 26, removed: 8, before: '', after: `void BridgeSession::stop() {
+    if (!running_) return;
+    running_ = false;
+}
+`, createdAt: 1 },
+    { path: 'tests/BridgeSession.test.cpp', added: 12, removed: 4, before: '', after: `TEST(BridgeSession, stop_is_idempotent) {
+    session.stop();
+    session.stop();
+    EXPECT_FALSE(session.isRunning());
+}
+`, createdAt: 1 },
+  ],
+};
+
+export const mockSessionChanges = [
+  ...mockTurnChanges[1001],
+  { path: 'docs/earlier-turn.md', added: 9, removed: 2, before: '', after: '# earlier turn\n', createdAt: 1 },
+];
+
 export const mockExtensions: MockExtension[] = [
   { id: 'filesystem', name: 'Filesystem MCP', kind: 'mcp', description: 'Project context / virtual connection', status: 'installed', enabled: true },
   { id: 'git', name: 'Git MCP', kind: 'mcp', description: 'Repository insights / virtual connection', status: 'installed', enabled: false },
