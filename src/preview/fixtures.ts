@@ -91,13 +91,30 @@ export const previewPlan: PlanCard = {
   },
 };
 
+const mainOutput = '建议保留公共 API，收敛所有权与状态边界：start / stop 增加幂等保护，统一并发状态访问，再补生命周期回归测试。已按三步拆分任务（见右上任务计划面板），先从所有权收敛开始。';
+
 const mainRun: RunView = {
   id: 1001, sessionId: 101, mode: 'code', status: 'completed', error: null,
   prompt: '重构 BridgeSession 的生命周期管理，保留现有 API。\n让重复 stop 安全，并修复并发状态切换问题，先提交修改计划。',
-  output: '建议保留公共 API，收敛所有权与状态边界：start / stop 增加幂等保护，统一并发状态访问，再补生命周期回归测试。已按三步拆分任务（见右上任务计划面板），先从所有权收敛开始。',
+  output: mainOutput,
 };
 
-export const previewSnapshot: Snapshot = { ready: false, mode: 'code', activeRun: null, lastRun: null, sequence: 0 };
+const mainTools = [
+  { runId: 1001, tool: 'read_file', detail: 'src/bridge/BridgeSession.h', allowed: true, target: 'src/bridge/BridgeSession.h' },
+  { runId: 1001, tool: 'write_file', detail: 'src/bridge/BridgeSession.cpp', allowed: true, target: 'src/bridge/BridgeSession.cpp' },
+];
+
+const mainParts = {
+  1001: [
+    { kind: 'reasoning' as const, text: '先梳理 BridgeSession 的所有权与状态切换边界。', startedAt: 0, endedAt: 2000 },
+    { kind: 'tool' as const, index: 0, startedAt: 2000 },
+    { kind: 'content' as const, text: '已定位生命周期边界，接下来检查调用方并实施最小修改。', startedAt: 3000 },
+    { kind: 'tool' as const, index: 1, startedAt: 4000 },
+    { kind: 'content' as const, text: mainOutput, startedAt: 5000 },
+  ],
+};
+
+export const previewSnapshot: Snapshot = { ready: false, mode: 'plan', activeRun: null, lastRun: null, sequence: 0 };
 
 /// Static task-tracker sample for the browser-only visual preview.
 export const previewTaskPlan: PlanStep[] = [
@@ -121,7 +138,7 @@ function exampleSession(id: number, title: string, projectId: number): SessionDe
 
 export const previewProjects: PreviewProject[] = [
   { id: '1', name: 'Maestro-Agent', activity: sampleActivity, today: { changedLines: 120, completedPlans: 3 }, sessions: [
-    { session: { id: 101, title: 'Refactor session lifecycle', updatedAt: 1, runCount: 1, projectId: 1, archived: false }, runs: [mainRun], plans: [] },
+    { session: { id: 101, title: 'Refactor session lifecycle', updatedAt: 1, runCount: 1, projectId: 1, archived: false }, runs: [mainRun], plans: [], tools: mainTools, parts: mainParts },
     { session: { id: 102, title: 'Improve event dispatch pipeline', updatedAt: 1, runCount: 1, projectId: 1, archived: false },
       runs: [{ ...mainRun, id: 1020, sessionId: 102, prompt: 'Improve event dispatch pipeline', output: '此会话属于另一个预览项目。所有内容为本地 Mock，未连接 Rust 或模型服务。' }],
       plans: [previewPlan] },

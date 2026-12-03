@@ -54,6 +54,8 @@ export interface KernelStore {
   queuedStart: { prompt: string; images?: string[] } | null;
   /** Task-tracker steps per session — the single source of truth. */
   taskPlans: Record<number, PlanStep[]>;
+  /** Run that owns each session's current task plan. */
+  taskPlanRuns: Record<number, number>;
   /** Projection of `taskPlans` for the selected session. */
   currentPlan: PlanStep[];
   /** Latest applied write path, used to follow the live diff. */
@@ -226,6 +228,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     stoppingRunId: null,
     queuedStart: null,
     taskPlans: {},
+    taskPlanRuns: {},
     currentPlan: [],
     lastChangedPath: null,
     architectureTrace: null,
@@ -239,7 +242,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         const state = kernelReducer(s.state, action);
         if (action.type === 'event' && action.event.type === 'content') {
           const { runId, token } = action.event;
-          return { state, liveTimeline: { ...s.liveTimeline, [runId]: appendContent(s.liveTimeline[runId], token) } };
+          return { state, liveTimeline: { ...s.liveTimeline, [runId]: appendContent(s.liveTimeline[runId], token, Date.now()) } };
         }
         return { state };
       });
@@ -293,7 +296,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
           if (event.kind === 'reasoning') {
             return { subagents: { ...s.subagents, [event.subagentId]: { ...trace, reasoning: trace.reasoning + event.token, timeline: appendReasoning(trace.timeline, event.token, now) } } };
           }
-          return { subagents: { ...s.subagents, [event.subagentId]: { ...trace, content: trace.content + event.token, timeline: appendContent(closeReasoning(trace.timeline, now), event.token) } } };
+          return { subagents: { ...s.subagents, [event.subagentId]: { ...trace, content: trace.content + event.token, timeline: appendContent(trace.timeline, event.token, now) } } };
         });
       }
       if (event.type === 'subagent_finished') {
@@ -362,6 +365,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       if (event.type === 'task_plan_updated') {
         set((s) => ({
           taskPlans: { ...s.taskPlans, [event.sessionId]: event.steps },
+          taskPlanRuns: { ...s.taskPlanRuns, [event.sessionId]: event.runId },
           currentPlan: s.selectedSessionId === event.sessionId ? event.steps : s.currentPlan,
         }));
       }
@@ -370,7 +374,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         set((s) => ({ liveTimeline: { ...s.liveTimeline, [event.runId]: appendReasoning(s.liveTimeline[event.runId], event.token, Date.now()) } }));
       }
       if (event.type === 'steering') {
-        set((s) => ({ liveTimeline: { ...s.liveTimeline, [event.runId]: appendSteering(s.liveTimeline[event.runId], event.text) } }));
+        set((s) => ({ liveTimeline: { ...s.liveTimeline, [event.runId]: appendSteering(s.liveTimeline[event.runId], event.text, Date.now()) } }));
       }
       if (event.type === 'content') {
         // The answer started — the current thinking burst is finished.
@@ -381,8 +385,22 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       }
       if (event.type === 'backend_error' || event.type === 'client_error') setError(event.message);
       if (event.type === 'status' && event.run.status === 'running') {
-        // 新一轮 Run 开始：清理上一轮遗留的架构 Trace，避免陈旧拦截警告。
-        set((s) => s.architectureTrace && s.architectureTrace.runId !== event.run.id ? { architectureTrace: null } : s);
+        // 新一轮 Run 开始：清理上一轮遗留的架构 Trace 与任务计划。
+        // update_plan 是 run 级工作进度；旧 run 的 12/12 不能漏入新任务。
+        set((s) => {
+          const patch: Partial<KernelStore> = s.architectureTrace && s.architectureTrace.runId !== event.run.id ? { architectureTrace: null } : {};
+          const owner = s.taskPlanRuns[event.run.sessionId];
+          if (owner !== undefined && owner !== event.run.id) {
+            const taskPlans = { ...s.taskPlans };
+            const taskPlanRuns = { ...s.taskPlanRuns };
+            delete taskPlans[event.run.sessionId];
+            delete taskPlanRuns[event.run.sessionId];
+            patch.taskPlans = taskPlans;
+            patch.taskPlanRuns = taskPlanRuns;
+            if (s.selectedSessionId === event.run.sessionId) patch.currentPlan = [];
+          }
+          return patch;
+        });
       }
       if (event.type === 'status' && event.run.status === 'failed') setError(event.run.error ?? '模型请求失败');
       if (event.type === 'status' && event.run.status !== 'running') {
@@ -404,18 +422,6 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
             pendingQuestion: s.pendingQuestion?.runId === event.run.id ? null : s.pendingQuestion,
           };
         });
-        if (event.run.status === 'completed') {
-          const sessionId = event.run.sessionId;
-          set((s) => {
-            const steps = s.taskPlans[sessionId];
-            if (!steps?.length) return {};
-            const next = steps.map((step) => step.status === 'completed' ? step : { ...step, status: 'completed' as const });
-            return {
-              taskPlans: { ...s.taskPlans, [sessionId]: next },
-              currentPlan: s.selectedSessionId === sessionId ? next : s.currentPlan,
-            };
-          });
-        }
         if (flushQueued) {
           window.setTimeout(() => {
             const queued = get().queuedStart;
@@ -475,6 +481,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         stoppingRunId: null,
         queuedStart: null,
         taskPlans: {},
+        taskPlanRuns: {},
         currentPlan: [],
         lastChangedPath: null,
         architectureTrace: null,

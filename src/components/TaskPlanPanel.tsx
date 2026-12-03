@@ -41,7 +41,7 @@ export default function TaskPlanPanel({ steps, running, variant }: {
     if (variant === 'list') setOpen(true);
   }, [variant]);
 
-  if (!steps.length) return null;
+  if (!steps.length || allDone) return null;
 
   const progress = Math.round((completed / steps.length) * 100);
   const header = <div className="task-plan-header">

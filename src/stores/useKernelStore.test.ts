@@ -44,6 +44,57 @@ it('keeps task plans per session and projects the selected session plan', () => 
   expect(useKernelStore.getState().currentPlan).toHaveLength(1);
 });
 
+
+it('does not auto-complete unfinished steps when the run completes', () => {
+  const store = useKernelStore.getState();
+  useKernelStore.setState({ selectedSessionId: 1 });
+  store.applySideEffects({
+    sequence: 2,
+    type: 'task_plan_updated',
+    runId: 7,
+    sessionId: 1,
+    steps: [step('1', '分析项目', 'completed'), step('2', '验证', 'in_progress')],
+  });
+  store.applySideEffects({
+    sequence: 3,
+    type: 'status',
+    run: { id: 7, sessionId: 1, mode: 'code', status: 'completed', prompt: '', output: '', error: null },
+  } as never);
+  expect(useKernelStore.getState().currentPlan.map((item) => item.status)).toEqual(['completed', 'in_progress']);
+});
+
+it('clears the previous run plan when a new run starts in the same session', () => {
+  const store = useKernelStore.getState();
+  useKernelStore.setState({ selectedSessionId: 1 });
+  store.applySideEffects({
+    sequence: 2,
+    type: 'task_plan_updated',
+    runId: 7,
+    sessionId: 1,
+    steps: [step('1', '旧任务', 'completed')],
+  });
+  expect(useKernelStore.getState().currentPlan).toHaveLength(1);
+  store.applySideEffects({
+    sequence: 3,
+    type: 'status',
+    run: { id: 8, sessionId: 1, mode: 'code', status: 'running', prompt: '', output: '', error: null },
+  } as never);
+  expect(useKernelStore.getState().currentPlan).toEqual([]);
+  expect(useKernelStore.getState().taskPlans[1]).toBeUndefined();
+});
+
+
+it('seals live reasoning when content starts in production dispatch order', () => {
+  const store = useKernelStore.getState();
+  store.applySideEffects({ type: 'reasoning', runId: 7, token: 'think', sequence: 1 } as never);
+  const content = { type: 'content', runId: 7, sessionId: 1, token: 'answer', sequence: 2 } as never;
+  store.dispatch({ type: 'event', event: content });
+  store.applySideEffects(content);
+  const items = useKernelStore.getState().liveTimeline[7];
+  expect(items?.[0]).toMatchObject({ kind: 'reasoning', segment: { text: 'think', endedAt: expect.any(Number) } });
+  expect(items?.[1]).toMatchObject({ kind: 'content', text: 'answer' });
+});
+
 it('bumps extensionsTick on extensions_changed', () => {
   const before = useKernelStore.getState().extensionsTick;
   useKernelStore.getState().applySideEffects({ type: 'extensions_changed', sequence: 99 } as never);

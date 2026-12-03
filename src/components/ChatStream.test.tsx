@@ -29,7 +29,8 @@ const base = {
   pending: false,
   onCopyError: () => {},
   onReviewPlan: () => {},
-  onDecidePlan: () => {},
+  onImplementPlan: () => {},
+  onRevisePlan: () => {},
 };
 
 it('pins the active reasoning pane while streaming, pauses on scroll up, and resumes at the bottom', () => {
@@ -63,9 +64,11 @@ it('interleaves sealed reasoning nodes with tool rows and keeps the active burst
     reasoning('follow-up', 4000),
   ];
   render(<ChatStream {...base} liveTools={{ 1: calls }} liveTimeline={{ 1: timeline }} />);
-  fireEvent.click(screen.getByRole('button', { name: /思考 3 秒/ }));
+  expect(screen.getByRole('button', { name: /思考 3 秒 · 1 个工具/ })).toHaveAttribute('aria-expanded', 'true');
   expect(screen.getByText('思考 · 3 秒')).toBeInTheDocument();
+  expect(screen.queryByText('planning')).not.toBeInTheDocument();
   expect(screen.getByText('思考 · 进行中…')).toBeInTheDocument();
+  expect(screen.getByText('follow-up')).toBeInTheDocument();
   expect(screen.getByText('读取')).toBeInTheDocument();
   expect(screen.getByText('index.ts')).toBeInTheDocument();
 
@@ -154,8 +157,22 @@ it('folds historical tool calls into a collapsed execution group', () => {
   ];
   const { container } = render(<ChatStream {...base} runs={[run('completed')]} detailTools={calls} />);
   // No liveTimeline after a restart: replay must still fold, not dump every row.
-  expect(screen.getByRole('button', { name: /已执行 2 个工具/ })).toHaveAttribute('aria-expanded', 'false');
-  expect(container.querySelector('.execution-body')).toHaveAttribute('aria-hidden', 'true');
+  const summary = screen.getByRole('button', { name: /已执行 2 个工具/ });
+  expect(summary).toHaveAttribute('aria-expanded', 'false');
+  expect(container.querySelector('.execution-body')).toBeNull();
+  fireEvent.click(summary);
+  expect(container.querySelector('.execution-body')).not.toBeNull();
+});
+
+it('folds persisted historical reasoning even when the run used no tools', () => {
+  render(<ChatStream {...base} runs={[run('completed', '最终回复')]} detailTools={[]} detailReasoning={{ 1: [{ text: '旧思考', startedAt: 0, endedAt: 2000 }] }} />);
+  const summary = screen.getByRole('button', { name: /思考 2 秒 · 0 个工具/ });
+  expect(summary).toHaveAttribute('aria-expanded', 'false');
+  expect(screen.queryByText('旧思考')).not.toBeInTheDocument();
+  fireEvent.click(summary);
+  fireEvent.click(screen.getByText('思考 · 2 秒'));
+  expect(screen.getByText('旧思考')).toBeInTheDocument();
+  expect(screen.getByText('最终回复')).toBeInTheDocument();
 });
 
 it('uses persisted reasoning so a replayed run keeps its thinking time', () => {
@@ -169,7 +186,7 @@ it('uses persisted reasoning so a replayed run keeps its thinking time', () => {
   expect(summary).toHaveAttribute('aria-expanded', 'false');
 });
 
-it('replays persisted parts in their original interleaved order', () => {
+it('replays persisted parts as one folded work area with only the final answer outside', () => {
   const calls: ToolCallView[] = [
     { runId: 1, tool: 'read_file', detail: 'a.ts', allowed: true },
     { runId: 1, tool: 'write_file', detail: 'b.ts', allowed: true },
@@ -179,9 +196,28 @@ it('replays persisted parts in their original interleaved order', () => {
     { kind: 'tool', index: 0, startedAt: 2000 },
     { kind: 'content', text: '中间说明', startedAt: 3000 },
     { kind: 'tool', index: 1, startedAt: 4000 },
+    { kind: 'content', text: '最终回复', startedAt: 5000 },
   ];
   render(<ChatStream {...base} runs={[run('completed')]} detailTools={calls} detailParts={{ 1: parts }} />);
-  // The content part splits the execution into two groups, exactly like a live run.
-  expect(screen.getAllByRole('button', { name: /个工具/ })).toHaveLength(2);
+  const summaries = screen.getAllByRole('button', { name: /个工具/ });
+  expect(summaries).toHaveLength(1);
+  expect(summaries[0]).toHaveAttribute('aria-expanded', 'false');
+  expect(screen.queryByText('中间说明')).not.toBeInTheDocument();
+  expect(screen.getByText('最终回复').closest('.execution-body')).toBeNull();
+  fireEvent.click(summaries[0]);
   expect(screen.getByText('中间说明')).toBeInTheDocument();
+});
+
+it('auto-collapses the active work area when streaming finishes and keeps the final answer outside', () => {
+  const timeline: TimelineItem[] = [
+    reasoning('先分析', 0, 2000),
+    { kind: 'content', text: '最终回复' },
+  ];
+  const view = render(<ChatStream {...base} liveTimeline={{ 1: timeline }} />);
+  expect(screen.getByRole('button', { name: /思考 2 秒/ })).toHaveAttribute('aria-expanded', 'true');
+  expect(screen.getByText('最终回复').closest('.execution-body')).not.toBeNull();
+
+  view.rerender(<ChatStream {...base} runs={[run('completed')]} liveTimeline={{ 1: timeline }} />);
+  expect(screen.getByRole('button', { name: /思考 2 秒/ })).toHaveAttribute('aria-expanded', 'false');
+  expect(screen.getByText('最终回复').closest('.execution-body')).toBeNull();
 });

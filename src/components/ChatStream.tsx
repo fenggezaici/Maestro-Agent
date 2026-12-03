@@ -3,7 +3,7 @@
 import { memo, useDeferredValue, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { BrainCircuit, ChevronDown, ChevronRight, Clock3, Copy, Pencil, ThumbsDown, ThumbsUp, WandSparkles, Wrench } from 'lucide-react';
 
-import type { ApprovalDecision, CommandScope, ContextCompaction, PersistedPart, PersistedReasoning, PlanCard as Plan, PlanDecision, RunView, SubagentView, ToolCallView } from '../api/types';
+import type { ApprovalDecision, CommandScope, ContextCompaction, PersistedPart, PersistedReasoning, PlanCard as Plan, RunView, SubagentView, ToolCallView } from '../api/types';
 import { relativeTime, type ReasoningSegment, type TimelineItem } from '../lib/conversation';
 import type { UiPreferences } from '../uiPreferences';
 import CollapsibleBlock from './CollapsibleBlock';
@@ -11,6 +11,7 @@ import PlanCard from './PlanCard';
 import ToolCallBlocks, { ToolCallRow } from './ToolCallBlocks';
 import MarkdownMessage from './MarkdownMessage';
 import { compactTokens } from './SessionStats';
+import { projectExecutionTimeline } from '../lib/executionTimeline';
 
 /// 运行中的流式 markdown：useDeferredValue 让陈旧帧的全量 remark 解析被
 /// React 丢弃——解析率自适应到可用算力，流式高峰期 invoke 响应与
@@ -77,7 +78,7 @@ function ReasoningNode({ segment, display }: { segment: ReasoningSegment; displa
 
 /// One turn's middle work: every reasoning burst and tool call. Collapsed to a
 /// single "worked for X" row by default; expands on demand and auto-collapses
-/// once the final answer starts (unless the user opened it manually).
+/// when the run reaches a terminal state (unless the user toggled it manually).
 function ExecutionGroup({ timeline, running, children }: { timeline: TimelineItem[]; running: boolean; children: ReactNode }) {
   const [open, setOpen] = useState(running);
   const manual = useRef(false);
@@ -93,17 +94,13 @@ function ExecutionGroup({ timeline, running, children }: { timeline: TimelineIte
   const label = ms > 0
     ? `${seconds >= 60 ? `思考 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `思考 ${seconds} 秒`} · ${tools} 个工具`
     : `已执行 ${tools} 个工具`;
-  return <>
-    <div className={`execution-group ${open ? 'open' : ''}`}>
-      <button type="button" className="execution-summary" aria-expanded={open}
-        onClick={() => { manual.current = true; setOpen((value) => !value); }}>
-        <Clock3 size={12} /><span>{label}</span><ChevronRight size={12} className="execution-chevron" />
-      </button>
-      <div className="execution-body" aria-hidden={!open}>{children}</div>
-    </div>
-    {/* ZCode 式段落分隔线：每个思考/工具执行段结束后用细线划界。 */}
-    <div className="timeline-divider" aria-hidden="true" />
-  </>;
+  return <div className={`execution-group ${open ? 'open' : ''}`}>
+    <button type="button" className="execution-summary" aria-expanded={open}
+      onClick={() => { manual.current = true; setOpen((value) => !value); }}>
+      <Clock3 size={12} /><span>{label}</span><ChevronRight size={12} className="execution-chevron" />
+    </button>
+    {open && <div className="execution-body">{children}</div>}
+  </div>;
 }
 
 /// Copy / feedback / timestamp under the final answer. Votes are local UI state
@@ -160,7 +157,7 @@ function partsToTimeline(parts?: PersistedPart[]): TimelineItem[] | undefined {
       : { kind: 'content', text: part.text ?? '' });
 }
 
-const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadingSession, detailTools, detailReasoning, detailParts, liveTools, liveTimeline, plans, reasoningDisplay, theme, preview, messageAttachments, pending, onCopyError, onReviewPlan, onDecidePlan, onSelectFile, onEditPrompt, onJumpToTurn, onOpenFile, onResolveApproval, onOpenSubagent, subagentById, footer, compactions = [] }: {
+const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadingSession, detailTools, detailReasoning, detailParts, liveTools, liveTimeline, plans, reasoningDisplay, theme, preview, messageAttachments, pending, onCopyError, onReviewPlan, onImplementPlan, onRevisePlan, onSelectFile, onEditPrompt, onJumpToTurn, onOpenFile, onResolveApproval, onOpenSubagent, subagentById, runFooter, compactions = [] }: {
   historyRef: RefObject<HTMLDivElement | null>;
   onScroll: () => void;
   runs: RunView[];
@@ -178,7 +175,8 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
   pending: boolean;
   onCopyError: (message: string) => void;
   onReviewPlan: (id: number) => void;
-  onDecidePlan: (plan: Plan, decision: PlanDecision) => void;
+  onImplementPlan: (plan: Plan) => void;
+  onRevisePlan: (plan: Plan, feedback: string) => void;
   onSelectFile?: (path: string) => void;
   onEditPrompt?: (text: string) => void;
   onJumpToTurn?: (runId: number) => void;
@@ -186,7 +184,7 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
   onOpenSubagent?: (id: string) => void;
   subagentById?: (id: string) => SubagentView | undefined;
   onResolveApproval?: (runId: number, decision: ApprovalDecision, commandScope?: CommandScope, feedback?: string) => void;
-  footer?: ReactNode;
+  runFooter?: (run: RunView) => ReactNode;
   compactions?: ContextCompaction[];
 }) {
   const railRef = useRef<HTMLElement>(null);
@@ -305,37 +303,33 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
           return <>
             {timeline?.length
               ? (() => {
-                const blocks: Array<{ key: string; items?: TimelineItem[]; text?: string; steering?: string }> = [];
-                timeline.forEach((item, index) => {
-                  if (item.kind === 'content') { blocks.push({ key: `c${index}`, text: item.text }); return; }
-                  // 插话独立成块（不进执行组）——渲染为带徽标的用户气泡。
-                  if (item.kind === 'steering') { blocks.push({ key: `s${index}`, steering: item.text }); return; }
-                  const last = blocks[blocks.length - 1];
-                  if (last && last.items) last.items.push(item);
-                  else blocks.push({ key: `e${index}`, items: [item] });
-                });
-                const hasContent = blocks.some((block) => block.text !== undefined);
+                const rows = projectExecutionTimeline(timeline, run.status);
+                const timelineHasContent = timeline.some((item) => item.kind === 'content');
                 const MD = run.status === 'running' ? DeferredMarkdownMessage : MarkdownMessage;
                 return <>
-                  {blocks.map((block, index) => block.text !== undefined
-                    ? <div key={block.key} aria-label={`回复内容 ${run.id}`} aria-busy={run.status === 'running'} className="agent-copy"><MD content={block.text} light={theme === 'light'} /></div>
-                    : block.steering !== undefined
-                      ? <article key={block.key} className="user-message steering-message" aria-label={`插话 ${run.id}`}><div className="message-meta"><span className="user-avatar">Y</span><strong>You</strong><span className="steering-badge">插话</span></div><p>{block.steering}</p></article>
-                    : <ExecutionGroup key={block.key} timeline={block.items!} running={run.status === 'running' && index === blocks.length - 1}>
-                        {block.items!.map((item, itemIndex) => {
-                          if (item.kind === 'reasoning') return <ReasoningNode key={`r${itemIndex}`} segment={item.segment} display={reasoningDisplay} />;
-                          const call = item.kind === 'tool' ? (liveCalls[item.index] ?? calls[item.index]) : undefined;
-                          return call ? <div key={`t${itemIndex}`} className="tool-events" role="list" aria-label="工具调用明细"><ToolCallRow call={call} onSelectFile={onSelectFile} onOpenFile={onOpenFile} onResolveApproval={onResolveApproval} onOpenSubagent={onOpenSubagent} subagent={call.subagentId ? subagentById?.(call.subagentId) : undefined} /></div> : null;
-                        })}
-                      </ExecutionGroup>)}
-                  {!hasContent && (body !== '' || run.status !== 'running') &&
+                  {rows.map((row) => row.kind === 'content'
+                    ? <div key={row.key} aria-label={`回复内容 ${run.id}`} aria-busy={run.status === 'running'} className="agent-copy"><MD content={row.text} light={theme === 'light'} /></div>
+                    : row.kind === 'steering'
+                      ? <article key={row.key} className="user-message steering-message" aria-label={`插话 ${run.id}`}><div className="message-meta"><span className="user-avatar">Y</span><strong>You</strong><span className="steering-badge">插话</span></div><p>{row.text}</p></article>
+                      : <ExecutionGroup key={row.key} timeline={row.items} running={row.running}>
+                          {row.items.map((item, itemIndex) => {
+                            if (item.kind === 'reasoning') return <ReasoningNode key={`r${itemIndex}`} segment={item.segment} display={reasoningDisplay} />;
+                            if (item.kind === 'content') {
+                              const activeContent = row.running && itemIndex === row.items.length - 1;
+                              return <div key={`c${itemIndex}`} aria-label={activeContent ? `回复内容 ${run.id}` : undefined} aria-busy={activeContent || undefined} className="agent-copy execution-content"><MD content={item.text} light={theme === 'light'} />{activeContent && <span aria-hidden="true" className="typing-cursor" />}</div>;
+                            }
+                            const call = item.kind === 'tool' ? (liveCalls[item.index] ?? calls[item.index]) : undefined;
+                            return call ? <div key={`t${itemIndex}`} className="tool-events" role="list" aria-label="工具调用明细"><ToolCallRow call={call} onSelectFile={onSelectFile} onOpenFile={onOpenFile} onResolveApproval={onResolveApproval} onOpenSubagent={onOpenSubagent} subagent={call.subagentId ? subagentById?.(call.subagentId) : undefined} /></div> : null;
+                          })}
+                        </ExecutionGroup>)}
+                  {!timelineHasContent && (body !== '' || run.status !== 'running') &&
                     <div aria-label={`回复内容 ${run.id}`} aria-busy={run.status === 'running'} className="agent-copy"><MD content={body || '无输出'} light={theme === 'light'} />{run.status === 'running' && <span aria-hidden="true" className="typing-cursor" />}</div>}
                 </>;
               })()
               : <>
-                {calls.length > 0 && (() => {
+                {(calls.length > 0 || (detailReasoning?.[run.id]?.length ?? 0) > 0) && (() => {
                   // Historical runs have no persisted segmentation, but replay
-                  // must still fold the tool rows like the live layout instead of
+                  // must still fold reasoning/tool rows like the live layout instead of
                   // dumping every call as a flat list.
                   const segments = detailReasoning?.[run.id] ?? [];
                   const items: TimelineItem[] = [
@@ -362,8 +356,9 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
         })()}
         <article aria-label={`Agent 回复 ${run.id}`} className="agent-message">
           {run.error && <p className="error-message">{run.error}</p>}
-          {plans.filter((plan) => plan.runId === run.id).map((plan) => <PlanCard key={plan.id} plan={plan} preview={preview} canDecide={!preview && run.status === 'completed'} pending={pending} onReview={onReviewPlan} onDecision={(_id, decision) => { if (!preview) onDecidePlan(plan, decision); }} />)}
+          {plans.filter((plan) => plan.runId === run.id).map((plan) => <PlanCard key={plan.id} plan={plan} preview={preview} canDecide={!preview && run.status === 'completed'} pending={pending} onReview={onReviewPlan} onImplement={(target) => { if (!preview) onImplementPlan(target); }} onRevise={(target, feedback) => { if (!preview) onRevisePlan(target, feedback); }} />)}
         </article>
+        {runFooter?.(run)}
       </section>)}
       {compactions.map((item) => <div className={`context-compaction-row ${item.status}`} key={item.operationId}>
         <strong>上下文已压缩（{item.trigger === 'auto' ? '自动' : '手动'}）</strong>
@@ -373,7 +368,6 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
         {item.status === 'interrupted' && <span className="context-compaction-status">已中断</span>}
         {item.summary && <details><summary>查看摘要</summary><pre>{item.summary}</pre></details>}
       </div>)}
-      {footer}
       </div>
     </div>
   </div>;

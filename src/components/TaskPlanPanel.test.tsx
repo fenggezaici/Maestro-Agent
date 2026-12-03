@@ -33,11 +33,11 @@ it('degrades the in-progress icon when the run is no longer streaming', () => {
   expect(view.container.querySelector('.task-plan-step.in-progress .task-plan-icon')).not.toBeNull();
 });
 
-it('shows the all-done summary once every step is completed', () => {
+it('hides the panel once every step is completed, matching ZCode todo semantics', () => {
   const done = steps.map((step) => ({ ...step, status: 'completed' as const }));
-  render(<TaskPlanPanel steps={done} running={false} variant="card" />);
-  expect(screen.getByText('全部完成')).toBeInTheDocument();
-  expect(screen.getByText('3/3')).toBeInTheDocument();
+  const view = render(<TaskPlanPanel steps={done} running variant="card" />);
+  expect(view.container).toBeEmptyDOMElement();
+  expect(screen.queryByText('全部完成')).not.toBeInTheDocument();
 });
 
 it('renders nothing without steps', () => {
