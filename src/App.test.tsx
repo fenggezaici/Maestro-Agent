@@ -2,7 +2,7 @@ import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
-import type { ChatMessage, KernelEvent, PlanCard, RunView, SessionDetail, SessionView, Snapshot } from './api/types';
+import type { ChatMessage, KernelEvent, PlanCard, RunView, SessionBranch, SessionDetail, SessionView, Snapshot } from './api/types';
 import { LLM_SETTINGS_KEY, setCredentialStatus } from './settings';
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(), stop: vi.fn() }));
@@ -13,6 +13,7 @@ vi.mock('./components/CodeViewer', () => ({ default: ({ file }: { file: { path: 
 let snapshot: Snapshot;
 let history: RunView[];
 let sessions: SessionView[];
+let branches: SessionBranch[];
 let plans: PlanCard[];
 let receive: (event: { payload: KernelEvent }) => void;
 let channels: Map<string, (event: { payload: unknown }) => void>;
@@ -25,7 +26,8 @@ beforeEach(() => {
   channels = new Map();
   snapshot = { ready: true, mode: 'plan', activeRun: null, lastRun: null, sequence: 1 };
   history = [];
-  sessions = [{ id: 1, title: '测试会话', updatedAt: 1, runCount: 0, projectId: 1, archived: false }];
+  sessions = [{ id: 1, title: '测试会话', updatedAt: 1, runCount: 0, projectId: 1, archived: false, activeBranchId: 90 }];
+  branches = [{ id: 90, sessionId: 1, name: 'main', parentBranchId: null, forkRunId: null, createdAt: 1, archived: false }];
   plans = [];
   mocks.listen.mockImplementation(async (name, callback) => {
     if (name === 'kernel-event') receive = callback;
@@ -80,9 +82,20 @@ beforeEach(() => {
         runs: history.filter((run) => run.sessionId === args!.sessionId),
         plans: plans.filter((plan) => plan.sessionId === args!.sessionId),
       });
+      case 'list_session_branches': return structuredClone(branches.filter((branch) => branch.sessionId === args!.session_id));
+      case 'fork_session_from_run': {
+        const branch: SessionBranch = { id: 91, sessionId: Number(args!.session_id), name: `分支 ${args!.run_id}`, parentBranchId: 90, forkRunId: Number(args!.run_id), createdAt: 2, archived: false };
+        branches = [...branches, branch];
+        return structuredClone(branch);
+      }
+      case 'switch_session_branch': {
+        sessions = sessions.map((session) => session.id === args!.session_id ? { ...session, activeBranchId: Number(args!.branch_id) } : session);
+        return structuredClone(sessions.find((session) => session.id === args!.session_id));
+      }
       case 'create_session': {
-        const session = { id: sessions.length + 1, title: '新会话', updatedAt: 2, runCount: 0, projectId: Number(args?.projectId) || 1, archived: false };
+        const session = { id: sessions.length + 1, title: '新会话', updatedAt: 2, runCount: 0, projectId: Number(args?.projectId) || 1, archived: false, activeBranchId: 90 };
         sessions = [session, ...sessions];
+        branches = [...branches, { id: 90 + session.id, sessionId: session.id, name: 'main', parentBranchId: null, forkRunId: null, createdAt: 1, archived: false }];
         return session;
       }
       case 'decide_plan': {
@@ -336,7 +349,7 @@ describe('desktop IPC interface', () => {
     const run: RunView = { id: 3, sessionId: 1, prompt: 'request', mode: 'plan', status: 'completed', output: 'answer', error: null };
     history = [run];
     plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: {
-      title: '实现计划', summary: 'proposed only', steps: ['review', 'test'],
+      title: '实现计划', summary: 'proposed only', steps: ['review', 'test', 'verify'],
       diffs: [{ path: 'docs/plan.md', before: 'old line\n', after: 'new line\n' }],
     } }];
     render(<App />);
@@ -352,13 +365,16 @@ describe('desktop IPC interface', () => {
     expect(messages.at(-1)!.content).toContain('# 实现计划');
     expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('代码');
     expect(screen.queryByRole('button', { name: '实施计划' })).not.toBeInTheDocument();
+    const settledCard = screen.getByLabelText('计划审批 9');
+    await within(settledCard).findByRole('button', { name: '查看全文' });
+    expect(within(settledCard).queryByText('verify')).not.toBeInTheDocument();
   });
 
   it('keeps revision in Plan mode and starts a replacement-plan run from user feedback', async () => {
     const run: RunView = { id: 3, sessionId: 1, prompt: 'request', mode: 'plan', status: 'running', output: 'partial', error: null };
     history = [run];
     snapshot = { ...snapshot, mode: 'code', activeRun: run };
-    plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: { title: '实现计划', summary: 'proposal', steps: ['review'], diffs: [] } }];
+    plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: { title: '实现计划', summary: 'proposal', steps: ['review', 'implement', 'verify'], diffs: [] } }];
     render(<App />);
     await ready();
     expect(await screen.findByRole('button', { name: '实施计划' })).toBeDisabled();
@@ -382,6 +398,37 @@ describe('desktop IPC interface', () => {
     expect(setModeOrder).toBeGreaterThanOrEqual(0);
     expect(streamOrder).toBeGreaterThan(setModeOrder);
     expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('计划');
+
+    const replacement = { id: 10, sessionId: 1, runId: 7, status: 'pending' as const, draft: { title: '修订后的实现计划', summary: 'revised', steps: ['write regression test', 'implement fix'], diffs: [] } };
+    plans = [{ ...plans[0], status: 'invalidated' }, replacement];
+    act(() => receive({ payload: { type: 'plan_updated', plan: structuredClone(replacement), sequence: 10 } }));
+    const oldCard = await screen.findByLabelText('计划审批 9');
+    await within(oldCard).findByRole('button', { name: '查看全文' });
+    expect(within(oldCard).queryByText('verify')).not.toBeInTheDocument();
+    const newCard = await screen.findByLabelText('计划审批 10');
+    expect(within(newCard).getByText('write regression test')).toBeInTheDocument();
+    expect(within(newCard).getByText('implement fix')).toBeInTheDocument();
+    expect(within(newCard).getByRole('button', { name: '实施计划' })).toBeDisabled();
+  });
+
+  it('folds a pending plan into a compact summary after the user stops its run', async () => {
+    const run: RunView = { id: 3, sessionId: 1, prompt: 'request', mode: 'plan', status: 'running', output: 'partial', error: null };
+    history = [run];
+    snapshot = { ...snapshot, mode: 'plan', activeRun: run };
+    plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: { title: '实现计划', summary: 'proposal', steps: ['review', 'implement', 'verify'], diffs: [] } }];
+    render(<App />);
+    await ready();
+    expect(await screen.findByText('verify')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '停止生成' }));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('abort_chat', { runId: 3 }));
+    history = [{ ...run, status: 'cancelled' }];
+    snapshot = { ...snapshot, activeRun: null, lastRun: history[0], sequence: 2 };
+    plans = [{ ...plans[0], status: 'invalidated' }];
+    act(() => receive({ payload: { type: 'status', run: history[0], sequence: 2 } }));
+    const card = await screen.findByLabelText('计划审批 9');
+    await within(card).findByRole('button', { name: '查看全文' });
+    expect(within(card).queryByText('verify')).not.toBeInTheDocument();
+    expect(within(card).getByText('已失效')).toBeInTheDocument();
   });
 
   it('ignores an old session reply after switching sessions', async () => {
@@ -689,5 +736,17 @@ describe('desktop IPC interface', () => {
     expect(dialog).toHaveTextContent('删除会话');
     fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
     expect(mocks.invoke).not.toHaveBeenCalledWith('delete_session', expect.anything());
+  });
+
+  it('forks from a terminal user turn and immediately shows the newly active branch', async () => {
+    history = [{ id: 11, sessionId: 1, prompt: '探索方案 A', mode: 'code', status: 'completed', output: '方案 A 完成', error: null }];
+    render(<App />);
+    await ready();
+    fireEvent.click(await screen.findByRole('button', { name: '从此处分叉 11' }));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('fork_session_from_run', { session_id: 1, run_id: 11, name: null }));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('switch_session_branch', { session_id: 1, branch_id: 91 }));
+    const calls = mocks.invoke.mock.calls.map(([command]) => command);
+    expect(calls.indexOf('fork_session_from_run')).toBeLessThan(calls.indexOf('switch_session_branch'));
+    expect(await screen.findByText('分支 11')).toBeInTheDocument();
   });
 });

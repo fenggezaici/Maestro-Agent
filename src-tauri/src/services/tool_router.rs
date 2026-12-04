@@ -1220,6 +1220,18 @@ impl ToolRouter {
                 "required": ["steps"]
             }),
         });
+        tools.push(ToolSpec {
+            name: "request_branch_fork".into(),
+            description: "请求在本轮安全结束后从某个历史节点分叉出新对话分支并自动切换（本轮结束后才执行，不影响当前 run）。适用场景：用户中途改变方向、当前路径值得保留但需要改走另一条路、或你想并行探索另一个方案。不要因为普通任务推进而调用；一轮最多一次。fork_run_id 省略时从本轮结束点分叉——原主线保持不含后续改方向内容的干净路径。".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "分叉原因，1–256 字符；会作为新分支名称来源并对用户可见" },
+                    "fork_run_id": { "type": "integer", "description": "可选：从哪个历史 run 分叉（必须是本会话已结束且当前分支可见的 run）。省略 = 从本轮结束点分叉" }
+                },
+                "required": ["reason"]
+            }),
+        });
         // Strip every tool the mode gate would deny — except Plan keeps
         // `run_command` visible: its allowlisted read-only calls suspend for
         // approval there (see `policy::spec_visible`).
@@ -1874,6 +1886,7 @@ impl ToolRouter {
                     .map_err(|error| error.to_string())?,
                 None,
             ),
+            "request_branch_fork" => return Err("request_branch_fork 仅主对话可用".into()),
             _ if tool.starts_with("mcp__") => (
                 self.extensions
                     .mcp

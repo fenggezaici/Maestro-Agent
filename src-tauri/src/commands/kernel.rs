@@ -254,7 +254,7 @@ pub async fn answer_user_question(
         .await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn compact_session(
     window: WebviewWindow,
     kernel: State<'_, Arc<Kernel>>,

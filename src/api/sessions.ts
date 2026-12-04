@@ -1,6 +1,6 @@
 /// Session/project/plan CRUD API — thin pass-throughs over Tauri `invoke`.
 import { invoke } from '@tauri-apps/api/core';
-import type { PlanCard, PlanDecision, ProjectView, SessionDetail, SessionView } from './types';
+import type { PlanCard, PlanDecision, ProjectView, SessionBranch, SessionDetail, SessionView } from './types';
 
 export const sessionsApi = {
   sessions: () => invoke<SessionView[]>('list_sessions'),
@@ -20,6 +20,11 @@ export const sessionsApi = {
     invoke<SessionView>('rename_session', { sessionId, title }),
   deleteSession: (sessionId: number) => invoke<void>('delete_session', { sessionId }),
   session: (sessionId: number) => invoke<SessionDetail>('get_session', { sessionId }),
+  branches: (sessionId: number) => invoke<SessionBranch[]>('list_session_branches', { session_id: sessionId }),
+  forkFromRun: (sessionId: number, runId: number, name?: string) =>
+    invoke<SessionBranch>('fork_session_from_run', { session_id: sessionId, run_id: runId, name: name ?? null }),
+  switchBranch: (sessionId: number, branchId: number) =>
+    invoke<SessionView>('switch_session_branch', { session_id: sessionId, branch_id: branchId }),
   decidePlan: (sessionId: number, planId: number, decision: PlanDecision) =>
     invoke<PlanCard>('decide_plan', { sessionId, planId, decision }),
 };

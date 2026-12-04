@@ -1,6 +1,7 @@
 //! Service layer: business logic orchestrating domain types and adapters.
 pub mod agent_loop;
 pub mod architecture;
+pub mod change_narrative;
 pub mod extensions;
 pub mod kernel;
 pub mod memory_extraction;

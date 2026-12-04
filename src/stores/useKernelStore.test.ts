@@ -1,8 +1,19 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 
+const sessionApiMocks = vi.hoisted(() => ({
+  session: vi.fn(async () => ({ session: { id: 1, title: 't', updatedAt: 1, runCount: 0, projectId: 1, archived: false, activeBranchId: 10 }, runs: [], plans: [] })),
+  branches: vi.fn(async () => [{ id: 10, sessionId: 1, name: 'main', parentBranchId: null, forkRunId: null, createdAt: 1, archived: false }]),
+  forkFromRun: vi.fn(),
+  switchBranch: vi.fn(),
+}));
+
 vi.mock('../api/sessions', () => ({
-  sessionsApi: {
-    session: vi.fn(async () => ({ session: { id: 1, title: 't', updatedAt: 1, runCount: 0, projectId: 1, archived: false }, runs: [], plans: [] })),
+  sessionsApi: sessionApiMocks,
+}));
+
+vi.mock('../api/kernel', () => ({
+  kernelApi: {
+    snapshot: vi.fn(async () => ({ ready: true, mode: 'code', activeRun: null, lastRun: null, sequence: 1 })),
   },
 }));
 
@@ -111,4 +122,56 @@ it('marks a subagent cancelled when the finish event says so', () => {
     summary: '', error: null, toolCount: 0, inputTokens: null, outputTokens: null, finishedAt: 2,
   } as never);
   expect((useKernelStore.getState().subagents['sa-1'] as { status: string }).status).toBe('cancelled');
+});
+
+
+it('loads session branches together with the selected session detail', async () => {
+  const store = useKernelStore.getState();
+  store.setConnected(true);
+  store.selectSession(1);
+  await store.refreshDetail(1);
+  expect(sessionApiMocks.branches).toHaveBeenCalledWith(1);
+  expect(useKernelStore.getState().branches.map((branch) => branch.name)).toEqual(['main']);
+});
+
+it('forks from a run, immediately switches to the new branch, and refreshes detail', async () => {
+  const branch = { id: 11, sessionId: 1, name: '分支 7', parentBranchId: 10, forkRunId: 7, createdAt: 2, archived: false };
+  sessionApiMocks.forkFromRun.mockResolvedValue(branch);
+  sessionApiMocks.switchBranch.mockResolvedValue({ id: 1, title: 't', updatedAt: 2, runCount: 0, projectId: 1, archived: false, activeBranchId: 11 });
+  const store = useKernelStore.getState();
+  store.setConnected(true);
+  store.selectSession(1);
+  const result = await store.forkFromRun(1, 7);
+  expect(result).toEqual(branch);
+  expect(sessionApiMocks.forkFromRun).toHaveBeenCalledWith(1, 7);
+  expect(sessionApiMocks.switchBranch).toHaveBeenCalledWith(1, 11);
+  expect(sessionApiMocks.session).toHaveBeenCalledWith(1);
+});
+
+it('switches branches through the backend and refreshes the visible lineage', async () => {
+  sessionApiMocks.switchBranch.mockResolvedValue({ id: 1, title: 't', updatedAt: 2, runCount: 0, projectId: 1, archived: false, activeBranchId: 10 });
+  const store = useKernelStore.getState();
+  store.setConnected(true);
+  store.selectSession(1);
+  sessionApiMocks.session.mockClear();
+  await store.switchBranch(1, 10);
+  expect(sessionApiMocks.switchBranch).toHaveBeenCalledWith(1, 10);
+  expect(sessionApiMocks.session).toHaveBeenCalledWith(1);
+});
+
+it('sets a dismissible branch notice when the agent-driven fork completes', () => {
+  const store = useKernelStore.getState();
+  store.applySideEffects({
+    sequence: 9,
+    type: 'branch_forked',
+    sessionId: 1,
+    branchId: 12,
+    branchName: '重构方案对比… · #7',
+    forkRunId: 7,
+    reason: '并行探索替代方案',
+  });
+  const notice = useKernelStore.getState().branchNotice;
+  expect(notice).toMatchObject({ sessionId: 1, branchId: 12, branchName: '重构方案对比… · #7', forkRunId: 7 });
+  useKernelStore.getState().dismissBranchNotice();
+  expect(useKernelStore.getState().branchNotice).toBeNull();
 });

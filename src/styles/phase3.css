@@ -165,6 +165,8 @@
 .change-summary-row strong { color: var(--color-foreground); white-space: nowrap; }
 .change-dir { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .change-actions { margin-left: auto; display: inline-flex; gap: 2px; }
+.change-narrative { padding: 8px 12px; border-bottom: 1px solid var(--color-border-subtle); font-size: var(--text-ui-caption); color: var(--color-foreground); }
+.change-narrative .markdown-body { font-size: inherit; }
 .change-actions .button-ghost { height: 22px; padding: 0 6px; font-size: var(--text-ui-sm); }
 .revert-preview { max-height: 50vh; overflow: auto; display: grid; gap: 4px; margin: 10px 0; font-size: var(--text-ui-sm); color: var(--color-foreground-subtle); }
 .revert-preview p { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; }

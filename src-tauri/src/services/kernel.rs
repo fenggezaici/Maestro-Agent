@@ -163,6 +163,13 @@ fn sum_tokens(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Agent 自主分叉的待执行请求：run 内登记、run 持久化完成后才执行。
+/// 纯内存——进程重启时 run 本身也被打断，请求随 run 失效，不需要落库。
+struct PendingBranchFork {
+    fork_run_id: Option<i64>,
+    reason: String,
+}
+
 struct RuntimeState {
     mode: Mode,
     active_run: Option<RunView>,
@@ -226,6 +233,8 @@ pub struct Kernel {
     /// 运行中插话通道：run_id → 消息队列。`steer_run` 推入，agent 循环
     /// 每轮顶部 drain 注入【用户插话】user 消息（经 saved_upto 自动持久化）。
     steering: StdMutex<HashMap<i64, std::collections::VecDeque<String>>>,
+    /// run_id → 本轮结束后待执行的自主分叉请求。
+    pending_branch_forks: StdMutex<HashMap<i64, PendingBranchFork>>,
 }
 
 impl Kernel {
@@ -273,6 +282,7 @@ impl Kernel {
             memory_extraction: Arc::new(StdMutex::new(
                 crate::services::memory_extraction::ExtractionState::default(),
             )),
+            pending_branch_forks: StdMutex::new(HashMap::new()),
             steering: StdMutex::new(HashMap::new()),
         });
         let _ = kernel.self_ref.set(Arc::downgrade(&kernel));
@@ -304,6 +314,13 @@ impl Kernel {
     fn emit_extensions_changed(&self) {
         if let Ok(mut state) = self.state.try_lock() {
             self.emit_locked(&mut state, EventData::ExtensionsChanged);
+        }
+    }
+
+    /// 变更说明状态翻转的刷新提示：try_lock 争用可丢（下一次写库会再发）。
+    pub(crate) fn emit_change_narrative_ready(&self, run_id: i64) {
+        if let Ok(mut state) = self.state.try_lock() {
+            self.emit_locked(&mut state, EventData::ChangeNarrativeReady { run_id });
         }
     }
 
@@ -560,6 +577,7 @@ impl Kernel {
                 }
             }
         }
+        let (branch_id, parent_run_id) = self.database.run_branch_info(id).await?;
         let run = RunView {
             id,
             session_id,
@@ -569,6 +587,8 @@ impl Kernel {
             output: String::new(),
             error: None,
             created_at: crate::domain::unix_now(),
+            branch_id,
+            parent_run_id,
         };
         let run_root = self.router.workspace_root().await;
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1065,6 +1085,23 @@ impl Kernel {
 
     pub async fn save_run_messages(&self, messages: Vec<RunMessage>) -> AppResult<()> {
         self.database.save_run_messages(messages).await
+    }
+
+    pub async fn save_run_context_projection(
+        &self,
+        run_id: i64,
+        session_id: i64,
+        projection: crate::domain::ContextProjection,
+    ) -> AppResult<()> {
+        self.database
+            .save_run_context_projection(run_id, session_id, projection)
+            .await
+    }
+    pub async fn run_context_projection(
+        &self,
+        run_id: i64,
+    ) -> AppResult<Option<crate::domain::ContextProjection>> {
+        self.database.run_context_projection(run_id).await
     }
 
     pub async fn save_compaction(&self, compaction: ContextCompaction) -> AppResult<()> {
@@ -2862,11 +2899,57 @@ impl Kernel {
         Ok(merge_file_changes(self.database.run_changes(run_id).await?))
     }
 
+    pub async fn change_narrative(
+        &self,
+        run_id: i64,
+    ) -> AppResult<Option<crate::domain::RunChangeNarrative>> {
+        self.database.change_narrative(run_id).await
+    }
+
+    pub async fn record_change_narrative(
+        &self,
+        run_id: i64,
+        session_id: i64,
+        status: String,
+        text: String,
+    ) -> AppResult<()> {
+        self.database
+            .record_change_narrative(run_id, session_id, status, text)
+            .await
+    }
+
+    /// 调度白话变更说明生成（成功收尾且有文件变更的非 Plan 轮次）；
+    /// detached——pending/done/failed 三态落库，失败只进 audit。
+    pub(crate) fn schedule_change_narrative(
+        self: &Arc<Self>,
+        job: crate::services::change_narrative::NarrativeJob,
+    ) {
+        crate::services::change_narrative::schedule(self, job);
+    }
+
+    async fn visible_change_run_ids(&self, session_id: i64) -> AppResult<std::collections::HashSet<i64>> {
+        Ok(self
+            .database
+            .session_detail(session_id)
+            .await?
+            .runs
+            .into_iter()
+            .map(|run| run.id)
+            .collect())
+    }
+
     pub async fn session_run_change_summaries(
         &self,
         session_id: i64,
     ) -> AppResult<Vec<crate::domain::RunChangeSummaryEntry>> {
-        let rows = self.database.session_file_change_rows(session_id).await?;
+        let visible = self.visible_change_run_ids(session_id).await?;
+        let rows = self
+            .database
+            .session_file_change_rows(session_id)
+            .await?
+            .into_iter()
+            .filter(|row| visible.contains(&row.run_id))
+            .collect::<Vec<_>>();
         let mut order: Vec<i64> = Vec::new();
         let mut grouped: std::collections::HashMap<i64, Vec<crate::domain::SessionFileChangeRow>> =
             std::collections::HashMap::new();
@@ -2898,10 +2981,11 @@ impl Kernel {
         &self,
         session_id: i64,
     ) -> AppResult<Vec<crate::domain::RunFileChange>> {
+        let visible = self.visible_change_run_ids(session_id).await?;
         let rows = self.database.session_file_change_rows(session_id).await?;
         Ok(merge_file_changes(
             rows.iter()
-                .filter(|row| row.reverted_at.is_none())
+                .filter(|row| visible.contains(&row.run_id) && row.reverted_at.is_none())
                 .map(|row| row.as_file_change())
                 .collect(),
         ))
@@ -3135,6 +3219,136 @@ impl Kernel {
         self.database.session_detail(session_id).await
     }
 
+    pub async fn list_session_branches(
+        &self,
+        session_id: i64,
+    ) -> AppResult<Vec<crate::domain::SessionBranch>> {
+        self.database.list_session_branches(session_id).await
+    }
+
+    pub async fn fork_session_from_run(
+        &self,
+        session_id: i64,
+        run_id: i64,
+        name: Option<String>,
+    ) -> AppResult<crate::domain::SessionBranch> {
+        let _command = self.commands.lock().await;
+        {
+            let state = self.state.lock().await;
+            if state.shutting_down || state.storage_failed {
+                return Err("Application is shutting down or storage is unavailable".into());
+            }
+        }
+        let branch = self
+            .database
+            .fork_session_from_run(session_id, run_id, name)
+            .await?;
+        self.emit_locked(&mut *self.state.lock().await, EventData::SessionsChanged);
+        Ok(branch)
+    }
+
+    pub async fn switch_session_branch(
+        &self,
+        session_id: i64,
+        branch_id: i64,
+    ) -> AppResult<SessionView> {
+        let _command = self.commands.lock().await;
+        {
+            let state = self.state.lock().await;
+            if state.shutting_down || state.storage_failed {
+                return Err("Application is shutting down or storage is unavailable".into());
+            }
+        }
+        let session = self
+            .database
+            .switch_session_branch(session_id, branch_id)
+            .await?;
+        self.emit_locked(&mut *self.state.lock().await, EventData::SessionsChanged);
+        Ok(session)
+    }
+
+    /// `request_branch_fork` 特殊通道：登记本轮结束后执行的自主分叉。
+    /// 校验 fork 点此时必须已终态、属于本会话且在 active lineage 可见——
+    /// 模型得到的是可自修正的错误而不是静默失败。
+    pub(crate) async fn request_branch_fork(
+        &self,
+        run_id: i64,
+        arguments_json: &str,
+    ) -> AppResult<String> {
+        self.emit_tool(run_id, "request_branch_fork", ToolPhase::Started, "登记分叉请求")
+            .await;
+        let result: AppResult<String> = async {
+            let arguments: serde_json::Value = serde_json::from_str(arguments_json)
+                .map_err(|error| format!("request_branch_fork 参数格式无效：{error}"))?;
+            let reason = arguments
+                .get("reason")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "request_branch_fork 需要非空 reason".to_string())?
+                .to_string();
+            if reason.chars().count() > 256 {
+                return Err("reason 须在 256 字符以内".into());
+            }
+            let fork_run_id = arguments
+                .get("fork_run_id")
+                .and_then(|value| value.as_i64());
+            let run = Self::active_run_locked(&*self.state.lock().await, run_id)?;
+            if let Some(target) = fork_run_id {
+                let detail = self.database.session_detail(run.session_id).await?;
+                let visible = detail.runs.iter().find(|item| item.id == target);
+                match visible {
+                    None => return Err(format!("run {target} 不在当前分支可见路径上，不能作为分叉点")),
+                    Some(item) if item.status == RunStatus::Running => {
+                        return Err("不能从仍在运行的 run 分叉".into())
+                    }
+                    Some(_) => {}
+                }
+                if target == run_id {
+                    return Err("fork_run_id 不能是当前运行中的 run；省略该参数即可从本轮结束点分叉".into());
+                }
+            }
+            {
+                let mut pending = self.pending_branch_forks.lock().unwrap();
+                if pending.contains_key(&run_id) {
+                    return Err("本轮已登记过分叉请求；如需改变，请结束本轮后由用户切换分支".into());
+                }
+                pending.insert(run_id, PendingBranchFork { fork_run_id, reason: reason.clone() });
+            }
+            let payload = serde_json::json!({
+                "forkRunId": fork_run_id,
+                "reason": reason,
+            })
+            .to_string();
+            let _ = self
+                .database
+                .record_tool(run_id, "request_branch_fork".into(), payload.clone(), true)
+                .await;
+            let _ = self
+                .database
+                .record_tool_history(
+                    run_id,
+                    "request_branch_fork".into(),
+                    ToolRouter::history_target("request_branch_fork", arguments_json),
+                )
+                .await;
+            self.emit_tool(run_id, "request_branch_fork", ToolPhase::Finished, &payload)
+                .await;
+            Ok(match fork_run_id {
+                Some(target) => format!(
+                    "分叉请求已登记：本轮结束后将从第 {target} 轮分叉并自动切换到新分支，用户会看到提示。请正常完成本轮收尾，不要重复调用。"
+                ),
+                None => "分叉请求已登记：本轮结束后将从本轮结束点分叉并自动切换到新分支（原主线保持干净），用户会看到提示。请正常完成本轮收尾，不要重复调用。".to_string(),
+            })
+        }
+        .await;
+        if let Err(error) = &result {
+            self.emit_tool(run_id, "request_branch_fork", ToolPhase::Failed, error)
+                .await;
+        }
+        result
+    }
+
     /// `exit_plan_mode` 特殊通道：把模型提交的结构化实施计划转成待确认
     /// PlanCard。它不退出当前 Run——用户在 Run 完成后批准，后端再在下一轮
     /// 实施前完成 Plan→Code 的模式切换。
@@ -3302,6 +3516,21 @@ impl Kernel {
         let _ = self
             .database
             .record_anomaly(run_id, "memory_extraction".into(), detail)
+            .await;
+    }
+
+    /// 白话变更说明审计（action=change_narrative）：与记忆抽取同款静默语义。
+    pub(crate) async fn audit_change_narrative(&self, run_id: i64, detail: String) {
+        let _ = self
+            .database
+            .record_anomaly(run_id, "change_narrative".into(), detail)
+            .await;
+    }
+
+    pub(crate) async fn audit_context_projection(&self, run_id: i64, detail: String) {
+        let _ = self
+            .database
+            .record_anomaly(run_id, "context_projection".into(), detail)
             .await;
     }
 
@@ -3613,6 +3842,33 @@ impl Kernel {
             self.emit_locked(&mut state, EventData::BackendError { message });
             return;
         }
+        // 自主分叉在 run 持久化完成后、终态事件发出前执行：fork 点校验要求
+        // 目标已终态，而此时 finish_run 已落库；同时保证前端收到完成事件时
+        // 分支已经切换，queued start 不会落在旧分支上。仅 completed 执行——
+        // 用户取消/失败意味着"停下来"，不应再被自动换路。
+        let pending_fork = self.pending_branch_forks.lock().unwrap().remove(&run_id);
+        let mut fork_outcome: Option<(String, Result<crate::domain::SessionBranch, String>)> = None;
+        if let Some(request) = pending_fork {
+            if run.status == RunStatus::Completed {
+                let target = request.fork_run_id.unwrap_or(run.id);
+                let name = {
+                    let truncated = request.reason.chars().take(64).collect::<String>();
+                    Some(truncated)
+                };
+                let outcome = async {
+                    let branch = self
+                        .database
+                        .fork_session_from_run(run.session_id, target, name)
+                        .await?;
+                    self.database
+                        .switch_session_branch(run.session_id, branch.id)
+                        .await?;
+                    Ok(branch)
+                }
+                .await;
+                fork_outcome = Some((request.reason.clone(), outcome));
+            }
+        }
         let mut state = self.state.lock().await;
         state.active_run = None;
         state.last_run = Some(run.clone());
@@ -3645,8 +3901,26 @@ impl Kernel {
             let _ = self.database.save_metrics(metrics).await;
         }
         self.write_net.lock().unwrap().remove(&run_id);
-        self.emit_locked(&mut state, EventData::Status { run });
+        self.emit_locked(&mut state, EventData::Status { run: run.clone() });
         self.emit_locked(&mut state, EventData::SessionsChanged);
+        match fork_outcome {
+            Some((reason, Ok(branch))) => {
+                self.emit_locked(&mut state, EventData::BranchForked {
+                    session_id: run.session_id,
+                    branch_id: branch.id,
+                    branch_name: branch.name,
+                    fork_run_id: branch.fork_run_id.unwrap_or(run.id),
+                    reason,
+                });
+                self.emit_locked(&mut state, EventData::SessionsChanged);
+            }
+            Some((_, Err(error))) => {
+                self.emit_locked(&mut state, EventData::BackendError {
+                    message: format!("自主分叉执行失败（对话仍保留在原分支）：{error}"),
+                });
+            }
+            None => {}
+        }
     }
 
     pub async fn list_runs(&self) -> AppResult<Vec<RunView>> {
@@ -4736,6 +5010,8 @@ mod tests {
             output: String::new(),
             error: None,
             created_at: 0,
+            branch_id: None,
+            parent_run_id: None,
         });
         state.control = Some(Control {
             cancel,
@@ -7255,6 +7531,131 @@ line"
 line"
         );
         assert_eq!(cumulative[0].after, "v2");
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_branch_fork_executes_after_completion_and_switches() {
+        let (kernel, events) = test_kernel().await;
+        let session = kernel.create_session(None).await.unwrap();
+        let id = seed_run_in_session(&kernel, session.id, Mode::Code).await;
+        kernel
+            .request_branch_fork(id, r#"{"reason":"用户改变方向，探索替代方案"}"#)
+            .await
+            .unwrap();
+        kernel.finish(id, RunStatus::Completed, None).await;
+
+        let branches = kernel.database.list_session_branches(session.id).await.unwrap();
+        assert_eq!(branches.len(), 2);
+        let forked = branches.iter().find(|branch| branch.parent_branch_id.is_some()).unwrap();
+        assert_eq!(forked.name, "用户改变方向，探索替代方案");
+        assert_eq!(forked.fork_run_id, Some(id));
+        let detail = kernel.session_detail(session.id).await.unwrap();
+        assert_eq!(detail.session.active_branch_id, Some(forked.id));
+        {
+            let events = events.lock().unwrap();
+            assert!(events.iter().any(|event| matches!(
+                &event.data,
+                EventData::BranchForked { branch_id, .. } if *branch_id == forked.id
+            )));
+        }
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_branch_fork_from_earlier_run_excludes_the_requesting_run() {
+        let (kernel, _events) = test_kernel().await;
+        let session = kernel.create_session(None).await.unwrap();
+        let first = seed_terminal_run(&kernel, session.id).await;
+        let id = seed_run_in_session(&kernel, session.id, Mode::Code).await;
+        kernel
+            .request_branch_fork(id, &format!(r#"{{"reason":"方向错误","fork_run_id":{first}}}"#))
+            .await
+            .unwrap();
+        kernel.finish(id, RunStatus::Completed, None).await;
+        let detail = kernel.session_detail(session.id).await.unwrap();
+        let ids = detail.runs.iter().map(|run| run.id).collect::<Vec<_>>();
+        assert_eq!(ids, vec![first], "新分支不应包含发起分叉的那一轮");
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_branch_fork_does_not_execute_when_cancelled_or_failed() {
+        let (kernel, _events) = test_kernel().await;
+        let session = kernel.create_session(None).await.unwrap();
+        let id = seed_run_in_session(&kernel, session.id, Mode::Code).await;
+        kernel
+            .request_branch_fork(id, r#"{"reason":"被取消的分叉"}"#)
+            .await
+            .unwrap();
+        kernel.finish(id, RunStatus::Cancelled, None).await;
+        let branches = kernel.database.list_session_branches(session.id).await.unwrap();
+        assert_eq!(branches.len(), 1, "取消的 run 不得执行分叉");
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_branch_fork_rejects_invalid_fork_points_and_duplicates() {
+        let (kernel, _events) = test_kernel().await;
+        let session = kernel.create_session(None).await.unwrap();
+        let id = seed_run_in_session(&kernel, session.id, Mode::Code).await;
+        assert!(kernel
+            .request_branch_fork(id, r#"{"reason":"x","fork_run_id":9999}"#)
+            .await
+            .is_err());
+        assert!(kernel
+            .request_branch_fork(id, &format!(r#"{{"reason":"x","fork_run_id":{id}}}"#))
+            .await
+            .is_err());
+        assert!(kernel.request_branch_fork(id, r#"{"reason":""}"#).await.is_err());
+        kernel
+            .request_branch_fork(id, r#"{"reason":"第一次"}"#)
+            .await
+            .unwrap();
+        assert!(kernel
+            .request_branch_fork(id, r#"{"reason":"第二次"}"#)
+            .await
+            .is_err());
+        kernel.finish(id, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn branch_change_projections_exclude_sibling_branch_runs() {
+        let (kernel, _) = test_kernel().await;
+        let session = kernel.create_session(None).await.unwrap();
+        let fork_run = seed_terminal_run(&kernel, session.id).await;
+        let branch = kernel
+            .database
+            .fork_session_from_run(session.id, fork_run, None)
+            .await
+            .unwrap();
+        let main_later = seed_terminal_run(&kernel, session.id).await;
+        kernel
+            .database
+            .switch_session_branch(session.id, branch.id)
+            .await
+            .unwrap();
+        let child_run = seed_terminal_run(&kernel, session.id).await;
+        kernel
+            .database
+            .record_file_change(main_later, session.id, "main.ts".into(), 1, 0, "".into(), "main".into())
+            .await
+            .unwrap();
+        kernel
+            .database
+            .record_file_change(child_run, session.id, "child.ts".into(), 1, 0, "".into(), "child".into())
+            .await
+            .unwrap();
+
+        let summaries = kernel.session_run_change_summaries(session.id).await.unwrap();
+        assert_eq!(summaries.iter().map(|entry| entry.run_id).collect::<Vec<_>>(), vec![child_run]);
+        let cumulative = kernel.session_changes(session.id).await.unwrap();
+        assert_eq!(cumulative.iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), vec!["child.ts"]);
+
+        kernel.database.switch_session_branch(session.id, branch.parent_branch_id.unwrap()).await.unwrap();
+        let summaries = kernel.session_run_change_summaries(session.id).await.unwrap();
+        assert_eq!(summaries.iter().map(|entry| entry.run_id).collect::<Vec<_>>(), vec![main_later]);
         kernel.shutdown().await.unwrap();
     }
 

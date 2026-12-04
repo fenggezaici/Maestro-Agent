@@ -63,6 +63,19 @@ pub enum EventData {
         steps: Vec<PlanStep>,
     },
     SessionsChanged,
+    /// Agent 自主分叉在本轮结束后已执行：新分支已创建并切换。UI 应提示
+    /// 用户当前路径已改变；撤销方式就是分支选择器切回原分支。
+    BranchForked {
+        #[serde(rename = "sessionId")]
+        session_id: i64,
+        #[serde(rename = "branchId")]
+        branch_id: i64,
+        #[serde(rename = "branchName")]
+        branch_name: String,
+        #[serde(rename = "forkRunId")]
+        fork_run_id: i64,
+        reason: String,
+    },
     /// A side-effecting tool finished — the workspace tree should re-scan.
     WorkspaceChanged,
     /// The workspace carries project `.maestro/` assets that stay inert until
@@ -78,6 +91,12 @@ pub enum EventData {
     /// MCP server 运行状态变化（启动恢复逐服务回调、手动启停）——扩展页应
     /// 重新拉取 `list_mcp_servers`。无载荷：内容无关，仅作刷新提示。
     ExtensionsChanged,
+    /// 某 run 的白话变更说明状态翻转（pending→done|failed）——变更卡应
+    /// 重新拉取 `run_change_narrative`。无文本载荷，仅作刷新提示。
+    ChangeNarrativeReady {
+        #[serde(rename = "runId")]
+        run_id: i64,
+    },
     /// Connector configuration or health changed. Content-free invalidation;
     /// the Apps view re-pulls `list_connectors` on demand.
     ConnectorsChanged,
@@ -397,6 +416,8 @@ mod tests {
             output: "done".into(),
             error: None,
             created_at: 0,
+            branch_id: None,
+            parent_run_id: None,
         };
         let event = KernelEvent {
             sequence: 8,

@@ -4,7 +4,9 @@ use tauri::{State, WebviewWindow};
 
 use crate::{
     commands::require_main,
-    domain::{AppResult, PlanCard, PlanDecision, ProjectView, SessionDetail, SessionView},
+    domain::{
+        AppResult, PlanCard, PlanDecision, ProjectView, SessionBranch, SessionDetail, SessionView,
+    },
     services::kernel::Kernel,
 };
 
@@ -142,4 +144,47 @@ pub async fn decide_plan(
 ) -> AppResult<PlanCard> {
     require_main(&window)?;
     kernel.decide_plan(session_id, plan_id, decision).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_session_branches(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    session_id: i64,
+) -> AppResult<Vec<SessionBranch>> {
+    require_main(&window)?;
+    kernel.list_session_branches(session_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn fork_session_from_run(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    session_id: i64,
+    run_id: i64,
+    name: Option<String>,
+) -> AppResult<SessionBranch> {
+    require_main(&window)?;
+    kernel.fork_session_from_run(session_id, run_id, name).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn switch_session_branch(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    session_id: i64,
+    branch_id: i64,
+) -> AppResult<SessionView> {
+    require_main(&window)?;
+    kernel.switch_session_branch(session_id, branch_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_run_context_projection(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    run_id: i64,
+) -> AppResult<Option<crate::domain::ContextProjection>> {
+    require_main(&window)?;
+    kernel.run_context_projection(run_id).await
 }

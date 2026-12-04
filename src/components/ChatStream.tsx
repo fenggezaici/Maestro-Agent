@@ -1,7 +1,7 @@
 /// Dumb chat stream: renders conversation turns, tool-call blocks, reasoning
 /// panes and plan cards. Everything arrives as props — no IPC, no stores.
 import { memo, useDeferredValue, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { BrainCircuit, ChevronDown, ChevronRight, Clock3, Copy, Pencil, ThumbsDown, ThumbsUp, WandSparkles, Wrench } from 'lucide-react';
+import { BrainCircuit, ChevronDown, ChevronRight, Clock3, Copy, GitBranchPlus, Pencil, ThumbsDown, ThumbsUp, WandSparkles, Wrench } from 'lucide-react';
 
 import type { ApprovalDecision, CommandScope, ContextCompaction, PersistedPart, PersistedReasoning, PlanCard as Plan, RunView, SubagentView, ToolCallView } from '../api/types';
 import { relativeTime, type ReasoningSegment, type TimelineItem } from '../lib/conversation';
@@ -157,7 +157,7 @@ function partsToTimeline(parts?: PersistedPart[]): TimelineItem[] | undefined {
       : { kind: 'content', text: part.text ?? '' });
 }
 
-const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadingSession, detailTools, detailReasoning, detailParts, liveTools, liveTimeline, plans, reasoningDisplay, theme, preview, messageAttachments, pending, onCopyError, onReviewPlan, onImplementPlan, onRevisePlan, onSelectFile, onEditPrompt, onJumpToTurn, onOpenFile, onResolveApproval, onOpenSubagent, subagentById, runFooter, compactions = [] }: {
+const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadingSession, detailTools, detailReasoning, detailParts, liveTools, liveTimeline, plans, reasoningDisplay, theme, preview, messageAttachments, pending, onCopyError, onReviewPlan, onImplementPlan, onRevisePlan, onSelectFile, onEditPrompt, onForkRun, onJumpToTurn, onOpenFile, onResolveApproval, onOpenSubagent, subagentById, runFooter, compactions = [] }: {
   historyRef: RefObject<HTMLDivElement | null>;
   onScroll: () => void;
   runs: RunView[];
@@ -179,6 +179,7 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
   onRevisePlan: (plan: Plan, feedback: string) => void;
   onSelectFile?: (path: string) => void;
   onEditPrompt?: (text: string) => void;
+  onForkRun?: (run: RunView) => void;
   onJumpToTurn?: (runId: number) => void;
   onOpenFile?: (path: string) => void;
   onOpenSubagent?: (id: string) => void;
@@ -290,6 +291,7 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
             <div className="user-message-actions">
               <button type="button" className="message-action" aria-label={`复制用户消息 ${run.id}`} onClick={async () => { try { await navigator.clipboard.writeText(run.prompt); } catch { onCopyError('Cannot access clipboard'); } }}><Copy size={12} /></button>
               {onEditPrompt && <button type="button" className="message-action" aria-label={`编辑用户消息 ${run.id}`} onClick={() => onEditPrompt(run.prompt)}><Pencil size={12} /></button>}
+              {onForkRun && run.status !== 'running' && <button type="button" className="message-action" aria-label={`从此处分叉 ${run.id}`} title="从此处分叉" onClick={() => onForkRun(run)}><GitBranchPlus size={12} /></button>}
             </div>
           </div>
         {(() => {

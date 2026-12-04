@@ -221,3 +221,17 @@ it('auto-collapses the active work area when streaming finishes and keeps the fi
   expect(screen.getByRole('button', { name: /思考 2 秒/ })).toHaveAttribute('aria-expanded', 'false');
   expect(screen.getByText('最终回复').closest('.execution-body')).toBeNull();
 });
+
+it('exposes fork only for terminal runs and forwards the owning run', () => {
+  const onForkRun = vi.fn();
+  const completed = run('completed', 'answer');
+  render(<ChatStream {...base} runs={[completed]} onForkRun={onForkRun} />);
+  const action = screen.getByRole('button', { name: '从此处分叉 1' });
+  fireEvent.click(action);
+  expect(onForkRun).toHaveBeenCalledWith(completed);
+});
+
+it('does not expose fork for a running run', () => {
+  render(<ChatStream {...base} runs={[run('running')]} onForkRun={vi.fn()} />);
+  expect(screen.queryByRole('button', { name: '从此处分叉 1' })).not.toBeInTheDocument();
+});

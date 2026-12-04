@@ -262,6 +262,112 @@ fn command_state_arguments_use_managed_types() {
     );
 }
 
+/// Top-level keys in the object literal passed to one `invoke` call. This is
+/// deliberately a small source scanner, not a TypeScript parser; it only has
+/// to distinguish `run_id` from `runId` for the command-argument contract.
+fn invoke_payload_keys(command: &str) -> Vec<String> {
+    let dir = repo_root().join("src/api");
+    let mut keys = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("src/api directory") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|value| value.to_str()) != Some("ts") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read api module");
+        let needle = format!("'{command}'");
+        let double_needle = format!("\"{command}\"");
+        let mut positions: Vec<usize> = text
+            .match_indices(&needle)
+            .map(|(index, _)| index)
+            .chain(text.match_indices(&double_needle).map(|(index, _)| index))
+            .collect();
+        positions.sort_unstable();
+        for position in positions {
+            let rest = &text[position..];
+            let Some(open) = rest.find('{') else { continue };
+            let bytes = rest.as_bytes();
+            let mut depth = 1usize;
+            let mut cursor = open + 1;
+            while cursor < bytes.len() && depth > 0 {
+                match bytes[cursor] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 1 && (bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'_') {
+                    let start = cursor;
+                    while cursor < bytes.len()
+                        && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+                    {
+                        cursor += 1;
+                    }
+                    let key = &rest[start..cursor];
+                    let mut lookahead = cursor;
+                    while lookahead < bytes.len() && bytes[lookahead].is_ascii_whitespace() {
+                        lookahead += 1;
+                    }
+                    if lookahead < bytes.len() && bytes[lookahead] == b':' {
+                        keys.push(key.to_string());
+                    }
+                    continue;
+                }
+                cursor += 1;
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn command_macro(command: &str) -> Option<String> {
+    for entry in std::fs::read_dir(manifest_dir().join("src/commands")).expect("commands dir") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|value| value.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read command module");
+        let needle = format!("pub async fn {command}");
+        let Some(position) = text.find(&needle) else {
+            continue;
+        };
+        let before = &text[..position];
+        let start = before.rfind("#[tauri::command")?;
+        if before.len() - start > 240 {
+            return None;
+        }
+        let end = before[start..]
+            .find(']')
+            .map(|offset| start + offset + 1)
+            .unwrap_or(start + "#[tauri::command]".len());
+        return Some(before[start..end].to_string());
+    }
+    None
+}
+
+#[test]
+fn snake_case_payloads_are_explicitly_exposed_as_snake_case() {
+    // Tauri converts snake_case Rust arguments to camelCase unless the command
+    // macro opts into snake_case. Registration/ACL checks cannot catch this:
+    // the command exists, but every dispatch reports a missing argument.
+    let mismatches: Vec<_> = invoked_commands()
+        .into_iter()
+        .filter(|command| {
+            invoke_payload_keys(command)
+                .iter()
+                .any(|key| key.contains('_'))
+        })
+        .filter(|command| {
+            command_macro(command)
+                .is_none_or(|attribute| !attribute.contains("rename_all = \"snake_case\""))
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "webview sends snake_case payload keys to commands without rename_all = \"snake_case\": {mismatches:?}"
+    );
+}
+
 #[test]
 fn every_registered_command_is_reachable_by_the_webview() {
     // The reverse direction: a command nobody calls is either dead code or a

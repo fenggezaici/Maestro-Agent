@@ -102,7 +102,8 @@ impl Database {
 
     pub async fn create_session_in_project(&self, project_id: i64) -> AppResult<SessionView> {
         self.call(move |connection| {
-            let changed = connection
+            let transaction = connection.transaction().map_err(db_error)?;
+            let changed = transaction
                 .execute(
                     "INSERT INTO sessions (title, project_id)
                      SELECT '新会话', ?1 WHERE EXISTS
@@ -113,7 +114,22 @@ impl Database {
             if changed != 1 {
                 return Err("Project is missing or archived".into());
             }
-            read_session_view(connection, connection.last_insert_rowid())
+            let session_id = transaction.last_insert_rowid();
+            transaction
+                .execute(
+                    "INSERT INTO session_branches (session_id, name) VALUES (?1, 'main')",
+                    [session_id],
+                )
+                .map_err(db_error)?;
+            let branch_id = transaction.last_insert_rowid();
+            transaction
+                .execute(
+                    "UPDATE sessions SET active_branch_id = ?2 WHERE id = ?1",
+                    params![session_id, branch_id],
+                )
+                .map_err(db_error)?;
+            transaction.commit().map_err(db_error)?;
+            read_session_view(connection, session_id)
         })
         .await
     }
@@ -421,10 +437,30 @@ impl Database {
             } else {
                 Some(serde_json::to_string(&images).map_err(|error| error.to_string())?)
             };
+            let branch_id: Option<i64> = transaction
+                .query_row(
+                    "SELECT active_branch_id FROM sessions WHERE id = ?1",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            let parent_run_id: Option<i64> = match branch_id {
+                Some(branch) => transaction
+                    .query_row(
+                        "SELECT COALESCE(
+                           (SELECT MAX(id) FROM runs WHERE session_id = ?1 AND branch_id = ?2 AND status != 'running'),
+                           (SELECT fork_run_id FROM session_branches WHERE id = ?2)
+                         )",
+                        params![session_id, branch],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?,
+                None => None,
+            };
             transaction
                 .execute(
-                    "INSERT INTO runs (prompt, mode, status, session_id, images) VALUES (?1, ?2, 'running', ?3, ?4)",
-                    params![prompt, mode.as_str(), session_id, images_json],
+                    "INSERT INTO runs (prompt, mode, status, session_id, images, branch_id, parent_run_id) VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6)",
+                    params![prompt, mode.as_str(), session_id, images_json, branch_id, parent_run_id],
                 )
                 .map_err(db_error)?;
             let id = transaction.last_insert_rowid();
@@ -610,6 +646,144 @@ impl Database {
         self.call(|connection| read_runs(connection, None)).await
     }
 
+    pub async fn run_branch_info(&self, run_id: i64) -> AppResult<(Option<i64>, Option<i64>)> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT branch_id, parent_run_id FROM runs WHERE id = ?1",
+                    [run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(db_error)
+        })
+        .await
+    }
+
+    pub async fn list_session_branches(
+        &self,
+        session_id: i64,
+    ) -> AppResult<Vec<crate::domain::SessionBranch>> {
+        self.call(move |connection| read_session_branches(connection, session_id))
+            .await
+    }
+
+    pub async fn fork_session_from_run(
+        &self,
+        session_id: i64,
+        run_id: i64,
+        name: Option<String>,
+    ) -> AppResult<crate::domain::SessionBranch> {
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(db_error)?;
+            let session = read_session_view(&transaction, session_id)?;
+            if session.archived {
+                return Err("Cannot fork an archived session".into());
+            }
+            let running: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id = ?1 AND status = 'running')",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if running {
+                return Err("Cannot fork while a run is active".into());
+            }
+            let active_branch_id = session
+                .active_branch_id
+                .ok_or_else(|| "Session has no active branch".to_string())?;
+            let (run_session, run_status, run_branch, run_prompt): (i64, String, Option<i64>, String) = transaction
+                .query_row(
+                    "SELECT session_id, status, branch_id, prompt FROM runs WHERE id = ?1",
+                    [run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .map_err(db_error)?;
+            if run_session != session_id {
+                return Err("Run does not belong to this session".into());
+            }
+            if run_status == "running" {
+                return Err("Cannot fork from a running run".into());
+            }
+            let branches = read_session_branches(&transaction, session_id)?;
+            let runs = read_runs(&transaction, Some(session_id))?;
+            let visible = crate::domain::visible_run_ids(active_branch_id, &branches, &runs);
+            if !visible.contains(&run_id) {
+                return Err("Run is not visible from the active branch".into());
+            }
+            let name = name
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| derived_branch_name(&run_prompt, run_id));
+            if name.chars().count() > 64 {
+                return Err("Branch name must contain at most 64 characters".into());
+            }
+            let parent_branch_id = run_branch.or(Some(active_branch_id));
+            transaction
+                .execute(
+                    "INSERT INTO session_branches (session_id,name,parent_branch_id,fork_run_id)
+                     VALUES (?1,?2,?3,?4)",
+                    params![session_id, name, parent_branch_id, run_id],
+                )
+                .map_err(db_error)?;
+            let branch_id = transaction.last_insert_rowid();
+            transaction
+                .execute(
+                    "INSERT INTO audit (run_id, action, detail) VALUES (?1, 'branch_forked', ?2)",
+                    params![run_id, branch_id.to_string()],
+                )
+                .map_err(db_error)?;
+            let branch = read_session_branch(&transaction, branch_id)?;
+            transaction.commit().map_err(db_error)?;
+            Ok(branch)
+        })
+        .await
+    }
+
+    pub async fn switch_session_branch(
+        &self,
+        session_id: i64,
+        branch_id: i64,
+    ) -> AppResult<SessionView> {
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(db_error)?;
+            read_session_view(&transaction, session_id)?;
+            let branch = read_session_branch(&transaction, branch_id)?;
+            if branch.session_id != session_id {
+                return Err("Branch does not belong to this session".into());
+            }
+            if branch.archived {
+                return Err("Cannot switch to an archived branch".into());
+            }
+            let running: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id = ?1 AND status = 'running')",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if running {
+                return Err("Cannot switch branches while a run is active".into());
+            }
+            transaction
+                .execute(
+                    "UPDATE sessions SET active_branch_id = ?2, updated_at = unixepoch() WHERE id = ?1",
+                    params![session_id, branch_id],
+                )
+                .map_err(db_error)?;
+            transaction
+                .execute(
+                    "INSERT INTO audit (run_id, action, detail) VALUES (NULL, 'branch_switched', ?1)",
+                    [branch_id.to_string()],
+                )
+                .map_err(db_error)?;
+            let session = read_session_view(&transaction, session_id)?;
+            transaction.commit().map_err(db_error)?;
+            Ok(session)
+        })
+        .await
+    }
+
     pub async fn list_sessions(&self) -> AppResult<Vec<SessionView>> {
         self.call(|connection| {
             let mut statement = connection
@@ -748,7 +922,13 @@ impl Database {
                     }
                 }
             }
-            Ok(SessionDetail { session, runs, plans, metrics, tools, compactions, run_messages, reasoning, parts, run_images })
+            let branches = read_session_branches(connection, session_id)?;
+            let detail = SessionDetail { session: session.clone(), runs, plans, metrics, tools, compactions, run_messages, reasoning, parts, run_images };
+            Ok(crate::domain::filter_detail_to_branch(
+                detail,
+                &branches,
+                session.active_branch_id,
+            ))
         }).await
     }
 
@@ -923,6 +1103,42 @@ impl Database {
                 )
                 .map_err(db_error)?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn save_run_context_projection(
+        &self,
+        run_id: i64,
+        session_id: i64,
+        projection: crate::domain::ContextProjection,
+    ) -> AppResult<()> {
+        self.call(move |connection| {
+            let json = serde_json::to_string(&projection).map_err(|e| e.to_string())?;
+            let replayed = serde_json::to_string(&projection.replayed_run_ids).map_err(|e| e.to_string())?;
+            connection.execute(
+                "INSERT INTO run_contexts (run_id,session_id,schema_version,projection_json,system_hash,prompt_hash,tools_hash,compaction_operation_id,replayed_run_ids,estimated_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(run_id) DO UPDATE SET projection_json=excluded.projection_json,system_hash=excluded.system_hash,prompt_hash=excluded.prompt_hash,tools_hash=excluded.tools_hash,compaction_operation_id=excluded.compaction_operation_id,replayed_run_ids=excluded.replayed_run_ids,estimated_tokens=excluded.estimated_tokens",
+                params![run_id,session_id,projection.schema_version,json,projection.system_hash,projection.prompt_hash,projection.tools_hash,projection.compaction_operation_id,replayed,projection.estimated_tokens as i64],
+            ).map_err(db_error)?;
+            Ok(())
+        }).await
+    }
+
+    pub async fn run_context_projection(
+        &self,
+        run_id: i64,
+    ) -> AppResult<Option<crate::domain::ContextProjection>> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT projection_json FROM run_contexts WHERE run_id=?1",
+                    [run_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(db_error)?
+                .map(|json| serde_json::from_str(&json).map_err(|e| e.to_string()))
+                .transpose()
         })
         .await
     }
@@ -1316,6 +1532,42 @@ impl Database {
                     files: row.get(0)?, additions: row.get(1)?, deletions: row.get(2)?, state: row.get(3)?,
                 }),
             ).map_err(db_error)
+        }).await
+    }
+
+    pub async fn change_narrative(
+        &self,
+        run_id: i64,
+    ) -> AppResult<Option<crate::domain::RunChangeNarrative>> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT run_id,status,text FROM run_change_narratives WHERE run_id=?1",
+                    [run_id],
+                    |row| {
+                        Ok(crate::domain::RunChangeNarrative {
+                            run_id: row.get(0)?,
+                            status: row.get(1)?,
+                            text: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(db_error)
+        })
+        .await
+    }
+
+    pub async fn record_change_narrative(
+        &self,
+        run_id: i64,
+        session_id: i64,
+        status: String,
+        text: String,
+    ) -> AppResult<()> {
+        self.call(move |connection| {
+            connection.execute("INSERT INTO run_change_narratives (run_id,session_id,status,text) VALUES (?1,?2,?3,?4) ON CONFLICT(run_id) DO UPDATE SET status=excluded.status,text=excluded.text", params![run_id,session_id,status,text]).map_err(db_error)?;
+            Ok(())
         }).await
     }
 
@@ -1944,7 +2196,7 @@ fn read_metrics(connection: &Connection, session_id: i64) -> AppResult<Vec<RunMe
 }
 
 const SESSION_COLUMNS: &str = "s.id, s.title, s.updated_at,
-     (SELECT COUNT(*) FROM runs WHERE session_id = s.id), s.project_id, (s.archived_at IS NOT NULL)";
+     (SELECT COUNT(*) FROM runs WHERE session_id = s.id), s.project_id, (s.archived_at IS NOT NULL), s.active_branch_id";
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionView> {
     Ok(SessionView {
@@ -1954,6 +2206,7 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionView> {
         run_count: row.get(3)?,
         project_id: row.get(4)?,
         archived: row.get(5)?,
+        active_branch_id: row.get(6)?,
     })
 }
 
@@ -2029,6 +2282,67 @@ fn subagent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentView> {
     })
 }
 
+fn derived_branch_name(prompt: &str, run_id: i64) -> String {
+    let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return format!("分支 {run_id}");
+    }
+    let suffix = format!(" · #{run_id}");
+    let suffix_len = suffix.chars().count();
+    let budget = 64usize.saturating_sub(suffix_len + 1);
+    let total = collapsed.chars().count();
+    let mut title = collapsed.chars().take(budget).collect::<String>();
+    if total > budget && budget > 0 {
+        title.pop();
+        title.push('…');
+    }
+    format!("{title}{suffix}")
+}
+
+fn session_branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::domain::SessionBranch> {
+    Ok(crate::domain::SessionBranch {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        name: row.get(2)?,
+        parent_branch_id: row.get(3)?,
+        fork_run_id: row.get(4)?,
+        created_at: row.get(5)?,
+        archived: row.get(6)?,
+    })
+}
+
+fn read_session_branches(
+    connection: &Connection,
+    session_id: i64,
+) -> AppResult<Vec<crate::domain::SessionBranch>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id, session_id, name, parent_branch_id, fork_run_id, created_at,
+                    (archived_at IS NOT NULL)
+             FROM session_branches WHERE session_id = ?1 ORDER BY id",
+        )
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map([session_id], session_branch_row)
+        .map_err(db_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+}
+
+fn read_session_branch(
+    connection: &Connection,
+    id: i64,
+) -> AppResult<crate::domain::SessionBranch> {
+    connection
+        .query_row(
+            "SELECT id, session_id, name, parent_branch_id, fork_run_id, created_at,
+                    (archived_at IS NOT NULL)
+             FROM session_branches WHERE id = ?1",
+            [id],
+            session_branch_row,
+        )
+        .map_err(db_error)
+}
+
 fn read_session_view(connection: &Connection, id: i64) -> AppResult<SessionView> {
     connection
         .query_row(
@@ -2041,9 +2355,9 @@ fn read_session_view(connection: &Connection, id: i64) -> AppResult<SessionView>
 
 fn read_runs(connection: &Connection, session_id: Option<i64>) -> AppResult<Vec<RunView>> {
     let query = if session_id.is_some() {
-        "SELECT id, session_id, prompt, mode, status, output, error, created_at FROM runs WHERE session_id = ?1 ORDER BY id"
+        "SELECT id, session_id, prompt, mode, status, output, error, created_at, branch_id, parent_run_id FROM runs WHERE session_id = ?1 ORDER BY id"
     } else {
-        "SELECT id, session_id, prompt, mode, status, output, error, created_at FROM runs WHERE ?1 IS NULL ORDER BY id DESC LIMIT 50"
+        "SELECT id, session_id, prompt, mode, status, output, error, created_at, branch_id, parent_run_id FROM runs WHERE ?1 IS NULL ORDER BY id DESC LIMIT 50"
     };
     let mut statement = connection.prepare(query).map_err(db_error)?;
     let rows = statement
@@ -2072,6 +2386,8 @@ fn read_runs(connection: &Connection, session_id: Option<i64>) -> AppResult<Vec<
                 output: row.get(5)?,
                 error: row.get(6)?,
                 created_at: row.get(7)?,
+                branch_id: row.get(8)?,
+                parent_run_id: row.get(9)?,
             })
         })
         .map_err(db_error)?;
@@ -2113,9 +2429,9 @@ fn initialize(path: PathBuf) -> AppResult<Connection> {
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(db_error)?;
-    if version > 23 {
+    if version > 26 {
         return Err(format!(
-            "Database schema {version} is newer than supported version 23"
+            "Database schema {version} is newer than supported version 26"
         ));
     }
     connection
@@ -2536,6 +2852,46 @@ fn initialize(path: PathBuf) -> AppResult<Connection> {
             )
             .map_err(db_error)?;
     }
+    if version < 24 {
+        transaction.execute_batch("CREATE TABLE IF NOT EXISTS run_change_narratives (run_id INTEGER PRIMARY KEY REFERENCES runs(id), session_id INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','done','failed')), text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT (unixepoch())); PRAGMA user_version = 24;").map_err(db_error)?;
+    }
+    if version < 25 {
+        transaction.execute_batch("CREATE TABLE IF NOT EXISTS run_contexts (run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, session_id INTEGER NOT NULL, schema_version INTEGER NOT NULL, projection_json TEXT NOT NULL, system_hash TEXT NOT NULL, prompt_hash TEXT NOT NULL, tools_hash TEXT, compaction_operation_id TEXT, replayed_run_ids TEXT NOT NULL, estimated_tokens INTEGER, created_at INTEGER NOT NULL DEFAULT (unixepoch())); PRAGMA user_version = 25;").map_err(db_error)?;
+    }
+    if version < 26 {
+        transaction.execute_batch(
+            "CREATE TABLE session_branches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                parent_branch_id INTEGER REFERENCES session_branches(id) ON DELETE SET NULL,
+                fork_run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+                created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                archived_at INTEGER
+             );
+             CREATE INDEX session_branches_session ON session_branches(session_id, id);
+             ALTER TABLE sessions ADD COLUMN active_branch_id INTEGER;
+             ALTER TABLE runs ADD COLUMN branch_id INTEGER REFERENCES session_branches(id) ON DELETE SET NULL;
+             ALTER TABLE runs ADD COLUMN parent_run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL;
+             INSERT INTO session_branches (session_id, name)
+               SELECT id, 'main' FROM sessions;
+             UPDATE sessions SET active_branch_id = (
+               SELECT id FROM session_branches WHERE session_id = sessions.id AND name = 'main'
+             );
+             UPDATE runs SET branch_id = (
+               SELECT id FROM session_branches WHERE session_id = runs.session_id AND name = 'main'
+             );
+             UPDATE runs SET parent_run_id = (
+               SELECT MAX(prev.id) FROM runs prev
+               WHERE prev.session_id = runs.session_id
+                 AND prev.branch_id = runs.branch_id
+                 AND prev.id < runs.id
+                 AND prev.status != 'running'
+             );
+             CREATE INDEX runs_branch ON runs(branch_id, id);
+             PRAGMA user_version = 26;"
+        ).map_err(db_error)?;
+    }
     transaction.execute("UPDATE plan_cards SET status = 'invalidated' WHERE status = 'pending' AND run_id IN (SELECT id FROM runs WHERE status = 'running')", []).map_err(db_error)?;
     transaction
         .execute(
@@ -2571,6 +2927,24 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    async fn finish_test_run(database: &Database, id: i64, session_id: i64) {
+        database
+            .finish_run(RunView {
+                id,
+                session_id,
+                prompt: "test".into(),
+                mode: Mode::Code,
+                status: RunStatus::Completed,
+                output: "done".into(),
+                error: None,
+                created_at: 0,
+                branch_id: None,
+                parent_run_id: None,
+            })
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn concurrent_requests_are_serialized_and_committed() {
         let database = Arc::new(Database::open(":memory:".into()).await.unwrap());
@@ -2600,6 +2974,8 @@ mod tests {
                         output: "done".into(),
                         error: None,
                         created_at: 0,
+                        branch_id: None,
+                        parent_run_id: None,
                     })
                     .await
                     .unwrap();
@@ -2708,6 +3084,8 @@ mod tests {
                 output: "persisted".into(),
                 error: None,
                 created_at: 0,
+                branch_id: None,
+                parent_run_id: None,
             })
             .await
             .unwrap();
@@ -2765,6 +3143,8 @@ mod tests {
             output: "first result".into(),
             error: None,
             created_at: 0,
+            branch_id: None,
+            parent_run_id: None,
         };
         database.finish_run(run.clone()).await.unwrap();
         assert!(database
@@ -2816,6 +3196,11 @@ mod tests {
                          ALTER TABLE run_messages DROP COLUMN thinking;
                          ALTER TABLE run_messages DROP COLUMN is_error;
                          ALTER TABLE runs DROP COLUMN images;
+                         DROP INDEX runs_branch;
+                         ALTER TABLE runs DROP COLUMN parent_run_id;
+                         ALTER TABLE runs DROP COLUMN branch_id;
+                         ALTER TABLE sessions DROP COLUMN active_branch_id;
+                         DROP TABLE session_branches;
                          DROP TABLE trusted_workspaces;
                          DROP TABLE approval_rules;
                          PRAGMA user_version = 13;",
@@ -2855,7 +3240,7 @@ mod tests {
                 "missing {column}"
             );
         }
-        assert_eq!(version, 23);
+        assert_eq!(version, 26);
         reopened.shutdown().await.unwrap();
     }
 
@@ -2884,6 +3269,11 @@ mod tests {
                          ALTER TABLE run_messages DROP COLUMN thinking;
                          ALTER TABLE run_messages DROP COLUMN is_error;
                          ALTER TABLE runs DROP COLUMN images;
+                         DROP INDEX runs_branch;
+                         ALTER TABLE runs DROP COLUMN parent_run_id;
+                         ALTER TABLE runs DROP COLUMN branch_id;
+                         ALTER TABLE sessions DROP COLUMN active_branch_id;
+                         DROP TABLE session_branches;
                          DROP TABLE trusted_workspaces;
                          DROP TABLE approval_rules;
                          PRAGMA user_version = 12;",
@@ -2915,7 +3305,7 @@ mod tests {
             has_parts, 1,
             "run_parts must be created when upgrading from v12"
         );
-        assert_eq!(version, 23);
+        assert_eq!(version, 26);
         reopened.shutdown().await.unwrap();
     }
 
@@ -2927,7 +3317,7 @@ mod tests {
         database
             .call(|connection| {
                 connection
-                    .pragma_update(None, "user_version", 24)
+                    .pragma_update(None, "user_version", 27)
                     .map_err(db_error)
             })
             .await
@@ -3017,6 +3407,356 @@ mod tests {
             PlanStatus::Approved
         );
         reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v26_backfills_main_branch_and_run_lineage() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("branches.sqlite3");
+        let database = Database::open(path.clone()).await.unwrap();
+        let session = database.create_session().await.unwrap();
+        let first = database
+            .create_run_in_session(session.id, "first".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        database
+            .finish_run(RunView {
+                id: first,
+                session_id: session.id,
+                prompt: "first".into(),
+                mode: Mode::Code,
+                status: RunStatus::Completed,
+                output: "done".into(),
+                error: None,
+                created_at: 0,
+                branch_id: None,
+                parent_run_id: None,
+            })
+            .await
+            .unwrap();
+        let second = database
+            .create_run_in_session(session.id, "second".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        database.shutdown().await.unwrap();
+
+        let reopened = Database::open(path).await.unwrap();
+        let (main_count, active_matches, first_branch, first_parent, second_branch, second_parent) = reopened
+            .call(move |connection| {
+                let main_count: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM session_branches WHERE session_id=?1 AND name='main'",
+                    [session.id], |row| row.get(0)).map_err(db_error)?;
+                let active_matches: bool = connection.query_row(
+                    "SELECT active_branch_id=(SELECT id FROM session_branches WHERE session_id=?1 AND name='main') FROM sessions WHERE id=?1",
+                    [session.id], |row| row.get(0)).map_err(db_error)?;
+                let row = |run_id: i64| -> rusqlite::Result<(Option<i64>, Option<i64>)> {
+                    connection.query_row("SELECT branch_id,parent_run_id FROM runs WHERE id=?1", [run_id], |row| Ok((row.get(0)?,row.get(1)?)))
+                };
+                let (first_branch, first_parent) = row(first).map_err(db_error)?;
+                let (second_branch, second_parent) = row(second).map_err(db_error)?;
+                Ok((main_count, active_matches, first_branch, first_parent, second_branch, second_parent))
+            })
+            .await
+            .unwrap();
+        assert_eq!(main_count, 1);
+        assert!(active_matches);
+        assert!(first_branch.is_some());
+        assert_eq!(first_parent, None);
+        assert_eq!(second_branch, first_branch);
+        assert_eq!(second_parent, Some(first));
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrating_a_v25_database_backfills_main_branch_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v25.sqlite3");
+        let database = Database::open(path.clone()).await.unwrap();
+        let session = database.create_session().await.unwrap();
+        let first = database
+            .create_run_in_session(session.id, "first".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        database
+            .finish_run(RunView {
+                id: first,
+                session_id: session.id,
+                prompt: "first".into(),
+                mode: Mode::Code,
+                status: RunStatus::Completed,
+                output: "done".into(),
+                error: None,
+                created_at: 0,
+                branch_id: None,
+                parent_run_id: None,
+            })
+            .await
+            .unwrap();
+        let second = database
+            .create_run_in_session(session.id, "second".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        database
+            .call(|connection| {
+                connection
+                    .execute_batch(
+                        "DROP INDEX runs_branch;
+                         ALTER TABLE runs DROP COLUMN parent_run_id;
+                         ALTER TABLE runs DROP COLUMN branch_id;
+                         ALTER TABLE sessions DROP COLUMN active_branch_id;
+                         DROP TABLE session_branches;
+                         PRAGMA user_version = 25;",
+                    )
+                    .map_err(db_error)
+            })
+            .await
+            .unwrap();
+        database.shutdown().await.unwrap();
+
+        let reopened = Database::open(path).await.unwrap();
+        let detail = reopened.session_detail(session.id).await.unwrap();
+        assert!(detail.session.active_branch_id.is_some());
+        assert_eq!(detail.runs.len(), 2);
+        assert_eq!(detail.runs[0].branch_id, detail.session.active_branch_id);
+        assert_eq!(detail.runs[0].parent_run_id, None);
+        assert_eq!(detail.runs[1].branch_id, detail.session.active_branch_id);
+        assert_eq!(detail.runs[1].parent_run_id, Some(first));
+        assert_eq!(detail.runs[1].id, second);
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_detail_filters_to_the_active_branch_lineage() {
+        let database = Database::open(":memory:".into()).await.unwrap();
+        let session = database.create_session().await.unwrap();
+        let first = database
+            .create_run_in_session(session.id, "fork point".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        database
+            .finish_run(RunView {
+                id: first,
+                session_id: session.id,
+                prompt: "fork point".into(),
+                mode: Mode::Code,
+                status: RunStatus::Completed,
+                output: "done".into(),
+                error: None,
+                created_at: 0,
+                branch_id: None,
+                parent_run_id: None,
+            })
+            .await
+            .unwrap();
+        let fork_branch = database
+            .call(move |connection| {
+                connection.execute(
+                    "INSERT INTO session_branches (session_id,name,parent_branch_id,fork_run_id)
+                     VALUES (?1,'experiment',(SELECT active_branch_id FROM sessions WHERE id=?1),?2)",
+                    params![session.id, first],
+                ).map_err(db_error)?;
+                Ok(connection.last_insert_rowid())
+            })
+            .await
+            .unwrap();
+        let main_continue = database
+            .create_run_in_session(session.id, "main continues".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        database
+            .call(move |connection| {
+                connection
+                    .execute(
+                        "UPDATE sessions SET active_branch_id=?2 WHERE id=?1",
+                        params![session.id, fork_branch],
+                    )
+                    .map_err(db_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let branch_run = database
+            .create_run_in_session(
+                session.id,
+                "branch continues".into(),
+                Mode::Code,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let detail = database.session_detail(session.id).await.unwrap();
+        let ids = detail.runs.iter().map(|run| run.id).collect::<Vec<_>>();
+        assert_eq!(ids, vec![first, branch_run]);
+        assert!(!ids.contains(&main_continue));
+        assert_eq!(detail.runs[1].branch_id, Some(fork_branch));
+        assert_eq!(detail.runs[1].parent_run_id, Some(first));
+        database.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_creates_branch_without_copying_or_switching() {
+        let database = Database::open(":memory:".into()).await.unwrap();
+        let session = database.create_session().await.unwrap();
+        let first = database
+            .create_run_in_session(session.id, "first".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        finish_test_run(&database, first, session.id).await;
+        let second = database
+            .create_run_in_session(session.id, "second".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        finish_test_run(&database, second, session.id).await;
+        let main_branch = database
+            .session_detail(session.id)
+            .await
+            .unwrap()
+            .session
+            .active_branch_id
+            .unwrap();
+
+        let branch = database
+            .fork_session_from_run(session.id, first, Some("experiment".into()))
+            .await
+            .unwrap();
+        assert_eq!(branch.name, "experiment");
+        assert_eq!(branch.parent_branch_id, Some(main_branch));
+        assert_eq!(branch.fork_run_id, Some(first));
+        assert_eq!(database.list_runs().await.unwrap().len(), 2);
+        assert_eq!(
+            database
+                .session_detail(session.id)
+                .await
+                .unwrap()
+                .session
+                .active_branch_id,
+            Some(main_branch)
+        );
+
+        let switched = database
+            .switch_session_branch(session.id, branch.id)
+            .await
+            .unwrap();
+        assert_eq!(switched.active_branch_id, Some(branch.id));
+        let third = database
+            .create_run_in_session(session.id, "third".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        let detail = database.session_detail(session.id).await.unwrap();
+        let third_view = detail.runs.iter().find(|run| run.id == third).unwrap();
+        assert_eq!(third_view.branch_id, Some(branch.id));
+        assert_eq!(third_view.parent_run_id, Some(first));
+        assert_eq!(
+            detail.runs.iter().map(|run| run.id).collect::<Vec<_>>(),
+            vec![first, third]
+        );
+        database.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_without_an_explicit_name_derives_a_short_semantic_name() {
+        let database = Database::open(":memory:".into()).await.unwrap();
+        let session = database.create_session().await.unwrap();
+        let first = database
+            .create_run_in_session(
+                session.id,
+                "重构会话生命周期
+并补充并发回归测试，这个标题远远超过了分支名称应该展示的长度".into(),
+                Mode::Code,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        finish_test_run(&database, first, session.id).await;
+        let branch = database
+            .fork_session_from_run(session.id, first, None)
+            .await
+            .unwrap();
+        assert!(branch.name.contains("重构会话生命周期"));
+        assert!(!branch.name.contains('\n'));
+        assert!(branch.name.chars().count() <= 64);
+        assert_ne!(branch.name, format!("分支 {first}"));
+        database.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_and_switch_reject_running_or_hidden_fork_points() {
+        let database = Database::open(":memory:".into()).await.unwrap();
+        let session = database.create_session().await.unwrap();
+        let first = database
+            .create_run_in_session(session.id, "first".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        assert!(database
+            .fork_session_from_run(session.id, first, None)
+            .await
+            .is_err());
+        finish_test_run(&database, first, session.id).await;
+        let branch = database
+            .fork_session_from_run(session.id, first, None)
+            .await
+            .unwrap();
+        assert!(database
+            .switch_session_branch(session.id, branch.id + 999)
+            .await
+            .is_err());
+
+        let continued = database
+            .create_run_in_session(session.id, "main continues".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        finish_test_run(&database, continued, session.id).await;
+        database
+            .switch_session_branch(session.id, branch.id)
+            .await
+            .unwrap();
+        assert!(database
+            .fork_session_from_run(session.id, continued, None)
+            .await
+            .is_err());
+        database.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_branched_session_cascades_without_foreign_key_failure() {
+        let database = Database::open(":memory:".into()).await.unwrap();
+        let session = database.create_session().await.unwrap();
+        let first = database
+            .create_run_in_session(session.id, "first".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        finish_test_run(&database, first, session.id).await;
+        let branch = database
+            .fork_session_from_run(session.id, first, None)
+            .await
+            .unwrap();
+        database
+            .switch_session_branch(session.id, branch.id)
+            .await
+            .unwrap();
+        let second = database
+            .create_run_in_session(session.id, "branch".into(), Mode::Code, Vec::new())
+            .await
+            .unwrap();
+        finish_test_run(&database, second, session.id).await;
+        database.delete_session(session.id).await.unwrap();
+        let counts = database
+            .call(|connection| {
+                let branches: i64 = connection
+                    .query_row("SELECT COUNT(*) FROM session_branches", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(db_error)?;
+                let runs: i64 = connection
+                    .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+                    .map_err(db_error)?;
+                Ok((branches, runs))
+            })
+            .await
+            .unwrap();
+        assert_eq!(counts, (0, 0));
+        database.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -3219,6 +3959,8 @@ mod tests {
                 output: "done".into(),
                 error: None,
                 created_at: 0,
+                branch_id: None,
+                parent_run_id: None,
             })
             .await
             .unwrap();
@@ -3560,6 +4302,38 @@ mod tests {
             database.session_detail(1).await.unwrap().runs[0].output,
             "answer"
         );
+        database.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_context_projection_roundtrips() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("context.sqlite3"))
+            .await
+            .unwrap();
+        database.call(|connection| {
+            connection.execute_batch("INSERT INTO sessions(id,title,project_id) VALUES(1,'s',1); INSERT INTO runs(id,prompt,mode,status,session_id) VALUES(1,'p','code','running',1);").map_err(db_error)
+        }).await.unwrap();
+        let projection = crate::domain::ContextProjection::new(
+            vec![
+                crate::domain::ChatMessage::text("system", "policy"),
+                crate::domain::ChatMessage::text("user", "prompt"),
+            ],
+            vec![],
+            None,
+            42,
+        );
+        let hash = projection.prompt_hash.clone();
+        database
+            .save_run_context_projection(1, 1, projection)
+            .await
+            .unwrap();
+        let loaded = database.run_context_projection(1).await.unwrap().unwrap();
+        assert_eq!(loaded.prompt_hash, hash);
+        assert_ne!(loaded.system_hash, loaded.prompt_hash);
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.message_refs.len(), loaded.messages.len());
+        assert_eq!(loaded.estimated_tokens, 42);
         database.shutdown().await.unwrap();
     }
 

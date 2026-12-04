@@ -72,6 +72,20 @@ it('folds the completed execution process and keeps only the final answer outsid
   expect(screen.getByText(/建议保留公共 API/)).toBeInTheDocument();
 });
 
+it('renders a settled plan as a compact summary and expands the full text on demand', () => {
+  render(<PreviewApp />);
+  const card = screen.getByLabelText('计划审批 203');
+  expect(within(card).getByText('已批准')).toBeInTheDocument();
+  expect(within(card).getByText('已批准的静态计划示例：默认以紧凑摘要卡保留在时间线中。')).toBeInTheDocument();
+  expect(within(card).getByText('收敛 BridgeSession 所有权边界。')).toBeInTheDocument();
+  expect(within(card).queryByText('补齐并发生命周期回归测试。')).not.toBeInTheDocument();
+  expect(within(card).getByText('3 步 · 1 个文件')).toBeInTheDocument();
+  fireEvent.click(within(card).getByRole('button', { name: '查看全文' }));
+  expect(within(card).getByText('补齐并发生命周期回归测试。')).toBeInTheDocument();
+  expect(within(card).getByRole('button', { name: /审查 Diff/ })).toBeInTheDocument();
+  expect(within(card).queryByRole('button', { name: '实施计划' })).not.toBeInTheDocument();
+});
+
 it('supports search, settings and navigation without pretending unsupported backend features work', () => {
   render(<PreviewApp />);
   fireEvent.change(screen.getByLabelText('搜索会话'), { target: { value: 'Refactor' } });

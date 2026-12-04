@@ -65,6 +65,10 @@ pub struct RunView {
     pub output: String,
     pub error: Option<String>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<i64>,
 }
 
 /// One ordered piece of a run's timeline, mirroring ZCode's message parts:
@@ -117,6 +121,20 @@ pub struct SessionView {
     pub updated_at: i64,
     pub run_count: i64,
     pub project_id: i64,
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_branch_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranch {
+    pub id: i64,
+    pub session_id: i64,
+    pub name: String,
+    pub parent_branch_id: Option<i64>,
+    pub fork_run_id: Option<i64>,
+    pub created_at: i64,
     pub archived: bool,
 }
 

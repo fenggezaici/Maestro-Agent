@@ -23,9 +23,9 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     adapters::llm::{ChatConfig, LlmProvider, StreamEvent, TurnOutcome},
     domain::{
-        AppResult, ChatMessage, ContextCompaction, ExtensionKind, Mode, RunMessage, RunMetrics,
-        RunStatus, RunView, SessionDetail, SubagentStatus, SubagentTokenKind, SubagentView,
-        ToolCallSpec, ToolCallView, ToolPhase, ToolSpec,
+        AppResult, ChatMessage, ContextCompaction, ContextMessageRef, ExtensionKind, Mode,
+        RunMessage, RunMetrics, RunStatus, RunView, SessionDetail, SubagentStatus,
+        SubagentTokenKind, SubagentView, ToolCallSpec, ToolCallView, ToolPhase, ToolSpec,
     },
     services::{
         kernel::Kernel,
@@ -112,6 +112,10 @@ const BEHAVIOR_HINT: &str = "# 行为规范\n\
 - 如实汇报：测试没过就说没过并附输出，步骤被跳过就明说，完成且验证过才说完成。\n\
 - 汇报命令失败时必须区分「未执行」与「已执行但失败」；不得把 shell stderr 解释为权限拦截，不得仅凭权限拒绝推断 PATH/程序缺失。PATH 结论必须有 where/which 或等价直接证据；证据链只列真实调用过的命令并保留原始错误关键原文。
 \n- 有专用工具就不用 shell：读文件用 read_file、搜索用 grep_files/glob_files、列目录用 list_dir；多个无依赖的调用放同一轮并行执行。";
+
+const BRANCH_HINT: &str = "# 分支管理
+- 会话分支由你自动管理，用户通常不会手动操作。仅在以下情况调用 request_branch_fork（一轮至多一次，谨慎使用）：用户中途改变方向且当前路径的探索成果值得保留；或你判断应并行探索另一个方案再对比。普通任务推进、计划修订、小范围修正都不要分叉。
+- 分叉在本轮结束后才执行并自动切换，原分支完整保留；省略 fork_run_id 表示从本轮结束点分叉。分叉后用一两句话告知用户发生了什么，不要表现得像什么都没变。";
 
 /// 语气与输出：对齐 Claude Code「Tone and style」+ ZCode Harness 的可点击引用。
 const TONE_HINT: &str = "# 语气与输出\n\
@@ -314,11 +318,11 @@ pub fn replay_budget_bytes(context_window: Option<u64>) -> usize {
 
 /// Conversation assembly: system policy for the run's mode plus prior
 /// completed turns of the same session within a window-derived byte budget.
-pub fn conversation(
+fn conversation_impl(
     detail: &SessionDetail,
     run: &RunView,
     context_window: Option<u64>,
-) -> Vec<ChatMessage> {
+) -> (Vec<ChatMessage>, Vec<ContextMessageRef>, Vec<i64>, Vec<i64>) {
     let policy = match run.mode {
         Mode::Plan => "你处于计划模式。只读工具直接执行；白名单只读命令（git/rg/cat/ls 等）经 run_command 严格 argv/no-shell 直接执行。写文件、补丁、非白名单命令与非只读扩展工具不可用，也不得声称已应用变更或已执行。修改类任务在完成只读调研后必须调用 exit_plan_mode 提交结构化实施计划（含 title/summary/steps，必要时含建议 diffs），然后简短说明并结束本轮；纯问答或解释类任务不需要调用。",
         Mode::Code => "你处于 Code 模式。读操作和写文件/补丁直接执行；只有危险命令会挂起等待批准，安全命令直接执行——以工具结果为准，不得声称已应用未成功的修改。",
@@ -328,7 +332,13 @@ pub fn conversation(
     };
     let mut messages = vec![ChatMessage::text(
         "system",
-        format!("{IDENTITY}\n{policy}\n{SANDBOX_HINT}\n{SUBAGENT_HINT}\n{TASK_PLAN_HINT}\n{BEHAVIOR_HINT}\n{TONE_HINT}\n{HISTORY_HINT}"),
+        format!("{IDENTITY}\n{policy}\n{SANDBOX_HINT}\n{SUBAGENT_HINT}\n{TASK_PLAN_HINT}\n{BEHAVIOR_HINT}\n{BRANCH_HINT}\n{TONE_HINT}\n{HISTORY_HINT}"),
+    )];
+    let mut message_refs = vec![ContextMessageRef::synthetic(
+        &messages[0].role,
+        &messages[0].content,
+        None,
+        None,
     )];
     let latest = detail
         .compactions
@@ -339,14 +349,13 @@ pub fn conversation(
         .map(|compaction| compaction.through_run_id)
         .unwrap_or(0);
     if let Some(compaction) = latest {
-        messages.push(ChatMessage::text(
-            "system",
-            format!(
-                "[上下文压缩摘要]
+        let content = format!(
+            "[上下文压缩摘要]
 {}",
-                compaction.summary
-            ),
-        ));
+            compaction.summary
+        );
+        message_refs.push(ContextMessageRef::synthetic("system", &content, None, None));
+        messages.push(ChatMessage::text("system", content));
     }
     let prior: Vec<_> = detail
         .runs
@@ -358,8 +367,10 @@ pub fn conversation(
                 && item.status != RunStatus::Running
         })
         .collect();
+    let candidate_ids: Vec<i64> = prior.iter().map(|item| item.id).collect();
     let mut budget = replay_budget_bytes(context_window);
     let mut included = Vec::new();
+    let mut replayed_run_ids = Vec::new();
     for item in prior.into_iter().rev().take(32) {
         let summary = tool_summary(detail, item.id);
         let mut output = item.output.clone();
@@ -404,6 +415,7 @@ pub fn conversation(
             break;
         }
         budget -= size;
+        replayed_run_ids.push(item.id);
         included.push((item, output, summary, run_messages));
     }
     // 图片回放预算：仅最近 2 个含图用户轮保留 images（每轮最多 4 张）——
@@ -436,6 +448,12 @@ pub fn conversation(
                 prompt_text.push_str("\n[本轮曾附图片，因上下文预算未回放]");
             }
         }
+        message_refs.push(ContextMessageRef::synthetic(
+            "user",
+            &prompt_text,
+            Some(item.id),
+            None,
+        ));
         let mut user_message = ChatMessage::text("user", prompt_text);
         user_message.images = user_images;
         messages.push(user_message);
@@ -445,6 +463,12 @@ pub fn conversation(
                     .tool_calls
                     .as_ref()
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
+                message_refs.push(ContextMessageRef::synthetic(
+                    &message.role,
+                    &message.content,
+                    Some(message.run_id),
+                    Some(message.seq),
+                ));
                 messages.push(ChatMessage {
                     role: message.role.clone(),
                     content: message.content.clone(),
@@ -490,12 +514,22 @@ pub fn conversation(
         {
             body.push_str(&format!("\n[错误：{error}]"));
         }
+        message_refs.push(ContextMessageRef::synthetic(
+            "assistant",
+            &body,
+            Some(item.id),
+            None,
+        ));
         messages.push(ChatMessage::text("assistant", body));
         if run_messages.is_empty() && !summary.is_empty() {
-            messages.push(ChatMessage::text(
+            let content = format!("上一轮实际执行过的工具（供参考，不要当作新任务）：\n{summary}");
+            message_refs.push(ContextMessageRef::synthetic(
                 "system",
-                format!("上一轮实际执行过的工具（供参考，不要当作新任务）：\n{summary}"),
+                &content,
+                Some(item.id),
+                None,
             ));
+            messages.push(ChatMessage::text("system", content));
         }
     }
     // 当前轮图片全量携带（validate 已限 ≤8 张）——这是用户刚刚粘贴/选择的
@@ -506,8 +540,30 @@ pub fn conversation(
         .get(&run.id)
         .filter(|images| !images.is_empty())
         .cloned();
+    message_refs.push(ContextMessageRef::synthetic(
+        &current.role,
+        &current.content,
+        Some(run.id),
+        None,
+    ));
     messages.push(current);
-    messages
+    let omitted_run_ids = candidate_ids
+        .into_iter()
+        .filter(|id| !replayed_run_ids.contains(id))
+        .collect();
+    // Inclusion discovery walks newest-first for budget eviction, but audit
+    // metadata is easier to reason about in conversation order.
+    replayed_run_ids.reverse();
+    (messages, message_refs, replayed_run_ids, omitted_run_ids)
+}
+
+/// Back-compatible message-only facade used by existing tests and callers.
+pub fn conversation(
+    detail: &SessionDetail,
+    run: &RunView,
+    context_window: Option<u64>,
+) -> Vec<ChatMessage> {
+    conversation_impl(detail, run, context_window).0
 }
 
 fn tool_summary(detail: &SessionDetail, run_id: i64) -> String {
@@ -547,19 +603,25 @@ fn truncate_middle(text: &str, max: usize) -> String {
 /// Same as `conversation`, plus the architecture contract (user-drawn rules
 /// enforced by Rust) and a bounded block of earlier child reports so a
 /// follow-up turn can still cite what subagents found in previous runs.
-pub fn conversation_with_reports(
-    detail: &SessionDetail,
-    run: &RunView,
+fn insert_context_sections(
+    mut messages: Vec<ChatMessage>,
+    mut message_refs: Vec<ContextMessageRef>,
     reports: &str,
-    context_window: Option<u64>,
     architecture_brief: &str,
     extra_context: &[String],
-) -> Vec<ChatMessage> {
-    let mut messages = conversation(detail, run, context_window);
+) -> (Vec<ChatMessage>, Vec<ContextMessageRef>) {
     if !reports.trim().is_empty() {
+        message_refs.insert(
+            1,
+            ContextMessageRef::synthetic("system", reports, None, None),
+        );
         messages.insert(1, ChatMessage::text("system", reports));
     }
     if !architecture_brief.trim().is_empty() {
+        message_refs.insert(
+            1,
+            ContextMessageRef::synthetic("system", architecture_brief, None, None),
+        );
         messages.insert(
             1,
             ChatMessage::text("system", architecture_brief.to_string()),
@@ -568,10 +630,135 @@ pub fn conversation_with_reports(
     // 动态上下文块（项目指令/环境快照）：插在架构契约之前，保持声明顺序。
     for block in extra_context.iter().rev() {
         if !block.trim().is_empty() {
+            message_refs.insert(1, ContextMessageRef::synthetic("system", block, None, None));
             messages.insert(1, ChatMessage::text("system", block.clone()));
         }
     }
-    messages
+    (messages, message_refs)
+}
+
+pub fn conversation_with_reports(
+    detail: &SessionDetail,
+    run: &RunView,
+    reports: &str,
+    context_window: Option<u64>,
+    architecture_brief: &str,
+    extra_context: &[String],
+) -> Vec<ChatMessage> {
+    project_conversation(
+        detail,
+        run,
+        reports,
+        context_window,
+        architecture_brief,
+        extra_context,
+    )
+    .messages
+}
+
+fn label_system_sections(
+    projection: &mut crate::domain::ContextProjection,
+    reports: &str,
+    architecture_brief: &str,
+    extra_context: &[String],
+) {
+    for (ordinal, section) in projection.system_sections.iter_mut().enumerate() {
+        section.name = if ordinal == 0 {
+            "base_policy".into()
+        } else if section.content.starts_with("[上下文压缩摘要]") {
+            "compaction_summary".into()
+        } else if section.content == MEMORY_HINT {
+            "memory_hint".into()
+        } else if section.content.starts_with("Contents of MEMORY.md") {
+            "memory_index".into()
+        } else if !reports.trim().is_empty() && section.content == reports {
+            "subagent_reports".into()
+        } else if !architecture_brief.trim().is_empty() && section.content == architecture_brief {
+            "architecture_brief".into()
+        } else if extra_context
+            .first()
+            .is_some_and(|block| section.content == *block)
+        {
+            "project_instructions".into()
+        } else if extra_context
+            .get(1)
+            .is_some_and(|block| section.content == *block)
+        {
+            "environment_snapshot".into()
+        } else {
+            format!("system_context_{ordinal}")
+        };
+    }
+}
+
+fn align_actual_message_refs(
+    actual: &[ChatMessage],
+    baseline: &[ChatMessage],
+    baseline_refs: &[ContextMessageRef],
+    current_run_id: i64,
+) -> Vec<ContextMessageRef> {
+    let mut start = 0usize;
+    actual
+        .iter()
+        .map(|message| {
+            let found = (start..baseline.len()).find(|index| {
+                baseline[*index].role == message.role && baseline[*index].content == message.content
+            });
+            if let Some(index) = found {
+                start = index + 1;
+                baseline_refs[index].clone()
+            } else {
+                ContextMessageRef::synthetic(
+                    &message.role,
+                    &message.content,
+                    if message.role == "user" {
+                        Some(current_run_id)
+                    } else {
+                        None
+                    },
+                    None,
+                )
+            }
+        })
+        .collect()
+}
+
+pub fn project_conversation(
+    detail: &SessionDetail,
+    run: &RunView,
+    reports: &str,
+    context_window: Option<u64>,
+    architecture_brief: &str,
+    extra_context: &[String],
+) -> crate::domain::ContextProjection {
+    let (base, message_refs, replayed_run_ids, omitted_run_ids) =
+        conversation_impl(detail, run, context_window);
+    let (messages, message_refs) = insert_context_sections(
+        base,
+        message_refs,
+        reports,
+        architecture_brief,
+        extra_context,
+    );
+    let compaction = detail
+        .compactions
+        .iter()
+        .rev()
+        .find(|item| item.status == "completed")
+        .map(|item| item.operation_id.clone());
+    let estimated_tokens = estimate_tokens(&messages);
+    {
+        let mut projection = crate::domain::ContextProjection::with_message_refs(
+            messages,
+            replayed_run_ids,
+            compaction,
+            estimated_tokens,
+            message_refs,
+        );
+        projection.omitted_run_ids = omitted_run_ids;
+        label_system_sections(&mut projection, reports, architecture_brief, extra_context);
+        projection
+    }
 }
 
 /// 每轮动态环境快照：cwd/平台/shell/日期/模型/git 状态——对齐三家通用做法
@@ -2302,7 +2489,8 @@ pub(crate) async fn run(
             load_agent_instructions(run_root.as_deref()).await,
             env_snapshot(run_root.as_deref(), &config).await,
         ];
-        let mut messages = conversation_with_reports(&detail, &run, &reports, config.context_window, &architecture_brief, &extra_context);
+        let projection0 = project_conversation(&detail, &run, &reports, config.context_window, &architecture_brief, &extra_context);
+        let mut messages = projection0.messages.clone();
         // 项目记忆：启用且有工作区时注入说明段与索引（每轮重读磁盘——本会话
         // 新写的记忆下一轮即可见，优于 ZCode 的会话级缓存语义）。
         let memory_dir = if config.memory_enabled {
@@ -2312,16 +2500,21 @@ pub(crate) async fn run(
         } else {
             None
         };
+        let mut message_refs = projection0.message_refs.clone();
         if let Some(dir) = memory_dir.as_deref() {
+            message_refs.insert(
+                1,
+                ContextMessageRef::synthetic("system", MEMORY_HINT, None, None),
+            );
             messages.insert(1, ChatMessage::text("system", MEMORY_HINT));
             if let Some(index) = crate::adapters::memory::load_index(dir) {
-                messages.insert(
+                let content = format!("Contents of MEMORY.md (user's auto-memory index, persists across conversations):
+{index}");
+                message_refs.insert(
                     2,
-                    ChatMessage::text(
-                        "system",
-                        format!("Contents of MEMORY.md (user's auto-memory index, persists across conversations):\n{index}"),
-                    ),
+                    ContextMessageRef::synthetic("system", &content, None, None),
                 );
+                messages.insert(2, ChatMessage::text("system", content));
             }
         }
         let mut saved_upto = messages.len();
@@ -2330,6 +2523,9 @@ pub(crate) async fn run(
         if memory_dir.is_some() {
             tools.extend(kernel.memory_tools(run.mode).await);
         }
+        let baseline_messages = messages.clone();
+        let baseline_refs = message_refs;
+        let tools_hash = crate::domain::context::hash_tool_specs(&tools);
         let provider = kernel.llm_provider(&config);
         let mut last_input_tokens: Option<u64> = None;
         let mut compaction_failures = 0u32;
@@ -2348,6 +2544,8 @@ pub(crate) async fn run(
         // 一个 Plan Run 只能提交一个待确认实施计划；重复调用会被明确拒绝，
         // 修订应发生在用户反馈后的下一轮 Run。
         let mut exit_plan_submitted = false;
+        let mut branch_fork_requested = false;
+        let mut projection_saved = false;
         loop {
             if kernel.is_cancelled(run.id).await {
                 return Ok(false);
@@ -2391,6 +2589,40 @@ pub(crate) async fn run(
                 )
                 .await?;
                 saved_upto = messages.len();
+            }
+            if !projection_saved {
+                let compaction_operation_id = kernel
+                    .latest_compaction(run.session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|item| item.operation_id)
+                    .or_else(|| projection0.compaction_operation_id.clone());
+                let actual_refs = align_actual_message_refs(
+                    &messages,
+                    &baseline_messages,
+                    &baseline_refs,
+                    run.id,
+                );
+                let mut projection = crate::domain::ContextProjection::with_message_refs(
+                    messages.clone(),
+                    projection0.replayed_run_ids.clone(),
+                    compaction_operation_id,
+                    estimate_tokens(&messages),
+                    actual_refs,
+                );
+                projection.omitted_run_ids = projection0.omitted_run_ids.clone();
+                label_system_sections(&mut projection, &reports, &architecture_brief, &extra_context);
+                projection.tools_hash = Some(tools_hash.clone());
+                if let Err(error) = kernel
+                    .save_run_context_projection(run.id, run.session_id, projection.for_storage())
+                    .await
+                {
+                    kernel
+                        .audit_context_projection(run.id, format!("快照落库失败：{error}"))
+                        .await;
+                }
+                projection_saved = true;
             }
             // Watch the cancel signal outside the provider: "stop" must work
             // even if a provider ignores the receiver while awaiting bytes.
@@ -2590,6 +2822,16 @@ pub(crate) async fn run(
                         }
                         Err(reason) => results[index] = Some(Err(reason)),
                     }
+                } else if call.name == "request_branch_fork" {
+                    if branch_fork_requested {
+                        results[index] = Some(Err("本轮已经登记过分叉请求；分叉会在本轮结束后执行".into()));
+                        continue;
+                    }
+                    let result = kernel.request_branch_fork(run.id, &call.arguments).await;
+                    if result.is_ok() {
+                        branch_fork_requested = true;
+                    }
+                    results[index] = Some(result.map(|text| (text, Vec::new())));
                 } else if call.name == "exit_plan_mode" {
                     if exit_plan_submitted {
                         results[index] = Some(Err("本轮已经提交过实施计划；如需修改，请等待用户反馈后在下一轮提交修订版".into()));
@@ -2738,6 +2980,21 @@ pub(crate) async fn run(
                 run_id: run.id,
                 session_id: run.session_id,
                 workspace_root: root,
+                config: config.clone(),
+            });
+        }
+        // 白话变更说明：仅当本 run 留有文件变更才花这一次 LLM 调用——
+        // run_changes 读的是已落库的净差，无变更直接跳过（连 pending 行都不写）。
+        if !kernel
+            .run_changes(run.id)
+            .await
+            .map(|changes| changes.is_empty())
+            .unwrap_or(true)
+        {
+            kernel.schedule_change_narrative(crate::services::change_narrative::NarrativeJob {
+                run_id: run.id,
+                session_id: run.session_id,
+                prompt: run.prompt.clone(),
                 config: config.clone(),
             });
         }
@@ -3044,6 +3301,8 @@ mod tests {
             output: output.into(),
             error: None,
             created_at: 1,
+            branch_id: Some(1),
+            parent_run_id: None,
         };
         let current = RunView {
             id: 2,
@@ -3054,6 +3313,8 @@ mod tests {
             output: String::new(),
             error: None,
             created_at: 2,
+            branch_id: Some(1),
+            parent_run_id: Some(1),
         };
         let detail = SessionDetail {
             reasoning: Default::default(),
@@ -3066,6 +3327,7 @@ mod tests {
                 run_count: 2,
                 project_id: 1,
                 archived: false,
+                active_branch_id: Some(1),
             },
             runs: vec![prior],
             plans: Vec::new(),
@@ -3122,6 +3384,17 @@ mod tests {
         assert!(!messages
             .iter()
             .any(|message| message.content.contains("上一轮实际执行过的工具")));
+        let projection = project_conversation(&detail, &current, "", None, "", &[]);
+        assert_eq!(projection.messages.len(), projection.message_refs.len());
+        assert!(projection.message_refs.iter().any(|reference| {
+            reference.role == "tool" && reference.run_id == Some(1) && reference.seq == Some(1)
+        }));
+        assert!(projection.message_refs.iter().any(|reference| {
+            reference.role == "user" && reference.run_id == Some(1) && reference.seq.is_none()
+        }));
+        assert!(projection.message_refs.iter().any(|reference| {
+            reference.role == "user" && reference.run_id == Some(2) && reference.seq.is_none()
+        }));
     }
 
     #[test]
@@ -3145,6 +3418,44 @@ mod tests {
         assert!(!messages
             .iter()
             .any(|message| message.content.contains("上一轮任务")));
+    }
+
+    #[test]
+    fn projection_records_replayed_runs_and_matches_legacy_messages() {
+        let (detail, current) = fixture(RunStatus::Completed, "done");
+        let projection = project_conversation(&detail, &current, "REPORTS", None, "BRIEF", &[]);
+        assert_eq!(
+            serde_json::to_value(&projection.messages).unwrap(),
+            serde_json::to_value(conversation_with_reports(
+                &detail,
+                &current,
+                "REPORTS",
+                None,
+                "BRIEF",
+                &[]
+            ))
+            .unwrap()
+        );
+        assert_eq!(projection.replayed_run_ids, vec![1]);
+        assert!(projection.omitted_run_ids.is_empty());
+        assert!(projection.compaction_operation_id.is_none());
+        assert!(!projection.prompt_hash.is_empty());
+        assert!(projection
+            .system_sections
+            .iter()
+            .any(|section| section.content.contains("REPORTS")));
+        assert!(projection
+            .system_sections
+            .iter()
+            .any(|section| section.name == "base_policy"));
+        assert!(projection
+            .system_sections
+            .iter()
+            .any(|section| section.name == "subagent_reports"));
+        assert!(projection
+            .system_sections
+            .iter()
+            .any(|section| section.name == "architecture_brief"));
     }
 
     #[test]
@@ -3202,6 +3513,8 @@ mod tests {
                 output: "answer".into(),
                 error: None,
                 created_at,
+                branch_id: Some(1),
+                parent_run_id: None,
             })
             .collect();
         detail.runs = priors;
@@ -3219,6 +3532,8 @@ mod tests {
             output: String::new(),
             error: None,
             created_at: 5,
+            branch_id: Some(1),
+            parent_run_id: Some(3),
         };
         let messages = conversation(&detail, &current, None);
         let find = |needle: &str| {

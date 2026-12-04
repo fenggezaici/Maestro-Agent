@@ -34,6 +34,8 @@ export interface RunView {
   error: string | null;
   /** Unix seconds; absent in older fixtures/mocks. */
   createdAt?: number;
+  branchId?: number | null;
+  parentRunId?: number | null;
 }
 
 export interface Snapshot {
@@ -50,6 +52,17 @@ export interface SessionView {
   updatedAt: number;
   runCount: number;
   projectId: number;
+  archived: boolean;
+  activeBranchId?: number | null;
+}
+
+export interface SessionBranch {
+  id: number;
+  sessionId: number;
+  name: string;
+  parentBranchId: number | null;
+  forkRunId: number | null;
+  createdAt: number;
   archived: boolean;
 }
 
@@ -192,10 +205,12 @@ export type KernelEvent = { sequence: number } & (
   | { type: 'plan_updated'; plan: PlanCard }
   | { type: 'task_plan_updated'; runId: number; sessionId: number; steps: PlanStep[] }
   | { type: 'sessions_changed' }
+  | { type: 'branch_forked'; sessionId: number; branchId: number; branchName: string; forkRunId: number; reason: string }
   | { type: 'workspace_changed' }
   | { type: 'workspace_trust_required'; path: string; assets: string[] }
   | { type: 'workspace_trusted'; path: string }
   | { type: 'extensions_changed' }
+  | { type: 'change_narrative_ready'; runId: number }
   | { type: 'connectors_changed' }
   | { type: 'connector_resource_updated'; connectorId: number; resourceType: string; resourceKey: string; syncedAt: number }
   | { type: 'tool_call'; runId: number; tool: string; phase: 'started' | 'awaiting_approval' | 'finished' | 'failed' | 'blocked'; detail: string; subagentId?: string }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, File, FileCode2, FileJson, FileText, Loader2, RotateCcw } from 'lucide-react';
-import type { RunChangeSummary, RunFileChange } from '../api/changes';
+import { ChevronDown, ChevronRight, File, FileCode2, FileJson, FileText, Loader2, RotateCcw, Sparkles } from 'lucide-react';
+import type { RunChangeNarrative, RunChangeSummary, RunFileChange } from '../api/changes';
+import MarkdownMessage from './MarkdownMessage';
 
 function Icon({ path }: { path: string }) {
   const ext = path.split('.').pop()?.toLowerCase() ?? '';
@@ -10,8 +11,9 @@ function Icon({ path }: { path: string }) {
   return <File size={14} />;
 }
 
-export default function ChangeSummaryCard({ summary, changes, loading, error, running, onExpand, onReview, onOpen, onRevert }: {
-  summary: RunChangeSummary; changes: RunFileChange[]; loading: boolean; error: string | null; running: boolean;
+export default function ChangeSummaryCard({ summary, changes, narrative, light, loading, error, running, onExpand, onReview, onOpen, onRevert }: {
+  summary: RunChangeSummary; changes: RunFileChange[]; narrative?: RunChangeNarrative | null; light?: boolean;
+  loading: boolean; error: string | null; running: boolean;
   onExpand: () => void; onReview: (path: string) => void; onOpen: (path: string) => void; onRevert: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -37,6 +39,8 @@ export default function ChangeSummaryCard({ summary, changes, loading, error, ru
       </button>
     </div>
     {open && <div className="change-summary-list">
+      {narrative?.status === 'pending' && <div className="change-summary-empty"><Loader2 size={13} className="spin" /><Sparkles size={13} />正在生成变更说明…</div>}
+      {narrative?.status === 'done' && narrative.text && <div className="change-narrative"><MarkdownMessage content={narrative.text} light={light === true} /></div>}
       {loading ? <div className="change-summary-empty"><Loader2 size={13} className="spin" />正在读取变更明细…</div>
         : error ? <div className="change-summary-empty" role="alert">{error}</div>
         : changes.length === 0 ? <div className="change-summary-empty">暂无变更明细</div>

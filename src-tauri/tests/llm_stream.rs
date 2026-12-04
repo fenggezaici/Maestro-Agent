@@ -776,6 +776,8 @@ fn history_is_session_scoped_and_the_current_user_message_is_inserted_once() {
         output: String::new(),
         error: None,
         created_at: 0,
+        branch_id: Some(1),
+        parent_run_id: Some(1),
     };
     let prior = RunView {
         id: 1,
@@ -801,6 +803,7 @@ fn history_is_session_scoped_and_the_current_user_message_is_inserted_once() {
             run_count: 2,
             project_id: 1,
             archived: false,
+            active_branch_id: Some(1),
         },
         runs: vec![prior, foreign, current.clone()],
         plans: Vec::new(),

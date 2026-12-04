@@ -15,7 +15,7 @@ pub struct DebugFakeStream {
 /// e2e 注入面：造一条真 running run 并持续注入流式 Content 事件。
 /// 只在 debug 构建可用——release 里固定返回错误。
 #[cfg(debug_assertions)]
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn debug_start_fake_stream(
     kernel: State<'_, Arc<Kernel>>,
     session_id: Option<i64>,
@@ -28,7 +28,7 @@ pub async fn debug_start_fake_stream(
 }
 
 #[cfg(not(debug_assertions))]
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn debug_start_fake_stream(
     _kernel: State<'_, Arc<Kernel>>,
     _session_id: Option<i64>,

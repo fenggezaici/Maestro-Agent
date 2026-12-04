@@ -22,8 +22,8 @@ export interface CatalogModel {
 export const fetchModelsApi = (provider: ProviderId | (string & {}), baseUrl: string, apiKey?: string) =>
   invoke<FetchedModel[]>('fetch_models', {
     provider: wireProvider(provider),
-    baseUrl,
-    apiKey: apiKey?.trim() || null,
+    base_url: baseUrl,
+    api_key: apiKey?.trim() || null,
     credential_provider: provider,
   });
 

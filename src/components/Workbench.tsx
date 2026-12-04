@@ -3,7 +3,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import * as Popover from '@radix-ui/react-popover';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bot, BrainCircuit, ChartNoAxesColumnIncreasing, Check, ChevronDown, Clock3, Code2, Copy, FolderGit2, GitBranch, GitBranchPlus, LayoutGrid, HelpCircle, ListChecks, ListTodo, Monitor, Moon, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Paperclip, Plus, Puzzle, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, Sun, WandSparkles, Zap } from 'lucide-react';
-import type { Mode, PlanCard as Plan, PlanDecision, PlanStep, ProjectView, RunView, SessionDetail, SessionView, Snapshot, RunMetrics } from '../api/types';
+import type { Mode, PlanCard as Plan, PlanDecision, PlanStep, ProjectView, RunView, SessionBranch, SessionDetail, SessionView, Snapshot, RunMetrics } from '../api/types';
 import CollapsibleBlock from './CollapsibleBlock';
 import MaestroLogo from './MaestroLogo';
 import TaskPlanPanel from './TaskPlanPanel';
@@ -14,9 +14,10 @@ import type { ActiveFile, ChangeScope, ListTab } from './RightPanel';
 import { Choice, IconButton } from './ui';
 import WorkbenchLayout from './WorkbenchLayout';
 import ProjectSessions from './ProjectSessions';
+import BranchSwitcher from './BranchSwitcher';
 import { createEmptyDashboard, createMockDashboard, type DashboardData } from './activityMock';
 import { activitySnapshotApi } from '../api/activity';
-import { previewRevertRunChangesApi, revertRunChangesApi, runChangesApi, sessionChangesApi, sessionRunChangeSummariesApi, type RevertPreview, type RunChangeSummary, type RunFileChange } from '../api/changes';
+import { previewRevertRunChangesApi, revertRunChangesApi, runChangeNarrativeApi, runChangesApi, sessionChangesApi, sessionRunChangeSummariesApi, type RevertPreview, type RunChangeNarrative, type RunChangeSummary, type RunFileChange } from '../api/changes';
 import ChangeSummaryCard from './ChangeSummaryCard';
 import RevertChangesDialog from './RevertChangesDialog';
 import { lineDiff } from '../lib/lineDiff';
@@ -87,7 +88,9 @@ export interface WorkbenchController {
   lastChangedPath?: string | null;
   /** Bumped on workspace_changed; refreshes live change summaries. */
   workspaceTick?: number;
-  detail: SessionDetail | null; runs: RunView[]; loadingSession: boolean; pending: boolean; error: string | null;
+  /** Per-run change-narrative invalidation ticks (change_narrative_ready). */
+  narrativeTicks?: Record<number, number>;
+  detail: SessionDetail | null; branches?: SessionBranch[]; runs: RunView[]; loadingSession: boolean; pending: boolean; error: string | null;
   metrics?: Record<number, RunMetrics>;
   selectSession: (id: number | null) => void;
   selectProject?: (id: number | null) => void;
@@ -100,6 +103,8 @@ export interface WorkbenchController {
   setSessionArchived?: (sessionId: number, archived: boolean) => unknown;
   renameSession?: (sessionId: number, title: string) => unknown;
   deleteSession?: (sessionId: number) => unknown;
+  forkFromRun?: (sessionId: number, runId: number) => Promise<SessionBranch | undefined>;
+  switchBranch?: (sessionId: number, branchId: number) => Promise<SessionView | undefined>;
   start: (prompt: string, images?: string[]) => Promise<number | undefined>;
   cancel: (id: number) => unknown;
   pendingQuestion?: { runId: number; requestId: string; questions: import('../api/types').UserQuestion[] } | null;
@@ -115,6 +120,9 @@ export interface WorkbenchController {
   architectureTrace?: import('../api/types').ArchitectureTrace | null;
   /** Untrusted `.maestro/` assets awaiting a trust decision. */
   trustPrompt?: import('../api/types').WorkspaceTrustStatus | null;
+  /** Agent 自主分叉执行完成后的用户提示；sessionId 匹配当前会话时展示。 */
+  branchNotice?: { sessionId: number; branchId: number; branchName: string; forkRunId: number; reason: string } | null;
+  dismissBranchNotice?: () => void;
   trustWorkspace?: (path: string) => Promise<void>;
   refreshTrustStatus?: () => Promise<void>;
   dismissTrustPrompt?: () => void;
@@ -247,6 +255,9 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const [turnChanges, setTurnChanges] = useState<Record<number, RunFileChange[]>>(() => preview ? mockTurnChanges : {});
   const [turnChangesLoading, setTurnChangesLoading] = useState<Record<number, boolean>>({});
   const [turnChangesError, setTurnChangesError] = useState<Record<number, string | null>>({});
+  const [turnNarratives, setTurnNarratives] = useState<Record<number, RunChangeNarrative>>({});
+  const narrativeTicks = c.narrativeTicks ?? {};
+  const narrativeSeen = useRef<Record<number, number>>({});
   const [sessionChanges, setSessionChanges] = useState<RunFileChange[]>(() => preview ? mockSessionChanges : []);
   const [changeScope, setChangeScopeState] = useState<ChangeScope>(() => {
     try { return localStorage.getItem('maestro.ui.changeScope') === 'session' ? 'session' : 'latest'; } catch { return 'latest'; }
@@ -407,6 +418,23 @@ export default function Workbench({ controller: c, source = 'live', projects: su
       .catch(() => setTurnChangesError((current) => ({ ...current, [runId]: '读取变更明细失败' })))
       .finally(() => setTurnChangesLoading((current) => ({ ...current, [runId]: false })));
   }, [turnChanges, turnChangesLoading]);
+
+  const loadNarrative = useCallback((runId: number) => {
+    void runChangeNarrativeApi(runId)
+      .then((row) => { if (row) setTurnNarratives((current) => ({ ...current, [runId]: row })); })
+      .catch(() => { /* 说明缺失不阻塞卡片——静默 */ });
+  }, []);
+
+  // change_narrative_ready 事件经 store tick 转发：状态翻转即定点重拉。
+  useEffect(() => {
+    if (preview) return;
+    for (const [key, tick] of Object.entries(narrativeTicks)) {
+      const runId = Number(key);
+      if (narrativeSeen.current[runId] === tick) continue;
+      narrativeSeen.current[runId] = tick;
+      loadNarrative(runId);
+    }
+  }, [narrativeTicks, preview, loadNarrative]);
 
   useEffect(() => {
     if (preview || changeScope !== 'latest' || !focusedRun || focusedRun.status === 'running') return;
@@ -689,12 +717,18 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
   const handleResolveApproval = useCallback((runId: number, decision: Parameters<NonNullable<typeof c.resolveApproval>>[1], commandScope?: Parameters<NonNullable<typeof c.resolveApproval>>[2], feedback?: string) => {
     void c.resolveApproval?.(runId, decision, commandScope, feedback);
   }, [c.resolveApproval]);
+  const handleForkRun = useCallback((run: RunView) => {
+    if (preview || !c.forkFromRun || c.selectedSessionId == null) return;
+    void c.forkFromRun(c.selectedSessionId, run.id);
+  }, [c.forkFromRun, c.selectedSessionId, preview]);
+
   const renderRunFooter = useCallback((run: RunView) => {
     const summary = turnSummaries[run.id];
     if (!summary || summary.files === 0 || run.status === 'running' || run.sessionId !== c.selectedSessionId) return null;
     return <ChangeSummaryCard summary={summary} changes={turnChanges[run.id] ?? []}
+      narrative={turnNarratives[run.id] ?? null} light={theme === 'light'}
       loading={turnChangesLoading[run.id] === true} error={turnChangesError[run.id] ?? null} running={running}
-      onExpand={() => { if (!preview) loadRunChanges(run.id); }}
+      onExpand={() => { if (!preview) { loadRunChanges(run.id); loadNarrative(run.id); } }}
       onReview={(path) => {
         if (!preview) loadRunChanges(run.id);
         setListTab('changes'); setReviewOpen(true);
@@ -702,7 +736,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
       }}
       onOpen={openWorkspaceFile}
       onRevert={() => { if (!preview) previewRevert(run.id); }} />;
-  }, [turnSummaries, turnChanges, turnChangesLoading, turnChangesError, running, preview, loadRunChanges, openWorkspaceFile, previewRevert, c.selectedSessionId]);
+  }, [turnSummaries, turnChanges, turnNarratives, turnChangesLoading, turnChangesError, running, preview, theme, loadRunChanges, loadNarrative, openWorkspaceFile, previewRevert, c.selectedSessionId]);
 
   useEffect(() => {
     const open = (event: Event) => {
@@ -860,7 +894,14 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
         </header>
         {navigation === 'activity'
           ? <div className="session-context-strip"><span><ChartNoAxesColumnIncreasing size={12} />{preview ? 'Mock analytics' : '本地真实聚合'}</span><span>{dashboardData.start} — {dashboardData.end}</span></div>
-          : <div className="session-context-strip"><span><GitBranch size={12} />{preview ? 'refactor/session-lifecycle' : 'local / planning'}</span><span><ShieldCheck size={12} />{MODE_LABEL[c.state.mode]}</span>{planSteps.length > 0 && <button type="button" className="task-progress-chip" onClick={openTasks}><ListTodo size={12} />任务 {planCompleted}/{planSteps.length}</button>}{preview && <span className="preview-tag">示例数据 · 无 Rust IPC</span>}</div>}
+          : <div className="session-context-strip"><BranchSwitcher branches={c.branches ?? []} activeBranchId={c.detail?.session.activeBranchId} disabled={running || c.pending} canSwitch={!preview && Boolean(c.switchBranch)} onSwitch={(branchId) => { if (c.selectedSessionId != null && c.switchBranch) void c.switchBranch(c.selectedSessionId, branchId); }} /><span><ShieldCheck size={12} />{MODE_LABEL[c.state.mode]}</span>{planSteps.length > 0 && <button type="button" className="task-progress-chip" onClick={openTasks}><ListTodo size={12} />任务 {planCompleted}/{planSteps.length}</button>}{preview && <span className="preview-tag">示例数据 · 无 Rust IPC</span>}</div>}
+        {navigation === 'agents' && c.branchNotice && c.branchNotice.sessionId === c.selectedSessionId && (
+          <div className="branch-fork-notice" role="status">
+            <GitBranchPlus size={13} />
+            <span className="branch-fork-notice-text">已自动分叉到「{c.branchNotice.branchName}」——当前路径从第 {c.branchNotice.forkRunId} 轮继续，原分支完整保留。如需返回，可在上方分支选择器切回。</span>
+            <button type="button" className="branch-fork-notice-dismiss" onClick={() => c.dismissBranchNotice?.()}>知道了</button>
+          </div>
+        )}
         {c.error && <div className="error-message">{c.error}</div>}
         {navigation === 'agents' && planSteps.length > 0 && <TaskPlanPanel steps={planSteps} running={planRunning} variant="card" />}
         {navigation === 'activity' ? <Suspense fallback={<div role="status" className="dashboard-loading">Loading dashboard…</div>}>
@@ -878,6 +919,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
               onOpenFile={openWorkspaceFile}
               onOpenSubagent={openSubagent} subagentById={subagentById}
               onEditPrompt={handleEditPrompt}
+              onForkRun={preview || running || !c.forkFromRun ? undefined : handleForkRun}
               onJumpToTurn={handleJumpToTurn}
               onResolveApproval={preview || !c.resolveApproval ? undefined : handleResolveApproval}
               compactions={compactions}

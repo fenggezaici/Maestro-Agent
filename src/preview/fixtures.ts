@@ -1,4 +1,4 @@
-import type { PlanCard, PlanStep, RunView, SessionDetail, Snapshot } from '../api/types';
+import type { PlanCard, PlanStep, RunView, SessionBranch, SessionDetail, Snapshot } from '../api/types';
 import type { ActivityDay, WorkbenchProject } from '../components/workspace';
 
 const before = `#pragma once
@@ -74,6 +74,20 @@ private:
 };
 `;
 
+export const previewSettledPlan: PlanCard = {
+  id: 203, sessionId: 101, runId: 1001, status: 'approved',
+  draft: {
+    title: 'Lifecycle hardening plan',
+    summary: '已批准的静态计划示例：默认以紧凑摘要卡保留在时间线中。',
+    steps: [
+      '收敛 BridgeSession 所有权边界。',
+      '让重复 start / stop 调用保持幂等。',
+      '补齐并发生命周期回归测试。',
+    ],
+    diffs: [{ path: 'docs/lifecycle-hardening.md', before: '# Lifecycle\n', after: '# Lifecycle\n\nHardened ownership transitions.\n' }],
+  },
+};
+
 export const previewPlan: PlanCard = {
   id: 204, sessionId: 102, runId: 1020, status: 'pending',
   draft: {
@@ -138,7 +152,7 @@ function exampleSession(id: number, title: string, projectId: number): SessionDe
 
 export const previewProjects: PreviewProject[] = [
   { id: '1', name: 'Maestro-Agent', activity: sampleActivity, today: { changedLines: 120, completedPlans: 3 }, sessions: [
-    { session: { id: 101, title: 'Refactor session lifecycle', updatedAt: 1, runCount: 1, projectId: 1, archived: false }, runs: [mainRun], plans: [], tools: mainTools, parts: mainParts },
+    { session: { id: 101, title: 'Refactor session lifecycle', updatedAt: 1, runCount: 1, projectId: 1, archived: false, activeBranchId: 201 }, runs: [mainRun], plans: [previewSettledPlan], tools: mainTools, parts: mainParts },
     { session: { id: 102, title: 'Improve event dispatch pipeline', updatedAt: 1, runCount: 1, projectId: 1, archived: false },
       runs: [{ ...mainRun, id: 1020, sessionId: 102, prompt: 'Improve event dispatch pipeline', output: '此会话属于另一个预览项目。所有内容为本地 Mock，未连接 Rust 或模型服务。' }],
       plans: [previewPlan] },
@@ -149,6 +163,11 @@ export const previewProjects: PreviewProject[] = [
   { id: '3', name: 'Website', activity: sampleActivity, today: { changedLines: 0, completedPlans: 0 }, sessions: [
     exampleSession(105, 'Polish landing page', 3),
   ] },
+];
+
+export const previewBranches: SessionBranch[] = [
+  { id: 201, sessionId: 101, name: 'main', parentBranchId: null, forkRunId: null, createdAt: 1, archived: false },
+  { id: 202, sessionId: 101, name: '并发方案实验', parentBranchId: 201, forkRunId: 1001, createdAt: 2, archived: false },
 ];
 
 export const previewSessions = previewProjects.flatMap((project) => project.sessions.map((detail) => detail.session));

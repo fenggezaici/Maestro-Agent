@@ -140,6 +140,31 @@ try {
     await page.screenshot({ path: path.join(output, 'preview-execution-fold.png'), fullPage: false });
   });
 
+  await check('branch tree is readable in preview without fake switching', async () => {
+    const trigger = page.getByRole('button', { name: '切换会话分支' });
+    await trigger.waitFor({ timeout: 5_000 });
+    await trigger.click();
+    await page.getByRole('menu', { name: '会话分支列表' }).waitFor({ timeout: 5_000 });
+    await page.getByText('并发方案实验').waitFor({ timeout: 5_000 });
+    await page.getByText('从 #1001 分叉').waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByRole('menuitemradio', { name: /并发方案实验/ }).isDisabled(), true);
+    await page.keyboard.press('Escape');
+  });
+
+  await check('settled plan stays as a compact summary and expands full text on demand', async () => {
+    const card = page.locator('[aria-label="计划审批 203"]');
+    await card.getByRole('button', { name: '查看全文' }).waitFor({ timeout: 5_000 });
+    await card.getByText('3 步 · 1 个文件').waitFor({ timeout: 5_000 });
+    assert.equal(await card.getByText('补齐并发生命周期回归测试。').count(), 0);
+    assert.equal(await card.getByRole('button', { name: '实施计划' }).count(), 0);
+    await page.screenshot({ path: path.join(output, 'preview-plan-summary.png'), fullPage: false });
+    await card.getByRole('button', { name: '查看全文' }).click();
+    await card.getByText('补齐并发生命周期回归测试。').waitFor({ timeout: 5_000 });
+    await card.getByRole('button', { name: /审查 Diff/ }).waitFor({ timeout: 5_000 });
+    await card.getByRole('button', { name: /折叠计划 Lifecycle hardening plan/ }).click();
+    assert.equal(await card.getByText('补齐并发生命周期回归测试。').count(), 0);
+  });
+
   await check('change scope defaults to latest turn and switches to cumulative', async () => {
     await page.getByRole('button', { name: '切换右侧面板' }).click();
     await page.getByRole('button', { name: 'src/bridge/BridgeSession.cpp' }).waitFor({ timeout: 5_000 });

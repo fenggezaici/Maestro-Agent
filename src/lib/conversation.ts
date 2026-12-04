@@ -42,6 +42,7 @@ export function kernelReducer(state: Snapshot, action: KernelAction): Snapshot {
     case 'workspace_trust_required':
     case 'workspace_trusted':
     case 'extensions_changed':
+    case 'change_narrative_ready':
     case 'connectors_changed':
     case 'connector_resource_updated':
     case 'tool_call': return next;
@@ -53,6 +54,7 @@ export function kernelReducer(state: Snapshot, action: KernelAction): Snapshot {
     case 'user_question':
     case 'reasoning': return next;
     case 'steering': return next;
+    case 'branch_forked': return next;
     case 'metrics': return next;
     case 'architecture_trace': return next;
   }

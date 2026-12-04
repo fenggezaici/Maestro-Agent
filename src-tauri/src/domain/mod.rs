@@ -3,10 +3,12 @@ pub mod activity;
 pub mod agent;
 pub mod approval;
 pub mod architecture;
-pub mod change;
+pub mod branch;
+mod change;
 pub mod command_policy;
 pub mod compaction;
 pub mod connector;
+pub mod context;
 pub mod error;
 pub mod event;
 pub mod extension;
@@ -37,9 +39,11 @@ pub use architecture::{
     PendingCall, ResolvedPlugin, SatisfyScope, SquadGraph, SquadMember, SquadPlan, TraceStatus,
     TraceStep, TriggerAction, GRAPH_VERSION, RULES_FILE_NAME,
 };
+pub use branch::{filter_detail_to_branch, visible_run_ids};
 pub use change::{
     line_change_counts, merge_file_changes, RevertIssue, RevertPreview, RevertResult,
-    RunChangeSummary, RunChangeSummaryEntry, RunFileChange, SessionFileChangeRow,
+    RunChangeNarrative, RunChangeSummary, RunChangeSummaryEntry, RunFileChange,
+    SessionFileChangeRow,
 };
 pub use compaction::ContextCompaction;
 pub use connector::{
@@ -50,6 +54,7 @@ pub use connector::{
     TrelloBoardSummary, TrelloCard, TrelloLabel, TrelloList, TrelloMember, DEFAULT_POLL_SECONDS,
     MAX_CARDS_PER_BOARD, MAX_CONNECTORS, MAX_POLL_SECONDS, MAX_SELECTED_BOARDS, MIN_POLL_SECONDS,
 };
+pub use context::{ContextMessageRef, ContextProjection, SystemSection};
 pub use error::AppResult;
 pub use event::{EventData, KernelEvent, ToolPhase};
 pub use extension::{
@@ -71,7 +76,7 @@ pub use plan::{
 pub use policy::{authorize, classify, gate, gate_call, spec_visible, ToolEffect, ToolGate};
 pub use session::{
     unix_now, Mode, ProjectView, ReasoningSegment, RunMessage, RunPart, RunStatus, RunView,
-    SessionDetail, SessionView, Snapshot, ToolCallView,
+    SessionBranch, SessionDetail, SessionView, Snapshot, ToolCallView,
 };
 pub use subagent::{SubagentStatus, SubagentTokenKind, SubagentView};
 pub use user_question::{

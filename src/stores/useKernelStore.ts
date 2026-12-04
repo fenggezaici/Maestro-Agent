@@ -9,7 +9,7 @@ import { sessionsApi } from '../api/sessions';
 import { subagentsApi } from '../api/subagents';
 import type {
   ArchitectureTrace, KernelEvent, Mode, PlanCard, PlanDecision, PlanStep, ProjectView, RunMetrics,
-  ApprovalDecision, CommandScope, ContextCompaction, QuestionAnswer, SessionDetail, SessionView, Snapshot, SubagentView, ToolCallView, UserQuestion,
+  ApprovalDecision, CommandScope, ContextCompaction, QuestionAnswer, SessionBranch, SessionDetail, SessionView, Snapshot, SubagentView, ToolCallView, UserQuestion,
 } from '../api/types';
 import {
   appendContent, appendReasoning, appendSteering, appendTool, applyToolEventIndexed, chatMessages, closeReasoning,
@@ -24,6 +24,7 @@ export interface KernelStore {
   projects: ProjectView[];
   selectedSessionId: number | null;
   detail: SessionDetail | null;
+  branches: SessionBranch[];
   loadingSession: boolean;
   error: string | null;
   pending: boolean;
@@ -34,12 +35,17 @@ export interface KernelStore {
   /** Active ask_user request, if any. */
   pendingQuestion: { runId: number; requestId: string; questions: UserQuestion[] } | null;
   compactions: ContextCompaction[];
+  branchNotice: { sessionId: number; branchId: number; branchName: string; forkRunId: number; reason: string } | null;
+  dismissBranchNotice: () => void;
   /// Bumped on every `workspace_changed` kernel event — workspace views
   /// subscribe and refresh their tree/preview without polling.
   workspaceTick: number;
   /// Bumped on every `extensions_changed` kernel event — the extensions page
   /// re-pulls MCP server state (startup restore completes per-server).
   extensionsTick: number;
+  /// Per-run invalidation tick for change narratives — bumped on each
+  /// `change_narrative_ready` event; cards re-pull on transition.
+  narrativeTicks: Record<number, number>;
   /// Connector configuration/health invalidation tick.
   connectorsTick: number;
   /// Connector resource snapshot invalidation tick; payload is re-pulled.
@@ -87,6 +93,8 @@ export interface KernelStore {
   setSessionArchived: (sessionId: number, archived: boolean) => Promise<SessionView | undefined>;
   renameSession: (sessionId: number, title: string) => Promise<SessionView | undefined>;
   deleteSession: (sessionId: number) => Promise<void>;
+  forkFromRun: (sessionId: number, runId: number) => Promise<SessionBranch | undefined>;
+  switchBranch: (sessionId: number, branchId: number) => Promise<SessionView | undefined>;
   start: (prompt: string, images?: string[]) => Promise<number | undefined>;
   cancel: (runId: number) => Promise<void>;
   steer: (runId: number, text: string) => Promise<void>;
@@ -127,6 +135,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     set({
       detail: null,
       selectedSessionId: id,
+      branches: [],
       loadingSession: id !== null,
       currentPlan: id === null ? [] : (get().taskPlans[id] ?? []),
     });
@@ -167,13 +176,15 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     const revision = ++detailRevision;
     set({ loadingSession: true });
     try {
-      const [result, traces] = await Promise.all([
+      const [result, traces, branches] = await Promise.all([
         sessionsApi.session(id),
         subagentsApi.list(id).catch(() => [] as SubagentView[]),
+        sessionsApi.branches(id),
       ]);
       if (mounted && revision === detailRevision && selectedRef === id) {
         set((s) => ({
           detail: result,
+          branches,
           // Live metrics events are emitted only after the DB write, so for a
           // run seen live the in-memory entry is never older than the row —
           // let it win over the persisted snapshot instead of regressing the
@@ -211,6 +222,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     projects: [],
     selectedSessionId: null,
     detail: null,
+    branches: [],
     loadingSession: false,
     error: null,
     pending: false,
@@ -219,8 +231,10 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     subagents: {},
     pendingQuestion: null,
     compactions: [],
+    branchNotice: null,
     workspaceTick: 0,
     extensionsTick: 0,
+    narrativeTicks: {},
     connectorsTick: 0,
     connectorResourcesTick: 0,
     trustPrompt: null,
@@ -266,6 +280,17 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
             liveTools: next,
             liveTimeline: { ...s.liveTimeline, [event.runId]: appendTool(s.liveTimeline[event.runId], index, Date.now()) },
           };
+        });
+      }
+      if (event.type === 'branch_forked') {
+        set({
+          branchNotice: {
+            sessionId: event.sessionId,
+            branchId: event.branchId,
+            branchName: event.branchName,
+            forkRunId: event.forkRunId,
+            reason: event.reason,
+          },
         });
       }
       if (event.type === 'context_compaction') {
@@ -334,6 +359,9 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       }
       if (event.type === 'extensions_changed') {
         set((s) => ({ extensionsTick: s.extensionsTick + 1 }));
+      }
+      if (event.type === 'change_narrative_ready') {
+        set((s) => ({ narrativeTicks: { ...s.narrativeTicks, [event.runId]: (s.narrativeTicks[event.runId] ?? 0) + 1 } }));
       }
       if (event.type === 'connectors_changed') {
         set((s) => ({ connectorsTick: s.connectorsTick + 1 }));
@@ -470,6 +498,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         projects: [],
         selectedSessionId: null,
         detail: null,
+        branches: [],
         loadingSession: false,
         error: null,
         pending: false,
@@ -575,6 +604,19 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       }
     }),
 
+    forkFromRun: (sessionId, runId) => command(async () => {
+      const branch = await sessionsApi.forkFromRun(sessionId, runId);
+      await sessionsApi.switchBranch(sessionId, branch.id);
+      await refreshDetail(sessionId);
+      return branch;
+    }),
+
+    switchBranch: (sessionId, branchId) => command(async () => {
+      const session = await sessionsApi.switchBranch(sessionId, branchId);
+      await refreshDetail(sessionId);
+      return session;
+    }),
+
     start: (prompt, images) => command(async () => {
       set({ lastChangedPath: null, queuedStart: null });
       const settings = validateLlmSettings(readLlmSettings(), { requireKey: false });
@@ -674,6 +716,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       set({ trustPrompt: status });
     },
     dismissTrustPrompt: () => set({ trustPrompt: null }),
+    dismissBranchNotice: () => set({ branchNotice: null }),
   };
 });
 

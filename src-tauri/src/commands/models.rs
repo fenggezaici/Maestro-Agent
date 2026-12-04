@@ -12,7 +12,7 @@ use crate::{
 /// List a provider's models. `api_key` is only used for a key the user has just
 /// typed and not saved yet; otherwise the stored credential is resolved here so
 /// the webview never needs to hold the plaintext key.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn fetch_models(
     window: WebviewWindow,
     kernel: State<'_, Arc<Kernel>>,

@@ -138,6 +138,16 @@ pub struct RevertIssue {
     pub reason: String,
 }
 
+/// LLM 生成的白话变更说明：status 为生成态（pending→done|failed），
+/// text 为三段式 markdown（总览/逐文件/影响面）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunChangeNarrative {
+    pub run_id: i64,
+    pub status: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevertPreview {
