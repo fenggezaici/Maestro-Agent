@@ -211,17 +211,22 @@
 }
 .local-attachments { gap: var(--space-2); padding: 2px 0 var(--space-3); }
 .attachment-preview {
-  flex-basis: 120px;
+  flex-basis: 96px;
   padding: var(--space-1);
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-lg);
   background: var(--color-card);
 }
+.attachment-thumb { display: block; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
+.attachment-thumb:hover img { filter: brightness(1.12); }
 .attachment-preview img,
-.attachment-preview video { width: 108px; height: 68px; border-radius: var(--radius-sm); }
+.attachment-preview video { width: 80px; height: 52px; border-radius: var(--radius-sm); }
 .attachment-preview > div { color: var(--color-foreground-subtle); font-size: var(--text-ui-xs); }
 .attachment-preview small { color: var(--color-foreground-subtlest); font-size: 9px; }
 .attachment-preview > button { background: var(--color-popover); color: var(--color-foreground); border-radius: var(--radius-pill); }
+.attachment-viewer { width: auto; max-width: 92vw; max-height: 92vh; padding: 14px; }
+.attachment-viewer img { max-width: 88vw; max-height: 78vh; object-fit: contain; border-radius: var(--radius-sm); }
+.attachment-viewer-caption { font-size: var(--text-ui-xs); color: var(--color-foreground-subtle); text-align: center; }
 .scroll-bottom-fab {
   width: var(--control-lg);
   height: var(--control-lg);

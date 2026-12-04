@@ -1,5 +1,5 @@
 import { render, screen, fireEvent } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import LocalAttachments, { type LocalAttachment } from './LocalAttachments';
 
 // 1×1 透明 gif（67 字节 base64）
@@ -32,5 +32,35 @@ describe('LocalAttachments injection receipt', () => {
   it('keeps plain sent label for text attachments', () => {
     render(<LocalAttachments items={[{ id: 't', name: 'notes.md', type: 'text', url: '' }]} sent />);
     expect(screen.getByText('已随消息发送')).toBeTruthy();
+  });
+});
+
+describe('LocalAttachments image viewer', () => {
+  it('opens a dialog with the full image on thumbnail click', () => {
+    render(<LocalAttachments items={[image]} />);
+    fireEvent.click(screen.getByRole('button', { name: '查看附件 pasted.png' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.querySelector('img')?.getAttribute('src')).toBe(GIF);
+    expect(dialog.querySelector('.attachment-viewer-caption')?.textContent).toContain('pasted.png');
+  });
+
+  it('closes the viewer via the close button', () => {
+    render(<LocalAttachments items={[image]} />);
+    fireEvent.click(screen.getByRole('button', { name: '查看附件 pasted.png' }));
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('remove button deletes without opening the viewer', () => {
+    const onRemove = vi.fn();
+    render(<LocalAttachments items={[image]} onRemove={onRemove} />);
+    fireEvent.click(screen.getByRole('button', { name: '移除附件 pasted.png' }));
+    expect(onRemove).toHaveBeenCalledWith('a');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('text attachments have no viewer entry', () => {
+    render(<LocalAttachments items={[{ id: 't', name: 'notes.md', type: 'text', url: '' }]} />);
+    expect(screen.queryByRole('button', { name: /查看附件/ })).toBeNull();
   });
 });

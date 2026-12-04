@@ -1,5 +1,6 @@
 import { FileText, Image, X } from 'lucide-react';
 import { useState } from 'react';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from './ui/dialog';
 
 export interface LocalAttachment { id: string; name: string; type: 'image' | 'text'; url: string; dataUrl?: string; text?: string }
 
@@ -14,6 +15,7 @@ const kib = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).t
 
 function AttachmentCard({ item, onRemove, sent }: { item: LocalAttachment; onRemove?: (id: string) => void; sent: boolean }) {
   const [dims, setDims] = useState<string>('');
+  const [viewer, setViewer] = useState(false);
   // 注入回执：图片字节确实进入了本轮模型请求上下文（后端对当前轮全量携带，
   // 注入是构建请求的确定行为）——陈述「已注入」，不承诺「模型已理解」。
   const receipt = sent && item.type === 'image' && item.dataUrl
@@ -23,10 +25,24 @@ function AttachmentCard({ item, onRemove, sent }: { item: LocalAttachment; onRem
       : 'Local preview only';
   return <div className="attachment-preview">
     {item.type === 'image'
-      ? <img src={item.url} alt={item.name} onLoad={(event) => {
-          const img = event.currentTarget;
-          if (img.naturalWidth) setDims(`${img.naturalWidth}×${img.naturalHeight}`);
-        }} />
+      ? <>
+          <button type="button" className="attachment-thumb" aria-label={`查看附件 ${item.name}`}
+            onClick={() => setViewer(true)}>
+            <img src={item.url} alt={item.name} onLoad={(event) => {
+              const img = event.currentTarget;
+              if (img.naturalWidth) setDims(`${img.naturalWidth}×${img.naturalHeight}`);
+            }} />
+          </button>
+          <Dialog open={viewer} onOpenChange={setViewer}>
+            <DialogContent className="attachment-viewer">
+              <DialogTitle className="sr-only">{item.name}</DialogTitle>
+              <img src={item.url} alt={item.name} />
+              <DialogDescription className="attachment-viewer-caption">
+                {item.name}{dims ? ` · ${dims}` : ''}{item.dataUrl ? ` · ${kib(dataUrlBytes(item.dataUrl))}` : ''}
+              </DialogDescription>
+            </DialogContent>
+          </Dialog>
+        </>
       : <span className="attachment-text-icon">{item.name.slice(0, 2)}</span>}
     <div>{item.type === 'image' ? <Image size={11} /> : <FileText size={11} />}<span>{item.name}</span></div>
     <small>{receipt}</small>
