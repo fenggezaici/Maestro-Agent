@@ -35,6 +35,20 @@ await mkdir(path.join(root, 'scripts'), { recursive: true });
 const response = await fetch(url);
 if (!response.ok) throw new Error(`download failed ${response.status}: ${url}`);
 await pipeline(response.body, createWriteStream(zip));
-execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${zip}' -DestinationPath '${path.join(root, 'scripts')}' -Force`]);
+// Expand-Archive 在部分 PowerShell/.NET 组合上会因 ExtractToDirectory 三参重载
+// 解析失败而静默解压不全（CI 曾因此回退到 PATH 里版本不匹配的驱动），
+// Windows 自带的 bsdtar 直接支持 zip，行为稳定且错误会以非零退出暴露。
+await rm(target, { force: true });
+// 必须用 Windows 系统自带的 bsdtar——PATH 里的 `tar` 在装有 Git Bash 的机器上
+// 会解析成 GNU tar，而 GNU tar 不支持 zip，错误噪声离根因很远。
+const bsdtar = path.join(process.env.SystemRoot ?? 'C:/Windows', 'System32', 'tar.exe');
+execFileSync(bsdtar, ['-xf', 'msedgedriver.zip'], { stdio: 'inherit', cwd: path.join(root, 'scripts') });
 await rm(zip, { force: true });
-console.log(`msedgedriver ready: ${target}`);
+// 解压失败/驱动缺失时必须在这里爆炸——否则 tauri-driver 会静默捡到 PATH 里
+// 版本不匹配的 msedgedriver，直到 session 创建才报出一个离根因很远的 500。
+const probe = execFileSync(target, ['--version'], { encoding: 'utf8' });
+const driverMajor = /MSEdgeDriver (\d+)/.exec(probe)?.[1];
+if (driverMajor && driverMajor !== version.split('.')[0]) {
+  throw new Error(`driver major ${driverMajor} does not match WebView2 runtime ${version}`);
+}
+console.log(`msedgedriver ready: ${probe.trim().split('\n')[0]}`);

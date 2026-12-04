@@ -1,4 +1,4 @@
-# 本地等价门禁见 scripts/ci.mjs（corepack pnpm ci）。
+# 本地等价门禁见 scripts/ci.mjs（corepack pnpm verify；pnpm ci 命中内置安装命令，不是门禁）。
 name: CI
 
 on:
