@@ -59,7 +59,7 @@ export default function BranchSwitcher({ branches, activeBranchId, disabled, can
               className="branch-switcher-row" style={{ '--branch-depth': depth } as CSSProperties}
               disabled={!canSwitch}
               onClick={() => { if (!canSwitch) return; setOpen(false); if (!checked) onSwitch(branch.id); }}>
-              <span className="branch-switcher-copy"><strong>{branch.name}</strong>{branch.forkRunId != null && <small>从 #{branch.forkRunId} 分叉</small>}</span>
+              <span className="branch-switcher-copy"><strong>{branch.name}</strong>{branch.forkRunId != null && <small>从 #{branch.forkRunId} 分叉</small>}{branch.summary && <small className="branch-switcher-summary">{branch.summary}</small>}</span>
               {checked && <Check size={13} aria-label="当前分支" />}
             </button>;
           })}

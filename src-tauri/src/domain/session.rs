@@ -143,6 +143,12 @@ pub struct SessionBranch {
     pub fork_run_id: Option<i64>,
     pub created_at: i64,
     pub archived: bool,
+    /// 离开该分支后由 LLM 生成的路径摘要；None 表示尚未生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// 摘要覆盖到的最后一个该分支自有 run；用于判断分支新增内容后摘要已过期。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_through_run_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

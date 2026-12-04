@@ -598,8 +598,17 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     }),
 
     switchBranch: (sessionId, branchId) => command(async () => {
+      const departedBranchId = get().detail?.session.activeBranchId ?? null;
       const session = await sessionsApi.switchBranch(sessionId, branchId);
       await refreshDetail(sessionId);
+      // 切离的分支后台补摘要：后端在摘要已最新时直接 no-op，失败静默——
+      // 摘要只是辅助回忆的增强信息，不值得打断用户的切换动作。
+      if (departedBranchId != null && departedBranchId !== branchId) {
+        const settings = validateLlmSettings(readLlmSettings(), { requireKey: false });
+        void kernelApi.summarizeBranch(sessionId, departedBranchId, settings)
+          .then(() => refreshDetail(sessionId))
+          .catch(() => { /* 摘要失败不打扰主流程 */ });
+      }
       return session;
     }),
 

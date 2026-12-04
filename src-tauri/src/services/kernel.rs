@@ -1245,6 +1245,76 @@ impl Kernel {
         Ok(())
     }
 
+    /// 分支摘要：压缩该分支**自有**的终态 run（不含继承自父分支的 lineage），
+    /// 供切换前的分支选择器展示「这条路径做了什么」。LLM 失败时回退机械折叠，
+    /// 与压缩管线同口径——摘要生成本身永不失败。
+    pub async fn generate_branch_summary(
+        &self,
+        session_id: i64,
+        branch_id: i64,
+        config: ChatConfig,
+    ) -> AppResult<()> {
+        // 会话级禁令（并行 run 语义）：摘要改写本会话分支元数据，仅当本
+        // 会话无活动 run 才安全；其他会话的并行 run 不受影响。
+        if self
+            .state
+            .lock()
+            .await
+            .active_runs
+            .values()
+            .any(|run| run.session_id == session_id)
+        {
+            return Err("生成分支摘要需要本会话无运行中的任务".into());
+        }
+        // 必须读未过滤的原始 detail：非 active 分支的自有 run 不在当前 lineage 投影里。
+        let detail = self.database.session_detail(session_id).await?;
+        let branches = self.database.list_session_branches(session_id).await?;
+        let Some(branch) = branches.iter().find(|item| item.id == branch_id) else {
+            return Err("分支不存在".into());
+        };
+        let own: Vec<_> = detail
+            .runs
+            .iter()
+            .filter(|run| run.branch_id == Some(branch_id) && run.status != RunStatus::Running)
+            .collect();
+        let Some(latest) = own.last() else {
+            return Ok(());
+        };
+        if branch.summary_through_run_id == Some(latest.id) {
+            return Ok(());
+        }
+        let mut fold = format!(
+            "[分支摘要] 路径「{}」的探索记录：
+",
+            branch.name
+        );
+        for run in &own {
+            fold.push_str(&format!(
+                "- [{}] {}: {}
+",
+                run.status.as_str(),
+                run.prompt.chars().take(200).collect::<String>(),
+                run.output.chars().take(500).collect::<String>()
+            ));
+        }
+        let fold: String = fold.chars().take(12000).collect();
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let provider = self.llm_provider(&config);
+        let summary = crate::services::summarize::summarize_with_model(
+            &provider,
+            &config,
+            &fold,
+            &mut cancel_rx,
+        )
+        .await
+        .unwrap_or(fold);
+        self.database
+            .save_branch_summary(branch_id, latest.id, summary)
+            .await?;
+        self.emit_locked(&mut *self.state.lock().await, EventData::SessionsChanged);
+        Ok(())
+    }
+
     /// Manual `/compact`: fold terminal runs into one persisted summary. The
     /// next run replays the summary instead of the covered runs. Preferred
     /// path is a paid model summary (same compressor as mid-run auto
@@ -8393,6 +8463,88 @@ line"
         kernel.database.switch_session_branch(session.id, branch.parent_branch_id.unwrap()).await.unwrap();
         let summaries = kernel.session_run_change_summaries(session.id).await.unwrap();
         assert_eq!(summaries.iter().map(|entry| entry.run_id).collect::<Vec<_>>(), vec![main_later]);
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn branch_summary_covers_only_own_terminal_runs_and_is_incremental() {
+        let (kernel, _) = test_kernel().await;
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(StubProvider));
+        let session = kernel.create_session(None).await.unwrap();
+        let fork_run = seed_terminal_run(&kernel, session.id).await;
+        let branch = kernel
+            .database
+            .fork_session_from_run(session.id, fork_run, None)
+            .await
+            .unwrap();
+        kernel.database.switch_session_branch(session.id, branch.id).await.unwrap();
+        let child_run = seed_terminal_run(&kernel, session.id).await;
+
+        kernel
+            .generate_branch_summary(session.id, branch.id, test_config())
+            .await
+            .unwrap();
+        let branches = kernel.database.list_session_branches(session.id).await.unwrap();
+        let updated = branches.iter().find(|item| item.id == branch.id).unwrap();
+        // 摘要边界是子分支最后一个自有 run——fork 点物理上属于父分支，不计入。
+        assert_eq!(updated.summary_through_run_id, Some(child_run));
+        assert!(updated.summary_through_run_id != Some(fork_run));
+        assert!(updated.summary.as_deref().unwrap_or_default().len() > 10);
+
+        // 已最新时重复生成是 no-op：summary 内容不变。
+        let first = updated.summary.clone();
+        kernel
+            .generate_branch_summary(session.id, branch.id, test_config())
+            .await
+            .unwrap();
+        let again = kernel.database.list_session_branches(session.id).await.unwrap();
+        assert_eq!(again.iter().find(|item| item.id == branch.id).unwrap().summary, first);
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn branch_summary_guard_is_scoped_to_the_same_session() {
+        let (kernel, _) = test_kernel().await;
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(StubProvider));
+        let session = kernel.create_session(None).await.unwrap();
+        let fork_run = seed_terminal_run(&kernel, session.id).await;
+        let branch = kernel
+            .database
+            .fork_session_from_run(session.id, fork_run, None)
+            .await
+            .unwrap();
+        kernel.database.switch_session_branch(session.id, branch.id).await.unwrap();
+        seed_terminal_run(&kernel, session.id).await;
+
+        // 其他会话的活动 run 不阻塞本会话摘要。
+        let other_session = kernel.create_session(None).await.unwrap();
+        let other_active = seed_run_in_session(&kernel, other_session.id, Mode::Code).await;
+        kernel
+            .generate_branch_summary(session.id, branch.id, test_config())
+            .await
+            .unwrap();
+
+        // 本会话存在活动 run 时拒绝；活动 run 取消后本身也成为该分支的终态
+        // 自有 run，因此恢复后的摘要边界应推进到它（同时折叠此前新增的终态 run）。
+        let _terminal_before_active = seed_terminal_run(&kernel, session.id).await;
+        let same_active = seed_run_in_session(&kernel, session.id, Mode::Code).await;
+        let error = kernel
+            .generate_branch_summary(session.id, branch.id, test_config())
+            .await
+            .unwrap_err();
+        assert!(error.contains("本会话无运行中的任务"), "{error}");
+        kernel.finish(same_active, RunStatus::Cancelled, None).await;
+        kernel
+            .generate_branch_summary(session.id, branch.id, test_config())
+            .await
+            .unwrap();
+        let branches = kernel.database.list_session_branches(session.id).await.unwrap();
+        assert_eq!(
+            branches.iter().find(|item| item.id == branch.id).unwrap().summary_through_run_id,
+            Some(same_active)
+        );
+
+        kernel.finish(other_active, RunStatus::Cancelled, None).await;
         kernel.shutdown().await.unwrap();
     }
 

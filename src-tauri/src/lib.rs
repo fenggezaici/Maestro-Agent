@@ -246,6 +246,7 @@ pub fn run() {
             commands::sessions::list_session_branches,
             commands::sessions::fork_session_from_run,
             commands::sessions::switch_session_branch,
+            commands::sessions::summarize_session_branch,
             commands::sessions::decide_plan,
             commands::workspace::pick_directory,
             commands::workspace::pick_file,

@@ -98,6 +98,8 @@ mod tests {
             fork_run_id,
             created_at: id,
             archived: false,
+            summary: None,
+            summary_through_run_id: None,
         }
     }
 

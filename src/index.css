@@ -311,6 +311,8 @@ body[data-scroll-locked] { padding-right: 0 !important; }
 .branch-switcher-row:disabled { opacity: .48; cursor: default; }
 .branch-switcher-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .branch-switcher-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.branch-switcher-summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--color-foreground-subtlest, #8f89a0); font-size: 10px; line-height: 1.45; white-space: normal; margin-top: 2px; }
+.branch-switcher-menu { max-width: 340px; }
 .branch-switcher-copy small { color: #7d728c; font-size: 9px; }
 .branch-switcher-note { margin: 7px 7px 2px; padding-top: 7px; border-top: 1px solid #ffffff0e; color: #77717f; font-size: 9px; line-height: 1.5; }
 [data-theme="light"] .branch-switcher-menu { background: #f4f2f6; border-color: #00000012; box-shadow: 0 12px 32px #00000022; }

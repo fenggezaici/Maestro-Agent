@@ -194,4 +194,5 @@ Hard boundaries: the engine certifies that a tool/extension was *invoked*, not t
 - context strip 的分支选择器显示当前分支与树状父子关系；切换只改变会话上下文投影，不是 git/worktree，不回滚工作区文件。
 - preview 只允许只读查看分支树，非当前分支禁用，不伪造 IPC 切换。
 - **Agent 自主分叉**：模型可通过 `request_branch_fork` 工具请求分叉（用户中途改变方向、或值得并行探索替代方案时）。分叉不会在运行途中执行——run 安全结束并落库后才执行 fork+switch，随后界面顶部出现可关闭的「已自动分叉」提示条；执行失败时如实报错，对话保留在原分支。子代理无权调用该工具。系统提示词引导模型谨慎使用，一轮至多一次。
+- **分支摘要**：切离某分支后前端后台触发 `summarize_session_branch`，LLM 压缩该分支**自有**终态 run（不含继承 lineage），失败时回退机械折叠且永不阻塞切换；已最新时后端 no-op。分支选择器在每个分支名下展示两行摘要，帮助切换前回忆「这条路径做了什么」。
 - 当前仍未实现 rename/archive、完整分支图、branch-aware compaction 元数据。

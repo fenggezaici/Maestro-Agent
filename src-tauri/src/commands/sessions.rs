@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tauri::{State, WebviewWindow};
 
 use crate::{
+    adapters::llm::{ChatConfig, Provider},
     commands::require_main,
     domain::{
         AppResult, PlanCard, PlanDecision, ProjectView, SessionBranch, SessionDetail, SessionView,
@@ -187,4 +188,44 @@ pub async fn get_run_context_projection(
 ) -> AppResult<Option<crate::domain::ContextProjection>> {
     require_main(&window)?;
     kernel.run_context_projection(run_id).await
+}
+/// 生成/刷新分支摘要：前端在切离某分支后后台触发，config 与 compact_session
+/// 同口径——key 从 OS 凭据库解析，不经请求体。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "snake_case")]
+pub async fn summarize_session_branch(
+    window: WebviewWindow,
+    kernel: State<'_, Arc<Kernel>>,
+    session_id: i64,
+    branch_id: i64,
+    base_url: String,
+    model: String,
+    provider: Option<Provider>,
+    credential_provider: Option<String>,
+) -> AppResult<()> {
+    require_main(&window)?;
+    let provider = provider.unwrap_or_default();
+    let api_key = kernel
+        .credentials()
+        .get(
+            credential_provider
+                .as_deref()
+                .unwrap_or_else(|| provider.name()),
+        )?
+        .unwrap_or_default();
+    let config = ChatConfig {
+        api_key,
+        base_url,
+        model,
+        provider,
+        reasoning: None,
+        max_output: None,
+        context_window: None,
+        session: None,
+        vision_capable: false,
+        memory_enabled: false,
+    };
+    kernel
+        .generate_branch_summary(session_id, branch_id, config)
+        .await
 }

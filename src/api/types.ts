@@ -67,6 +67,10 @@ export interface SessionBranch {
   forkRunId: number | null;
   createdAt: number;
   archived: boolean;
+  /** 切离后由 LLM 生成的路径摘要；未生成时缺省。 */
+  summary?: string | null;
+  /** 摘要覆盖到的最后一个该分支自有 run。 */
+  summaryThroughRunId?: number | null;
 }
 
 export interface ProjectView {

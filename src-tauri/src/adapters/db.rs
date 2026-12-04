@@ -740,6 +740,24 @@ impl Database {
         .await
     }
 
+    pub async fn save_branch_summary(
+        &self,
+        branch_id: i64,
+        through_run_id: i64,
+        summary: String,
+    ) -> AppResult<()> {
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "UPDATE session_branches SET summary = ?2, summary_through_run_id = ?3 WHERE id = ?1",
+                    params![branch_id, summary, through_run_id],
+                )
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn switch_session_branch(
         &self,
         session_id: i64,
@@ -2870,6 +2888,8 @@ fn session_branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::domain
         fork_run_id: row.get(4)?,
         created_at: row.get(5)?,
         archived: row.get(6)?,
+        summary: row.get(7)?,
+        summary_through_run_id: row.get(8)?,
     })
 }
 
@@ -2880,7 +2900,7 @@ fn read_session_branches(
     let mut statement = connection
         .prepare(
             "SELECT id, session_id, name, parent_branch_id, fork_run_id, created_at,
-                    (archived_at IS NOT NULL)
+                    (archived_at IS NOT NULL), summary, summary_through_run_id
              FROM session_branches WHERE session_id = ?1 ORDER BY id",
         )
         .map_err(db_error)?;
@@ -2897,7 +2917,7 @@ fn read_session_branch(
     connection
         .query_row(
             "SELECT id, session_id, name, parent_branch_id, fork_run_id, created_at,
-                    (archived_at IS NOT NULL)
+                    (archived_at IS NOT NULL), summary, summary_through_run_id
              FROM session_branches WHERE id = ?1",
             [id],
             session_branch_row,
@@ -2991,9 +3011,9 @@ fn initialize(path: PathBuf) -> AppResult<Connection> {
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(db_error)?;
-    if version > 27 {
+    if version > 28 {
         return Err(format!(
-            "Database schema {version} is newer than supported version 27"
+            "Database schema {version} is newer than supported version 28"
         ));
     }
     connection
@@ -3494,6 +3514,15 @@ fn initialize(path: PathBuf) -> AppResult<Connection> {
              PRAGMA user_version = 27;"
         ).map_err(db_error)?;
     }
+    if version < 28 {
+        transaction
+            .execute_batch(
+                "ALTER TABLE session_branches ADD COLUMN summary TEXT;
+             ALTER TABLE session_branches ADD COLUMN summary_through_run_id INTEGER;
+             PRAGMA user_version = 28;"
+            )
+            .map_err(db_error)?;
+    }
     transaction.execute("UPDATE plan_cards SET status = 'invalidated' WHERE status = 'pending' AND run_id IN (SELECT id FROM runs WHERE status = 'running')", []).map_err(db_error)?;
     transaction
         .execute(
@@ -3845,7 +3874,7 @@ mod tests {
                 "missing {column}"
             );
         }
-        assert_eq!(version, 27);
+        assert_eq!(version, 28);
         reopened.shutdown().await.unwrap();
     }
 
@@ -3913,7 +3942,61 @@ mod tests {
             has_parts, 1,
             "run_parts must be created when upgrading from v12"
         );
-        assert_eq!(version, 27);
+        assert_eq!(version, 28);
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrating_a_v26_database_adds_automations_and_branch_summary_columns() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("v26.sqlite3");
+        let database = Database::open(path.clone()).await.unwrap();
+        database
+            .call(|connection| {
+                connection
+                    .execute_batch(
+                        "DROP TABLE automation_runs;
+                         DROP TABLE automations;
+                         ALTER TABLE sessions DROP COLUMN automation_id;
+                         ALTER TABLE session_branches DROP COLUMN summary;
+                         ALTER TABLE session_branches DROP COLUMN summary_through_run_id;
+                         PRAGMA user_version = 26;",
+                    )
+                    .map_err(db_error)
+            })
+            .await
+            .unwrap();
+        database.shutdown().await.unwrap();
+
+        let reopened = Database::open(path).await.unwrap();
+        let (automation_tables, branch_columns, version) = reopened
+            .call(|connection| {
+                let automation_tables: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('automations', 'automation_runs')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?;
+                let mut statement = connection
+                    .prepare("PRAGMA table_info(session_branches)")
+                    .map_err(db_error)?;
+                let branch_columns = statement
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(db_error)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_error)?;
+                let version: i64 = connection
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(db_error)?;
+                Ok((automation_tables, branch_columns, version))
+            })
+            .await
+            .unwrap();
+        assert_eq!(automation_tables, 2);
+        assert!(branch_columns.iter().any(|name| name == "summary"));
+        assert!(branch_columns.iter().any(|name| name == "summary_through_run_id"));
+        assert_eq!(version, 28);
         reopened.shutdown().await.unwrap();
     }
 
@@ -3925,7 +4008,7 @@ mod tests {
         database
             .call(|connection| {
                 connection
-                    .pragma_update(None, "user_version", 28)
+                    .pragma_update(None, "user_version", 29)
                     .map_err(db_error)
             })
             .await

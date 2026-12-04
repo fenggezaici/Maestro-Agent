@@ -64,6 +64,11 @@ export const kernelApi = {
     ...(settings.provider ? { provider: wireProvider(settings.provider) } : {}),
     ...(settings.provider ? { credential_provider: settings.provider } : {}),
   }),
+  summarizeBranch: (sessionId: number, branchId: number, settings: LlmSettings) => invoke<void>('summarize_session_branch', {
+    session_id: sessionId, branch_id: branchId, base_url: settings.baseUrl, model: settings.model,
+    ...(settings.provider ? { provider: wireProvider(settings.provider) } : {}),
+    ...(settings.provider ? { credential_provider: settings.provider } : {}),
+  }),
   /// Untrusted `.maestro/` assets in the live workspace, if any — polled on
   /// mount because the `workspace_trust_required` event does not replay.
   workspaceTrustStatus: () => invoke<import('./types').WorkspaceTrustStatus | null>('workspace_trust_status'),

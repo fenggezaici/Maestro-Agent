@@ -167,7 +167,7 @@ export const previewProjects: PreviewProject[] = [
 
 export const previewBranches: SessionBranch[] = [
   { id: 201, sessionId: 101, name: 'main', parentBranchId: null, forkRunId: null, createdAt: 1, archived: false },
-  { id: 202, sessionId: 101, name: '并发方案实验', parentBranchId: 201, forkRunId: 1001, createdAt: 2, archived: false },
+  { id: 202, sessionId: 101, name: '并发方案实验', parentBranchId: 201, forkRunId: 1001, createdAt: 2, archived: false, summary: '在这条路径上对比了三种并发模型的实现差异，验证了 tokio 选型，遗留压测未完成。', summaryThroughRunId: 1003 },
 ];
 
 export const previewSessions = previewProjects.flatMap((project) => project.sessions.map((detail) => detail.session));
