@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { PlanCard as Plan } from '../api/types';
 import { useT } from '../i18n';
-import { ArrowUpRight, Check, ChevronDown, FileCheck2, ListChecks, Pencil, X } from 'lucide-react';
+import { ArrowUpRight, Check, ChevronDown, FileCheck2, NotepadText, Pencil, X } from 'lucide-react';
 
 export const planLabels = {
   pending: '待审批', approved: '已批准', rejected: '已拒绝', invalidated: '已失效',
@@ -18,12 +18,23 @@ interface Props {
 }
 
 export default function PlanCard({ plan, canDecide, pending, preview = false, onReview, onImplement, onRevise }: Props) {
-  const [open, setOpen] = useState(plan.status === 'pending');
+  const settled = plan.status !== 'pending';
+  const [expanded, setExpanded] = useState(!settled);
+  const [seenStatus, setSeenStatus] = useState(plan.status);
   const [revising, setRevising] = useState(false);
   const [feedback, setFeedback] = useState('');
   const t = useT();
   const actionable = plan.status === 'pending';
   const disabled = !canDecide || pending;
+  if (seenStatus !== plan.status) {
+    const becameSettled = seenStatus === 'pending' && plan.status !== 'pending';
+    setSeenStatus(plan.status);
+    if (becameSettled) {
+      setExpanded(false);
+      setRevising(false);
+      setFeedback('');
+    }
+  }
   const submitRevision = () => {
     const text = feedback.trim();
     if (!text) return;
@@ -31,16 +42,30 @@ export default function PlanCard({ plan, canDecide, pending, preview = false, on
     setRevising(false);
     setFeedback('');
   };
+  const previewStep = plan.draft.steps[0];
   return (
-    <article aria-label={`计划审批 ${plan.id}`} className="approval-card" data-collapsed={!open}>
-      <button type="button" className="approval-heading plan-summary-row" aria-expanded={open}
-        aria-label={`${open ? '折叠' : '展开'}计划 ${plan.draft.title}`} onClick={() => setOpen((value) => !value)}>
-        <span className="approval-icon"><ListChecks size={17} strokeWidth={1.6} /></span>
+    <article aria-label={`计划审批 ${plan.id}`} className="approval-card" data-collapsed={!expanded}>
+      <button type="button" className="approval-heading plan-summary-row" aria-expanded={expanded}
+        aria-label={`${expanded ? '折叠' : '展开'}计划 ${plan.draft.title}`} onClick={() => setExpanded((value) => !value)}>
+        <span className="approval-icon"><NotepadText size={17} strokeWidth={1.6} /></span>
         <div className="flex-1"><p className="eyebrow">{t.proposedPlan}</p><h3>{plan.draft.title}</h3></div>
         <span className={`plan-status plan-${plan.status}`}>{planLabels[plan.status]}</span>
         <ChevronDown size={14} className="plan-collapse-icon" />
       </button>
-      {open && <>
+      {!expanded && <div className="plan-preview-card">
+        <div className="plan-preview-body">
+          <p className="plan-preview-summary">{plan.draft.summary}</p>
+          {previewStep && <div className="plan-preview-step">
+            <span className="step-number">01</span>
+            <p>{previewStep}</p>
+          </div>}
+        </div>
+        <div className="plan-preview-footer">
+          <button type="button" className="plan-view-full" onClick={() => setExpanded(true)}>查看全文</button>
+          <span className="plan-preview-meta">{plan.draft.steps.length} 步 · {plan.draft.diffs.length} 个文件</span>
+        </div>
+      </div>}
+      {expanded && <>
         <p className="plan-summary">{plan.draft.summary}</p>
         <ol className="plan-steps">
           {plan.draft.steps.map((step, index) => <li key={index}>
