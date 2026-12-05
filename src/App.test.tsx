@@ -24,7 +24,7 @@ beforeEach(() => {
   // The live app resolves keys from the OS-protected store; the cache stands in for it here.
   setCredentialStatus(['openai', 'deepseek', 'anthropic']);
   channels = new Map();
-  snapshot = { ready: true, mode: 'plan', activeRun: null, lastRun: null, sequence: 1 };
+  snapshot = { ready: true, mode: 'plan', activeRuns: [], activeRun: null, lastRun: null, sequence: 1 };
   history = [];
   sessions = [{ id: 1, title: '测试会话', updatedAt: 1, runCount: 0, projectId: 1, archived: false, activeBranchId: 90 }];
   branches = [{ id: 90, sessionId: 1, name: 'main', parentBranchId: null, forkRunId: null, createdAt: 1, archived: false }];
@@ -115,7 +115,7 @@ beforeEach(() => {
         const messages = args!.messages as ChatMessage[];
         const run: RunView = { id: 7, sessionId: Number(args!.session_id), prompt: messages.at(-1)!.content, mode: snapshot.mode, status: 'running', output: '', error: null };
         history = [...history, run];
-        snapshot = { ...snapshot, activeRun: run, sequence: snapshot.sequence + 1 };
+        snapshot = { ...snapshot, activeRuns: [run], activeRun: run, sequence: snapshot.sequence + 1 };
         receive({ payload: { type: 'status', run, sequence: snapshot.sequence } });
         return 7;
       }
@@ -173,7 +173,7 @@ describe('desktop IPC interface', () => {
     await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('abort_chat', { runId: 7 }));
     const stopped = { ...history.find((run) => run.id === 7)!, status: 'cancelled' as const };
     history = history.map((run) => run.id === 7 ? stopped : run);
-    snapshot = { ...snapshot, activeRun: null, lastRun: stopped, sequence: 5 };
+    snapshot = { ...snapshot, activeRuns: [], activeRun: null, lastRun: stopped, sequence: 5 };
     act(() => receive({ payload: { type: 'status', run: stopped, sequence: 5 } }));
     expect(document.querySelector('.agent-status-pill')).toBeNull();
     expect(screen.queryByRole('button', { name: '停止生成' })).not.toBeInTheDocument();
@@ -268,21 +268,19 @@ describe('desktop IPC interface', () => {
     expect(await screen.findByLabelText('Diff src/old.ts')).toHaveTextContent('older after');
   });
 
-  it('queues a new prompt while the previous run is stopping and starts it after terminal status', async () => {
+  it('starts a follow-up immediately in parallel while the previous run is stopping', async () => {
     render(<App />);
     await ready();
     fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'first run' } });
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
     await waitFor(() => expect(screen.getByRole('button', { name: '停止生成' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: '停止生成' }));
-    fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'queued follow-up' } });
+    fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'parallel follow-up' } });
     fireEvent.keyDown(screen.getByLabelText('发送消息'), { key: 'Enter' });
-    expect(await screen.findByText('已排队，等待上一轮停止…')).toBeInTheDocument();
-    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'stream_chat')).toHaveLength(1);
-    act(() => receive({ payload: { type: 'status', run: { id: 7, sessionId: 1, prompt: 'first run', mode: 'plan', status: 'cancelled', output: '', error: null }, sequence: 5 } }));
+    // 并行语义：不再排队等待旧 run 终结——新 run 立即并行启动。
     await waitFor(() => expect(mocks.invoke.mock.calls.filter(([command]) => command === 'stream_chat')).toHaveLength(2));
     const payload = mocks.invoke.mock.calls.filter(([command]) => command === 'stream_chat')[1][1];
-    expect((payload.messages as ChatMessage[]).at(-1)?.content).toBe('queued follow-up');
+    expect((payload.messages as ChatMessage[]).at(-1)?.content).toBe('parallel follow-up');
   });
 
   it('refreshes persisted history after a terminal event', async () => {
@@ -321,7 +319,7 @@ describe('desktop IPC interface', () => {
     act(() => receive({ payload: { type: 'content', runId: 7, sessionId: 1, token: ' + new', sequence: 6 } }));
     await act(async () => resolveSnapshot({
       ...snapshot, mode: 'code', sequence: 5,
-      activeRun: { id: 7, sessionId: 1, prompt: 'reload', mode: 'execute', status: 'running', output: 'baseline', error: null },
+      activeRuns: [{ id: 7, sessionId: 1, prompt: 'reload', mode: 'execute', status: 'running', output: 'baseline', error: null }], activeRun: { id: 7, sessionId: 1, prompt: 'reload', mode: 'execute', status: 'running', output: 'baseline', error: null },
     }));
     await ready();
     expect(screen.getByLabelText('回复内容 7')).toHaveTextContent('baseline + new');
@@ -373,14 +371,14 @@ describe('desktop IPC interface', () => {
   it('keeps revision in Plan mode and starts a replacement-plan run from user feedback', async () => {
     const run: RunView = { id: 3, sessionId: 1, prompt: 'request', mode: 'plan', status: 'running', output: 'partial', error: null };
     history = [run];
-    snapshot = { ...snapshot, mode: 'code', activeRun: run };
+    snapshot = { ...snapshot, mode: 'code', activeRuns: [], activeRun: run };
     plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: { title: '实现计划', summary: 'proposal', steps: ['review', 'implement', 'verify'], diffs: [] } }];
     render(<App />);
     await ready();
     expect(await screen.findByRole('button', { name: '实施计划' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '修改计划' })).toBeDisabled();
     history = [{ ...run, status: 'completed' }];
-    snapshot = { ...snapshot, mode: 'code', activeRun: null, lastRun: history[0], sequence: 2 };
+    snapshot = { ...snapshot, mode: 'code', activeRuns: [], activeRun: null, lastRun: history[0], sequence: 2 };
     act(() => receive({ payload: { type: 'status', run: history[0], sequence: 2 } }));
     await waitFor(() => expect(screen.getByRole('button', { name: '修改计划' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: '修改计划' }));
@@ -414,7 +412,7 @@ describe('desktop IPC interface', () => {
   it('folds a pending plan into a compact summary after the user stops its run', async () => {
     const run: RunView = { id: 3, sessionId: 1, prompt: 'request', mode: 'plan', status: 'running', output: 'partial', error: null };
     history = [run];
-    snapshot = { ...snapshot, mode: 'plan', activeRun: run };
+    snapshot = { ...snapshot, mode: 'plan', activeRuns: [], activeRun: run };
     plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: { title: '实现计划', summary: 'proposal', steps: ['review', 'implement', 'verify'], diffs: [] } }];
     render(<App />);
     await ready();
@@ -422,7 +420,7 @@ describe('desktop IPC interface', () => {
     fireEvent.click(screen.getByRole('button', { name: '停止生成' }));
     await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('abort_chat', { runId: 3 }));
     history = [{ ...run, status: 'cancelled' }];
-    snapshot = { ...snapshot, activeRun: null, lastRun: history[0], sequence: 2 };
+    snapshot = { ...snapshot, activeRuns: [], activeRun: null, lastRun: history[0], sequence: 2 };
     plans = [{ ...plans[0], status: 'invalidated' }];
     act(() => receive({ payload: { type: 'status', run: history[0], sequence: 2 } }));
     const card = await screen.findByLabelText('计划审批 9');
@@ -557,7 +555,7 @@ describe('desktop IPC interface', () => {
     expect(screen.getByLabelText('回复内容 7')).toHaveTextContent('Hello world');
     const failed: RunView = { ...history[0], status: 'failed', output: 'Hello world', error: 'provider failed' };
     history = [failed];
-    snapshot = { ...snapshot, activeRun: null, lastRun: failed, sequence: 5 };
+    snapshot = { ...snapshot, activeRuns: [], activeRun: null, lastRun: failed, sequence: 5 };
     act(() => {
       receive({ payload: { type: 'status', sequence: 5, run: failed } });
     });
@@ -586,7 +584,7 @@ describe('desktop IPC interface', () => {
     expect(await screen.findByLabelText('回复内容 7')).toHaveTextContent('early response');
     const completed: RunView = { ...history[0], status: 'completed', output: 'early response' };
     history = [completed];
-    snapshot = { ...snapshot, activeRun: null, lastRun: completed, sequence: 4 };
+    snapshot = { ...snapshot, activeRuns: [], activeRun: null, lastRun: completed, sequence: 4 };
     act(() => receive({ payload: { type: 'status', sequence: 4, run: completed } }));
     await act(async () => accept(7));
     expect(screen.getByLabelText('回复内容 7')).toHaveTextContent(/^early response$/);

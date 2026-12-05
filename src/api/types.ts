@@ -41,6 +41,9 @@ export interface RunView {
 export interface Snapshot {
   ready: boolean;
   mode: Mode;
+  /** 并行 run 注册表快照（按 run_id 升序）——多 run 重构的事实源。 */
+  activeRuns: RunView[];
+  /** 兼容桥：activeRuns[0] ?? null；新代码一律用 activeRuns。 */
   activeRun: RunView | null;
   lastRun: RunView | null;
   sequence: number;

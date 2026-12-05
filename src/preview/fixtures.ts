@@ -128,7 +128,7 @@ const mainParts = {
   ],
 };
 
-export const previewSnapshot: Snapshot = { ready: false, mode: 'plan', activeRun: null, lastRun: null, sequence: 0 };
+export const previewSnapshot: Snapshot = { ready: false, mode: 'plan', activeRuns: [], activeRun: null, lastRun: null, sequence: 0 };
 
 /// Static task-tracker sample for the browser-only visual preview.
 export const previewTaskPlan: PlanStep[] = [

@@ -5,8 +5,13 @@ import type {
 } from '../api/types';
 
 export const initialSnapshot: Snapshot = {
-  ready: false, mode: 'plan', activeRun: null, lastRun: null, sequence: 0,
+  ready: false, mode: 'plan', activeRuns: [], activeRun: null, lastRun: null, sequence: 0,
 };
+
+/// activeRuns 数组与 activeRun 兼容桥的一致维护：桥永远指向数组首元素。
+function withRuns(state: Snapshot, activeRuns: RunView[]): Snapshot {
+  return { ...state, activeRuns, activeRun: activeRuns[0] ?? null };
+}
 
 export type KernelAction =
   | { type: 'snapshot'; snapshot: Snapshot }
@@ -28,13 +33,26 @@ export function kernelReducer(state: Snapshot, action: KernelAction): Snapshot {
     case 'backend_error': return { ...next, ready: false };
     case 'mode_changed': return { ...next, mode: event.mode };
     case 'status':
-      if (event.run.status === 'running') return { ...next, activeRun: event.run };
-      if (state.activeRun && state.activeRun.id !== event.run.id) return { ...next, lastRun: event.run };
-      return { ...next, activeRun: null, lastRun: event.run };
-    case 'content':
-      return state.activeRun?.id === event.runId && event.sessionId === state.activeRun.sessionId
-        ? { ...next, activeRun: { ...state.activeRun, output: state.activeRun.output + event.token } }
-        : next;
+      if (event.run.status === 'running') {
+        // 并行注册表 upsert：同 id 覆盖（重启/状态刷新），否则按 id 序插入。
+        const existing = state.activeRuns.findIndex((run) => run.id === event.run.id);
+        const runs = existing >= 0
+          ? state.activeRuns.map((run) => (run.id === event.run.id ? event.run : run))
+          : [...state.activeRuns, event.run].sort((a, b) => a.id - b.id);
+        return withRuns(next, runs);
+      }
+      return {
+        ...withRuns(next, state.activeRuns.filter((run) => run.id !== event.run.id)),
+        lastRun: event.run,
+      };
+    case 'content': {
+      const target = state.activeRuns.find((run) => run.id === event.runId);
+      if (!target || event.sessionId !== target.sessionId) return next;
+      return withRuns(
+        next,
+        state.activeRuns.map((run) => (run.id === event.runId ? { ...run, output: run.output + event.token } : run)),
+      );
+    }
     case 'plan_updated':
     case 'task_plan_updated':
     case 'sessions_changed':
@@ -343,7 +361,8 @@ export function pendingApproval(liveTools: Record<number, ToolCallView[]> | unde
 
 export function conversationRuns(detail: SessionDetail | null, sessionId: number | null, snapshot: Snapshot): RunView[] {
   const runs = new Map((detail?.session.id === sessionId ? detail.runs : []).map((run) => [run.id, run]));
-  for (const run of [snapshot.lastRun, snapshot.activeRun]) {
+  // 并行语义：同会话的全部活动 run 都参与实时叠加，而非仅首个。
+  for (const run of [snapshot.lastRun, ...snapshot.activeRuns]) {
     if (run?.sessionId === sessionId) runs.set(run.id, run);
   }
   return [...runs.values()].sort((left, right) => left.id - right.id);

@@ -79,7 +79,7 @@ export interface WorkbenchController {
   liveTools?: Record<number, import('../api/types').ToolCallView[]>;
   subagents?: Record<string, import('../api/types').SubagentView>;
   liveTimeline?: Record<number, TimelineItem[]>;
-  stoppingRunId?: number | null;
+  stoppingRunIds?: number[];
   /** Task-tracker steps for the selected session (per-session in the store). */
   currentPlan?: PlanStep[];
   /** Presentation override for the preview build; live derives it from the run. */
@@ -171,6 +171,8 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const [capability, setCapability] = useState<{ model: string; provider: ProviderId | (string & {}); context: number | null }>({ model: '', provider: 'openai', context: null });
   const updateCapability = useCallback((model: string, provider: ProviderId | (string & {}), context: number | null) => setCapability({ model, provider, context }), []);
   const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
+  // 并行新任务开关：会话有活动 run 时，开启后提交不再插话而是并行启动新 run。
+  const [parallelStart, setParallelStart] = useState(false);
   const [messageAttachments, setMessageAttachments] = useState<Record<number, LocalAttachment[]>>({});
   const attachmentUrls = useRef(new Set<string>());
   const fileInput = useRef<HTMLInputElement>(null);
@@ -296,7 +298,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const planSteps = c.currentPlan ?? EMPTY_PLAN;
   const planCompleted = planSteps.filter((step) => step.status === 'completed').length;
   const lastChangedPath = c.lastChangedPath ?? null;
-  const stoppingActiveRun = c.stoppingRunId != null;
+  const stoppingActiveRun = (c.stoppingRunIds?.length ?? 0) > 0;
   const planRunning = !stoppingActiveRun && (c.planRunning ?? (c.state.activeRun?.status === 'running' && c.state.activeRun.sessionId === c.selectedSessionId));
   const approval = useMemo(() => pendingApproval(c.liveTools), [c.liveTools]);
   const sessionRuns = useMemo(() => c.runs.filter((run) => run.sessionId === c.selectedSessionId).sort((a, b) => a.id - b.id), [c.runs, c.selectedSessionId]);
@@ -650,17 +652,15 @@ ${item.text}\`\`\``).join('');
     }
     // 运行中插话：run 活动且非停止中——即时注入下一轮上下文纠偏，
     // 不打断已完成的工具进度（ZCode/Claude Code steering 对应物）。
-    if (running && c.state.activeRun) {
+    // 并行语义：steer 目标是本会话最新的活动 run；用户打开「并行新任务」
+    // 开关时跳过插话直接落到底部 start，与现有 run 并行执行。
+    const sessionActiveRun = !parallelStart
+      ? [...(c.state.activeRuns ?? [])].filter((run) => run.sessionId === c.selectedSessionId && run.status === 'running').at(-1) ?? null
+      : null;
+    if (running && sessionActiveRun) {
       if (images.length) { setToastError('插话仅支持文本，请先移除图片附件'); return false; }
-      void c.steer?.(c.state.activeRun.id, submitted + texts);
+      void c.steer?.(sessionActiveRun.id, submitted + texts);
       setAttachments([]);
-      return true;
-    }
-    if (c.stoppingRunId != null) {
-      if (images.length) { setToastError('等待上一轮停止后再发送图片'); return false; }
-      c.queueStart?.(submitted + texts);
-      setAttachments([]);
-      setToastError('已排队，等待上一轮停止…');
       return true;
     }
     const runId = await c.start(submitted + texts, images.length ? images : undefined);
@@ -934,6 +934,12 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
             {c.pendingQuestion && <div className="user-question-dock">
               <UserQuestionDialog request={c.pendingQuestion} pending={Boolean(c.pending)}
                 onSubmit={(answers) => { const request = c.pendingQuestion; if (request && c.answerQuestion) void c.answerQuestion(request.runId, request.requestId, answers); }} />
+            </div>}
+            {running && <div className="parallel-start-row">
+              <label className="parallel-start-toggle">
+                <input type="checkbox" checked={parallelStart} onChange={(event) => setParallelStart(event.target.checked)} />
+                并行新任务（不与当前运行插话）
+              </label>
             </div>}
             <Composer atBottom={atBottom} onScrollBottom={scroll.stickToBottom}
               ref={composerRef} onSubmit={submit} attachments={attachments} onAttachmentsChange={setAttachments}

@@ -25,7 +25,7 @@ describe('IPC state reconciliation', () => {
   it('restores a mid-run baseline before replaying buffered tokens', () => {
     const lastRun: RunView = { ...run, id: 99, status: 'completed', output: 'previous' };
     const state = reconcileSnapshot({
-      ready: true, mode: 'code', activeRun: { ...run, output: 'baseline' },
+      ready: true, mode: 'code', activeRuns: [{ ...run, output: 'baseline' }], activeRun: { ...run, output: 'baseline' },
       lastRun, sequence: 5,
     }, [
       { type: 'content', runId: 1, sessionId: 2, token: ' + new', sequence: 6 },
@@ -40,7 +40,7 @@ describe('IPC state reconciliation', () => {
   it('keeps earlier turns and overlays live output only in the selected session', () => {
     const saved = { ...run, id: 3, status: 'completed' as const, output: 'saved' };
     const detail = { session: { id: 2, title: 'session', updatedAt: 1, runCount: 2, projectId: 1, archived: false }, runs: [saved, run], plans: [] };
-    const snapshot = { ...initialSnapshot, activeRun: { ...run, output: 'live' }, lastRun: saved };
+    const snapshot = { ...initialSnapshot, activeRuns: [{ ...run, output: 'live' }], activeRun: { ...run, output: 'live' }, lastRun: saved };
     expect(conversationRuns(detail, 2, snapshot).map((item) => item.output)).toEqual(['live', 'saved']);
     expect(conversationRuns(detail, 99, snapshot)).toEqual([]);
   });

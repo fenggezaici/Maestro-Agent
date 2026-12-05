@@ -54,10 +54,8 @@ export interface KernelStore {
   trustPrompt: { path: string; assets: string[] } | null;
   /** Ordered reasoning bursts and tool rows for the live run. */
   liveTimeline: Record<number, TimelineItem[]>;
-  /** Run whose stop was requested but not yet acknowledged by the backend. */
-  stoppingRunId: number | null;
-  /** Prompt queued while the previous run is stopping. */
-  queuedStart: { prompt: string; images?: string[] } | null;
+  /** Runs whose stop was requested but not yet acknowledged by the backend. */
+  stoppingRunIds: number[];
   /** Task-tracker steps per session — the single source of truth. */
   taskPlans: Record<number, PlanStep[]>;
   /** Run that owns each session's current task plan. */
@@ -100,7 +98,6 @@ export interface KernelStore {
   steer: (runId: number, text: string) => Promise<void>;
   answerQuestion: (runId: number, requestId: string, answers: QuestionAnswer[]) => Promise<void>;
   compactSession: (sessionId: number) => Promise<void>;
-  queueStart: (prompt: string, images?: string[]) => void;
   resolveApproval: (runId: number, decision: ApprovalDecision, commandScope?: CommandScope, feedback?: string) => Promise<void>;
   setMode: (mode: Mode) => Promise<void>;
   decidePlan: (card: PlanCard, decision: PlanDecision) => Promise<PlanCard | undefined>;
@@ -239,8 +236,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     connectorResourcesTick: 0,
     trustPrompt: null,
     liveTimeline: {},
-    stoppingRunId: null,
-    queuedStart: null,
+    stoppingRunIds: [],
     taskPlans: {},
     taskPlanRuns: {},
     currentPlan: [],
@@ -251,7 +247,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     dispatch: (action) => {
       // Hard stop: once the user pressed stop, ignore that run's answer tokens
       // immediately instead of waiting for the backend acknowledgement.
-      if (action.type === 'event' && action.event.type === 'content' && get().stoppingRunId === action.event.runId) return;
+      if (action.type === 'event' && action.event.type === 'content' && get().stoppingRunIds.includes(action.event.runId)) return;
       set((s) => {
         const state = kernelReducer(s.state, action);
         if (action.type === 'event' && action.event.type === 'content') {
@@ -267,7 +263,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         set((s) => ({ metrics: { ...s.metrics, [event.metrics.runId]: event.metrics } }));
       }
       if (event.type === 'tool_call') {
-        if (get().stoppingRunId === event.runId) return;
+        if (get().stoppingRunIds.includes(event.runId)) return;
         if (event.phase === 'finished') {
           try {
             const value = JSON.parse(event.detail) as { kind?: string; path?: string };
@@ -398,7 +394,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         }));
       }
       if (event.type === 'reasoning') {
-        if (get().stoppingRunId === event.runId) return;
+        if (get().stoppingRunIds.includes(event.runId)) return;
         set((s) => ({ liveTimeline: { ...s.liveTimeline, [event.runId]: appendReasoning(s.liveTimeline[event.runId], event.token, Date.now()) } }));
       }
       if (event.type === 'steering') {
@@ -432,7 +428,6 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       }
       if (event.type === 'status' && event.run.status === 'failed') setError(event.run.error ?? '模型请求失败');
       if (event.type === 'status' && event.run.status !== 'running') {
-        const flushQueued = get().stoppingRunId === event.run.id;
         // Stream ended: seal the open thinking burst and settle pending rows.
         set((s) => {
           const calls = s.liveTools[event.run.id];
@@ -446,18 +441,10 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
           return {
             liveTools,
             liveTimeline,
-            stoppingRunId: s.stoppingRunId === event.run.id ? null : s.stoppingRunId,
+            stoppingRunIds: s.stoppingRunIds.filter((id) => id !== event.run.id),
             pendingQuestion: s.pendingQuestion?.runId === event.run.id ? null : s.pendingQuestion,
           };
         });
-        if (flushQueued) {
-          window.setTimeout(() => {
-            const queued = get().queuedStart;
-            if (!queued) return;
-            set({ queuedStart: null });
-            void get().start(queued.prompt, queued.images);
-          }, 0);
-        }
       }
     },
 
@@ -507,9 +494,8 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         subagents: {},
         pendingQuestion: null,
         liveTimeline: {},
-        stoppingRunId: null,
-        queuedStart: null,
-        taskPlans: {},
+        stoppingRunIds: [],
+            taskPlans: {},
         taskPlanRuns: {},
         currentPlan: [],
         lastChangedPath: null,
@@ -618,7 +604,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
     }),
 
     start: (prompt, images) => command(async () => {
-      set({ lastChangedPath: null, queuedStart: null });
+      set({ lastChangedPath: null });
       const settings = validateLlmSettings(readLlmSettings(), { requireKey: false });
       const provider = settings.provider ?? 'openai';
       if (provider !== 'ollama' && !hasProviderCredential(provider)) {
@@ -638,7 +624,6 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       return runId;
     }),
 
-    queueStart: (prompt, images) => set({ queuedStart: { prompt, images } }),
 
     steer: async (runId, text) => {
       try {
@@ -675,13 +660,17 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         const liveTimeline = closed && closed !== s.liveTimeline[runId]
           ? { ...s.liveTimeline, [runId]: closed }
           : s.liveTimeline;
-        const activeRun = s.state.activeRun?.id === runId
-          ? { ...s.state.activeRun, status: 'cancelled' as const }
-          : s.state.activeRun;
+        const activeRuns = s.state.activeRuns.map((run) =>
+          run.id === runId ? { ...run, status: 'cancelled' as const } : run);
         const lastRun = s.state.lastRun?.id === runId
           ? { ...s.state.lastRun, status: 'cancelled' as const }
           : s.state.lastRun;
-        return { state: { ...s.state, activeRun, lastRun }, liveTools, liveTimeline, stoppingRunId: runId };
+        return {
+          state: { ...s.state, activeRuns, activeRun: activeRuns[0] ?? null, lastRun },
+          liveTools,
+          liveTimeline,
+          stoppingRunIds: s.stoppingRunIds.includes(runId) ? s.stoppingRunIds : [...s.stoppingRunIds, runId],
+        };
       });
       // Send the abort immediately: the generic command wrapper would wait for
       // a snapshot and can be gated by unrelated in-flight commands, leaving
@@ -691,14 +680,23 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       // Retry once if the run is still alive after 1.2s, then surface the
       // failure instead of leaving the UI silently streaming.
       window.setTimeout(() => {
-        if (get().state.activeRun?.id === runId) void abort();
+        if (get().state.activeRuns.some((run) => run.id === runId)) void abort();
       }, 1200);
       // If the backend is stuck inside a long tool, settle the optimistic run
       // after 3s but keep stoppingRunId so late tokens stay suppressed.
       window.setTimeout(() => {
         const current = get();
-        if (current.stoppingRunId !== runId || current.state.activeRun?.id !== runId) return;
-        set({ state: { ...current.state, activeRun: null, lastRun: { ...current.state.activeRun, status: 'cancelled' } } });
+        const target = current.state.activeRuns.find((run) => run.id === runId);
+        if (!current.stoppingRunIds.includes(runId) || !target) return;
+        const remaining = current.state.activeRuns.filter((run) => run.id !== runId);
+        set({
+          state: {
+            ...current.state,
+            activeRuns: remaining,
+            activeRun: remaining[0] ?? null,
+            lastRun: { ...target, status: 'cancelled' },
+          },
+        });
       }, 3000);
       return Promise.resolve();
     },
