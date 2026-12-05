@@ -108,6 +108,10 @@ pub fn unix_now() -> i64 {
 pub struct Snapshot {
     pub ready: bool,
     pub mode: Mode,
+    /// 并行 run 注册表快照：按 run_id 升序，UI 据此渲染多路运行面板。
+    pub active_runs: Vec<RunView>,
+    /// 兼容桥：active_runs 的第一个（或 None）——单 run 时代前端契约的
+    /// 过渡形态，前端多 run 重构完成后移除。新代码一律用 active_runs。
     pub active_run: Option<RunView>,
     pub last_run: Option<RunView>,
     pub sequence: u64,

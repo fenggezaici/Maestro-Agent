@@ -300,7 +300,7 @@ async fn idle(kernel: &Kernel) {
     // The gateway retry path backs off ~2s + ~4s (plus jitter) before the
     // second attempt, so a 6s ceiling was flaky under parallel test load.
     tokio::time::timeout(Duration::from_secs(15), async {
-        while kernel.snapshot().await.active_run.is_some() {
+        while !kernel.snapshot().await.active_runs.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -631,7 +631,7 @@ async fn real_http_sse_streams_before_completion_and_persists_with_rust_plan_pro
     assert!(!body.to_string().contains("test-secret"));
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(run) = kernel.snapshot().await.active_run {
+            if let Some(run) = kernel.snapshot().await.active_runs.into_iter().next() {
                 if run.output == "Hello" {
                     assert_eq!(run.status, RunStatus::Running);
                     break;

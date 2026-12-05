@@ -172,21 +172,26 @@ struct PendingBranchFork {
     reason: String,
 }
 
+/// 并发 run 上限：并行是生产力特性，但无界并行会让审批/写冲突失控。
+/// 同一会话内也允许多 run（用户明确决策），各自独立取消/审批/插话。
+pub(crate) const MAX_CONCURRENT_RUNS: usize = 8;
+
 struct RuntimeState {
     mode: Mode,
-    active_run: Option<RunView>,
+    /// 并行 run 注册表：run_id → 视图。终态后移除（持久化失败时保留以便核对）。
+    active_runs: HashMap<i64, RunView>,
     last_run: Option<RunView>,
-    control: Option<Control>,
-    /// Independent cancellation flag: the watch notification is a hint, this is
+    /// run_id → 控制面（取消/审批/提问通道）；run 终态时移除。
+    controls: HashMap<i64, Control>,
+    /// Independent cancellation flags: the watch notification is a hint, this is
     /// the source of truth the agent loop polls.
-    cancelled_run: Option<i64>,
+    cancelled_runs: HashSet<i64>,
     sequence: u64,
-    /// Reasoning bursts of the active run; persisted on finish so replay can
+    /// Reasoning bursts keyed by run; persisted on finish so replay can
     /// still show "思考 X 秒" after a restart.
-    reasoning: Vec<ReasoningSegment>,
-    /// Ordered timeline parts of the active run (ZCode-style parts).
-    parts: Vec<RunPart>,
-    reasoning_run: Option<i64>,
+    reasoning: HashMap<i64, Vec<ReasoningSegment>>,
+    /// Ordered timeline parts keyed by run (ZCode-style parts).
+    parts: HashMap<i64, Vec<RunPart>>,
     shutting_down: bool,
     storage_failed: bool,
 }
@@ -261,14 +266,13 @@ impl Kernel {
             database,
             state: Mutex::new(RuntimeState {
                 mode: Mode::Plan,
-                active_run: None,
+                active_runs: HashMap::new(),
                 last_run,
-                control: None,
-                cancelled_run: None,
+                controls: HashMap::new(),
+                cancelled_runs: HashSet::new(),
                 sequence: 0,
-                reasoning: Vec::new(),
-                parts: Vec::new(),
-                reasoning_run: None,
+                reasoning: HashMap::new(),
+                parts: HashMap::new(),
                 shutting_down: false,
                 storage_failed: false,
             }),
@@ -478,10 +482,13 @@ impl Kernel {
 
     pub async fn snapshot(&self) -> Snapshot {
         let state = self.state.lock().await;
+        let mut active_runs: Vec<_> = state.active_runs.values().cloned().collect();
+        active_runs.sort_by_key(|run| run.id);
         Snapshot {
             ready: !state.shutting_down && !state.storage_failed,
             mode: state.mode,
-            active_run: state.active_run.clone(),
+            active_run: active_runs.first().cloned(),
+            active_runs,
             last_run: state.last_run.clone(),
             sequence: state.sequence,
         }
@@ -499,9 +506,8 @@ impl Kernel {
             if state.shutting_down || state.storage_failed {
                 return Err("Application is shutting down".into());
             }
-            if state.active_run.is_some() {
-                return Err("Cannot change mode during an active run".into());
-            }
+            // 并行 run 语义：模式在 run 启动时捕获进 RunView/DB，切换全局
+            // 模式不再影响进行中的 run，因而无需阻塞。
             if state.mode == mode {
                 return Ok(());
             }
@@ -555,16 +561,16 @@ impl Kernel {
         // OpenCode gateways route/cache per conversation: keep one stable id
         // for every turn of this session.
         config.session = Some(format!("maestro-{session_id}"));
-        // 视觉门控随 run 生效：read_file 读图据此决定注入图像还是降级元数据。
-        self.router.set_vision_capable(config.vision_capable).await;
         let _command = self.commands.lock().await;
         let mode = {
             let state = self.state.lock().await;
             if state.shutting_down || state.storage_failed {
                 return Err("Application is shutting down".into());
             }
-            if state.active_run.is_some() {
-                return Err("An agent run is already active".into());
+            if state.active_runs.len() >= MAX_CONCURRENT_RUNS {
+                return Err(format!(
+                    "已达并发运行上限（{MAX_CONCURRENT_RUNS}），请等待现有运行完成"
+                ));
             }
             state.mode
         };
@@ -574,6 +580,9 @@ impl Kernel {
             .await?;
         self.metrics_acc.lock().unwrap().remove(&id);
         self.write_net.lock().unwrap().remove(&id);
+        // 视觉门控按 run 键控生效：read_file 读图据此决定注入图像还是降级
+        // 元数据；并行 run 各自独立（键在 finish 时随 run 清理）。
+        self.router.set_vision_capable(id, config.vision_capable).await;
         // Workspace fallback: sessions live inside projects — use the project's
         // path so read tools work even before the user opens the Explorer.
         {
@@ -605,17 +614,20 @@ impl Kernel {
         let (done_tx, done_rx) = watch::channel(false);
         {
             let mut state = self.state.lock().await;
-            state.active_run = Some(run.clone());
-            state.control = Some(Control {
-                cancel: cancel_tx,
-                done: done_rx,
-                finishing: false,
-                workspace_root: run_root,
-                pending: None,
-                bulk_decision: None,
-                pending_question: None,
-            });
-            state.cancelled_run = None;
+            state.active_runs.insert(id, run.clone());
+            state.controls.insert(
+                id,
+                Control {
+                    cancel: cancel_tx,
+                    done: done_rx,
+                    finishing: false,
+                    workspace_root: run_root,
+                    pending: None,
+                    bulk_decision: None,
+                    pending_question: None,
+                },
+            );
+            state.cancelled_runs.remove(&id);
             self.emit_locked(&mut state, EventData::Status { run: run.clone() });
             self.emit_locked(&mut state, EventData::SessionsChanged);
         }
@@ -656,11 +668,9 @@ impl Kernel {
         // Cancellation must never queue behind the command gate: a long
         // mutating command would otherwise make "stop" feel dead.
         let mut state = self.state.lock().await;
-        let active = state.active_run.as_ref().map(|run| run.id);
-        if active != Some(run_id) {
-            return Ok(());
-        }
-        let Some(control) = state.control.as_mut() else {
+        // run_id 键控定位：陈旧的取消请求天然落空（键已移除），绝不会误伤
+        // 其他并行 run——这正是注册表语义相对单例的核心收益。
+        let Some(control) = state.controls.get_mut(&run_id) else {
             return Ok(());
         };
         if control.finishing {
@@ -681,7 +691,7 @@ impl Kernel {
         }
         // Flag after the control borrow ends: the loop polls this even if the
         // watch notification is lost.
-        state.cancelled_run = active;
+        state.cancelled_runs.insert(run_id);
         Ok(())
     }
 
@@ -699,13 +709,10 @@ impl Kernel {
         }
         let session_id = {
             let state = self.state.lock().await;
-            let Some(run) = state.active_run.as_ref() else {
-                return Err("当前没有活动中的运行".into());
+            let Some(run) = state.active_runs.get(&run_id) else {
+                return Err("该运行已结束或不存在，无法插话".into());
             };
-            if run.id != run_id {
-                return Err("该运行已结束，无法插话".into());
-            }
-            if state.control.as_ref().is_none_or(|c| c.finishing) {
+            if state.controls.get(&run_id).is_none_or(|c| c.finishing) {
                 return Err("运行正在收尾，无法插话".into());
             }
             run.session_id
@@ -742,10 +749,10 @@ impl Kernel {
     /// this between turns/tools so a missed watch notification cannot hang it.
     pub(crate) async fn is_cancelled(&self, run_id: i64) -> bool {
         let state = self.state.lock().await;
-        state.cancelled_run == Some(run_id)
+        state.cancelled_runs.contains(&run_id)
             || state
-                .control
-                .as_ref()
+                .controls
+                .get(&run_id)
                 .is_none_or(|control| control.finishing || *control.cancel.borrow())
     }
 
@@ -767,16 +774,15 @@ impl Kernel {
 
     fn active_run_locked(state: &RuntimeState, run_id: i64) -> AppResult<RunView> {
         let run = state
-            .active_run
-            .as_ref()
-            .filter(|run| run.id == run_id)
+            .active_runs
+            .get(&run_id)
             .ok_or("No matching active run")?;
         if state.shutting_down
             || state.storage_failed
-            || state.cancelled_run == Some(run_id)
+            || state.cancelled_runs.contains(&run_id)
             || state
-                .control
-                .as_ref()
+                .controls
+                .get(&run_id)
                 .is_none_or(|control| control.finishing || *control.cancel.borrow())
         {
             return Err("Run was cancelled or application is shutting down".into());
@@ -801,17 +807,14 @@ impl Kernel {
         let mut state = self.state.lock().await;
         if Self::active_run_locked(&state, run_id).is_ok() {
             if phase == ToolPhase::Started {
-                if let Some(part) = state.parts.last_mut() {
+                let parts = state.parts.entry(run_id).or_default();
+                if let Some(part) = parts.last_mut() {
                     if part.ended_at.is_none() {
                         part.ended_at = Some(now_ms());
                     }
                 }
-                let index = state
-                    .parts
-                    .iter()
-                    .filter(|part| part.kind == "tool")
-                    .count();
-                state.parts.push(RunPart {
+                let index = parts.iter().filter(|part| part.kind == "tool").count();
+                parts.push(RunPart {
                     kind: "tool".into(),
                     text: String::new(),
                     index: Some(index),
@@ -1127,8 +1130,17 @@ impl Kernel {
     /// compaction); any failure falls back to the zero-cost mechanical fold,
     /// so the operation itself never fails.
     pub async fn compact_session(&self, session_id: i64, config: ChatConfig) -> AppResult<()> {
-        if self.state.lock().await.active_run.is_some() {
-            return Err("压缩上下文需要当前无运行中的任务".into());
+        // 会话级禁令（并行 run 语义）：压缩改写本会话的历史投影，仅当本
+        // 会话无活动 run 才安全；其他会话的并行 run 不受影响。
+        if self
+            .state
+            .lock()
+            .await
+            .active_runs
+            .values()
+            .any(|run| run.session_id == session_id)
+        {
+            return Err("压缩上下文需要本会话无运行中的任务".into());
         }
         let detail = self.session_detail(session_id).await?;
         let terminal: Vec<_> = detail
@@ -1292,13 +1304,13 @@ impl Kernel {
         let root = {
             let state = self.state.lock().await;
             state
-                .control
-                .as_ref()
+                .controls
+                .get(&run_id)
                 .and_then(|control| control.workspace_root.clone())
         };
         let text = self
             .router
-            .execute(run.session_id, tool, "{}", root.as_deref(), None)
+            .execute(run_id, run.session_id, tool, "{}", root.as_deref(), None)
             .await?
             .text;
         self.database
@@ -1352,10 +1364,8 @@ impl Kernel {
     pub(crate) async fn run_workspace_root(&self, run_id: i64) -> Option<PathBuf> {
         let state = self.state.lock().await;
         state
-            .active_run
-            .as_ref()
-            .filter(|run| run.id == run_id)
-            .and_then(|_| state.control.as_ref())
+            .controls
+            .get(&run_id)
             .and_then(|control| control.workspace_root.clone())
     }
 
@@ -1402,7 +1412,10 @@ impl Kernel {
         let (pending, new_rules) = {
             let mut state = self.state.lock().await;
             Self::active_run_locked(&state, run_id)?;
-            let control = state.control.as_mut().ok_or("没有等待批准的工具调用")?;
+            let control = state
+                .controls
+                .get_mut(&run_id)
+                .ok_or("没有等待批准的工具调用")?;
             let pending = control.pending.take().ok_or("没有等待批准的工具调用")?;
             // 批/会话级决定在当前挂起调用之外记账：批决定写入 control，
             // 会话放行写入 Kernel 级内存集，二者都不需要额外等待。
@@ -1491,7 +1504,10 @@ impl Kernel {
         {
             let mut state = self.state.lock().await;
             Self::active_run_locked(&state, run_id)?;
-            let control = state.control.as_mut().ok_or("Run has no control channel")?;
+            let control = state
+                .controls
+                .get_mut(&run_id)
+                .ok_or("Run has no control channel")?;
             control.pending_question = Some(PendingQuestion {
                 request_id: request_id.clone(),
                 questions: questions.clone(),
@@ -1520,7 +1536,7 @@ impl Kernel {
         };
         {
             let mut state = self.state.lock().await;
-            if let Some(control) = state.control.as_mut() {
+            if let Some(control) = state.controls.get_mut(&run_id) {
                 if control
                     .pending_question
                     .as_ref()
@@ -1569,7 +1585,10 @@ impl Kernel {
     ) -> AppResult<()> {
         let mut state = self.state.lock().await;
         Self::active_run_locked(&state, run_id)?;
-        let control = state.control.as_mut().ok_or("Run has no control channel")?;
+        let control = state
+            .controls
+            .get_mut(&run_id)
+            .ok_or("Run has no control channel")?;
         let questions = control
             .pending_question
             .as_ref()
@@ -1787,9 +1806,8 @@ impl Kernel {
             .state
             .lock()
             .await
-            .active_run
-            .as_ref()
-            .filter(|run| run.id == run_id)
+            .active_runs
+            .get(&run_id)
             .map(|run| run.session_id)
         {
             return Ok(session_id);
@@ -1880,16 +1898,19 @@ impl Kernel {
             match Self::active_run_locked(&state, run_id) {
                 Ok(run) => {
                     // 批边界：上一批的批量决定不外泄。
-                    if let Some(control) = state.control.as_mut() {
+                    if let Some(control) = state.controls.get_mut(&run_id) {
                         control.bulk_decision = None;
                     }
                     (
                         run,
                         state
-                            .control
-                            .as_ref()
+                            .controls
+                            .get(&run_id)
                             .and_then(|control| control.workspace_root.clone()),
-                        state.control.as_ref().map(|control| control.cancel.clone()),
+                        state
+                            .controls
+                            .get(&run_id)
+                            .map(|control| control.cancel.clone()),
                     )
                 }
                 Err(reason) => return calls.iter().map(|_| Err(reason.clone())).collect(),
@@ -2093,6 +2114,7 @@ impl Kernel {
             let outcomes =
                 futures_util::future::join_all(calls.iter().map(|(tool, arguments_json)| {
                     self.router.execute(
+                        run_id,
                         run.session_id,
                         tool,
                         arguments_json,
@@ -2133,8 +2155,8 @@ impl Kernel {
             let cancelled = {
                 let state = self.state.lock().await;
                 state
-                    .control
-                    .as_ref()
+                    .controls
+                    .get(&run_id)
                     .is_none_or(|control| *control.cancel.borrow())
             };
             if cancelled {
@@ -2151,8 +2173,8 @@ impl Kernel {
                     let bulk = {
                         let state = self.state.lock().await;
                         state
-                            .control
-                            .as_ref()
+                            .controls
+                            .get(&run_id)
                             .and_then(|control| control.bulk_decision.clone())
                     };
                     if let Some(bulk) = bulk {
@@ -2607,7 +2629,7 @@ impl Kernel {
         let waiting = {
             let mut state = self.state.lock().await;
             if Self::active_run_locked(&state, run_id).is_ok() {
-                if let Some(control) = state.control.as_mut() {
+                if let Some(control) = state.controls.get_mut(&run_id) {
                     control.pending = Some(PendingApproval {
                         responder: tx,
                         session_id,
@@ -2735,11 +2757,7 @@ impl Kernel {
         // waiting out its timeout: hand the exec adapter the run's cancel signal.
         let (cancel, run_root) = {
             let state = self.state.lock().await;
-            let control = state
-                .active_run
-                .as_ref()
-                .filter(|active| active.id == run_id)
-                .and_then(|_| state.control.as_ref());
+            let control = state.controls.get(&run_id);
             (
                 control.map(|control| control.cancel.subscribe()),
                 control.and_then(|control| control.workspace_root.clone()),
@@ -2748,6 +2766,7 @@ impl Kernel {
         let outcome = self
             .router
             .execute(
+                run_id,
                 session_id,
                 tool,
                 arguments_json,
@@ -3210,9 +3229,9 @@ impl Kernel {
             }
             if archived
                 && state
-                    .active_run
-                    .as_ref()
-                    .is_some_and(|run| run.session_id == session_id)
+                    .active_runs
+                    .values()
+                    .any(|run| run.session_id == session_id)
             {
                 return Err("Cannot archive a session with an active run".into());
             }
@@ -3580,10 +3599,10 @@ impl Kernel {
     pub(crate) async fn reasoning_token(&self, run_id: i64, token: String) {
         let mut state = self.state.lock().await;
         if state.shutting_down
-            || state.cancelled_run == Some(run_id)
+            || state.cancelled_runs.contains(&run_id)
             || state
-                .control
-                .as_ref()
+                .controls
+                .get(&run_id)
                 .is_none_or(|control| control.finishing || *control.cancel.borrow())
         {
             return;
@@ -3591,23 +3610,23 @@ impl Kernel {
         if Self::active_run_locked(&state, run_id).is_err() {
             return;
         }
-        if state.reasoning_run != Some(run_id) {
-            state.reasoning.clear();
-            state.reasoning_run = Some(run_id);
-        }
-        match state.reasoning.last_mut() {
+        // 键控时间线：并行 run 各自累积，finish 时各自结算——不再存在
+        // 「run 切换清空」语义，因为多 run 同时活跃是常态。
+        let segments = state.reasoning.entry(run_id).or_default();
+        match segments.last_mut() {
             Some(segment) if segment.ended_at.is_none() => segment.text.push_str(&token),
-            _ => state.reasoning.push(ReasoningSegment {
+            _ => segments.push(ReasoningSegment {
                 text: token.clone(),
                 started_at: now_ms(),
                 ended_at: None,
             }),
         }
-        match state.parts.last_mut() {
+        let parts = state.parts.entry(run_id).or_default();
+        match parts.last_mut() {
             Some(part) if part.kind == "reasoning" && part.ended_at.is_none() => {
                 part.text.push_str(&token)
             }
-            _ => state.parts.push(RunPart {
+            _ => parts.push(RunPart {
                 kind: "reasoning".into(),
                 text: token.clone(),
                 index: None,
@@ -3662,35 +3681,40 @@ impl Kernel {
     pub(crate) async fn token(&self, run_id: i64, token: String) {
         let mut state = self.state.lock().await;
         if state.shutting_down
-            || state.cancelled_run == Some(run_id)
+            || state.cancelled_runs.contains(&run_id)
             || state
-                .control
-                .as_ref()
+                .controls
+                .get(&run_id)
                 .is_none_or(|control| control.finishing || *control.cancel.borrow())
         {
             return;
         }
-        if let Some(segment) = state.reasoning.last_mut() {
-            if segment.ended_at.is_none() {
-                segment.ended_at = Some(now_ms());
+        if let Some(segments) = state.reasoning.get_mut(&run_id) {
+            if let Some(segment) = segments.last_mut() {
+                if segment.ended_at.is_none() {
+                    segment.ended_at = Some(now_ms());
+                }
             }
         }
-        if let Some(part) = state.parts.last_mut() {
-            if part.kind == "reasoning" && part.ended_at.is_none() {
-                part.ended_at = Some(now_ms());
+        {
+            let parts = state.parts.entry(run_id).or_default();
+            if let Some(part) = parts.last_mut() {
+                if part.kind == "reasoning" && part.ended_at.is_none() {
+                    part.ended_at = Some(now_ms());
+                }
+            }
+            match parts.last_mut() {
+                Some(part) if part.kind == "content" => part.text.push_str(&token),
+                _ => parts.push(RunPart {
+                    kind: "content".into(),
+                    text: token.clone(),
+                    index: None,
+                    started_at: now_ms(),
+                    ended_at: None,
+                }),
             }
         }
-        match state.parts.last_mut() {
-            Some(part) if part.kind == "content" => part.text.push_str(&token),
-            _ => state.parts.push(RunPart {
-                kind: "content".into(),
-                text: token.clone(),
-                index: None,
-                started_at: now_ms(),
-                ended_at: None,
-            }),
-        }
-        if let Some(run) = state.active_run.as_mut().filter(|run| run.id == run_id) {
+        if let Some(run) = state.active_runs.get_mut(&run_id) {
             run.output.push_str(&token);
             let session_id = run.session_id;
             self.emit_locked(
@@ -3896,11 +3920,11 @@ impl Kernel {
     pub(crate) async fn finish(&self, run_id: i64, status: RunStatus, error: Option<String>) {
         let (mut run, segments, parts) = {
             let mut state = self.state.lock().await;
-            let Some(run) = state.active_run.as_ref().filter(|run| run.id == run_id) else {
+            let Some(run) = state.active_runs.get(&run_id) else {
                 return;
             };
             let mut run = run.clone();
-            let Some(control) = state.control.as_mut() else {
+            let Some(control) = state.controls.get_mut(&run_id) else {
                 return;
             };
             if control.finishing {
@@ -3915,19 +3939,23 @@ impl Kernel {
                 status
             };
             run.error = error;
-            if let Some(segment) = state.reasoning.last_mut() {
-                if segment.ended_at.is_none() {
-                    segment.ended_at = Some(now_ms());
+            // 键控收尾：只结算本 run 的 reasoning/parts，并行 run 互不可见。
+            if let Some(segments) = state.reasoning.get_mut(&run_id) {
+                if let Some(segment) = segments.last_mut() {
+                    if segment.ended_at.is_none() {
+                        segment.ended_at = Some(now_ms());
+                    }
                 }
             }
-            if let Some(part) = state.parts.last_mut() {
-                if part.ended_at.is_none() {
-                    part.ended_at = Some(now_ms());
+            if let Some(parts) = state.parts.get_mut(&run_id) {
+                if let Some(part) = parts.last_mut() {
+                    if part.ended_at.is_none() {
+                        part.ended_at = Some(now_ms());
+                    }
                 }
             }
-            let segments = std::mem::take(&mut state.reasoning);
-            let parts = std::mem::take(&mut state.parts);
-            state.reasoning_run = None;
+            let segments = state.reasoning.remove(&run_id).unwrap_or_default();
+            let parts = state.parts.remove(&run_id).unwrap_or_default();
             (run, segments, parts)
         };
         let _ = self.database.save_run_reasoning(run_id, &segments).await;
@@ -3954,7 +3982,7 @@ impl Kernel {
             run.error = Some(message.clone());
             let mut state = self.state.lock().await;
             state.storage_failed = true;
-            state.active_run = Some(run);
+            state.active_runs.insert(run_id, run);
             // Keep the finishing control/gate: durable run and plan state are not reconciled.
             self.emit_locked(&mut state, EventData::BackendError { message });
             return;
@@ -3987,11 +4015,11 @@ impl Kernel {
             }
         }
         let mut state = self.state.lock().await;
-        state.active_run = None;
+        state.active_runs.remove(&run_id);
         state.last_run = Some(run.clone());
         // Reject any approval still suspended before dropping the control so
         // a waiting execute_model_tool resolves as rejected, not as a hang.
-        if let Some(control) = state.control.as_mut() {
+        if let Some(control) = state.controls.get_mut(&run_id) {
             if let Some(pending) = control.pending.take() {
                 let _ = pending.responder.send(ApprovalResponse {
                     decision: ApprovalDecision::Deny,
@@ -3999,8 +4027,8 @@ impl Kernel {
                 });
             }
         }
-        state.control = None;
-        state.cancelled_run = None;
+        state.controls.remove(&run_id);
+        state.cancelled_runs.remove(&run_id);
         // 工具计时到达于最后一次模型上报之后：终局前把累计值补落库。
         let dirty_metrics = {
             let mut map = self.metrics_acc.lock().unwrap();
@@ -4018,6 +4046,7 @@ impl Kernel {
             let _ = self.database.save_metrics(metrics).await;
         }
         self.write_net.lock().unwrap().remove(&run_id);
+        self.router.drop_run_state(run_id).await;
         self.emit_locked(&mut state, EventData::Status { run: run.clone() });
         self.emit_locked(&mut state, EventData::SessionsChanged);
         match fork_outcome {
@@ -4834,26 +4863,32 @@ impl Kernel {
     }
 
     pub async fn shutdown(&self) -> AppResult<()> {
-        let mut done = {
+        // 并行语义：关停信号广播到所有活动 run 的取消通道，并逐一等待
+        // 收尾——任一 run 悬挂都会阻塞退出，与单例时代语义一致。
+        let dones = {
             let _command = self.commands.lock().await;
             let mut state = self.state.lock().await;
             state.shutting_down = true;
-            state.control.as_mut().map(|control| {
-                let _ = control.cancel.send(true);
-                if let Some(pending) = control.pending.take() {
-                    let _ = pending.responder.send(ApprovalResponse {
-                        decision: ApprovalDecision::Deny,
-                        feedback: None,
-                    });
-                }
-                control.done.clone()
-            })
+            state
+                .controls
+                .values_mut()
+                .map(|control| {
+                    let _ = control.cancel.send(true);
+                    if let Some(pending) = control.pending.take() {
+                        let _ = pending.responder.send(ApprovalResponse {
+                            decision: ApprovalDecision::Deny,
+                            feedback: None,
+                        });
+                    }
+                    control.done.clone()
+                })
+                .collect::<Vec<_>>()
         };
-        if let Some(done) = done.as_mut() {
+        for mut done in dones {
             while !*done.borrow_and_update() {
-                done.changed()
-                    .await
-                    .map_err(|_| "Agent stopped without completing shutdown".to_string())?;
+                if done.changed().await.is_err() {
+                    break;
+                }
             }
         }
         if let Some(worker) = self.connector_worker.lock().unwrap().take() {
@@ -5154,7 +5189,7 @@ mod tests {
 
     async fn wait_for_idle(kernel: &Kernel) {
         tokio::time::timeout(Duration::from_secs(5), async {
-            while kernel.snapshot().await.active_run.is_some() {
+            while !kernel.snapshot().await.active_runs.is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -5174,23 +5209,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_guard_rejects_parallel_runs_mode_changes_and_wrong_ids() {
+    async fn run_guard_parallel_cap_mode_and_wrong_ids() {
         let (kernel, _) = test_kernel().await;
         let (id, _rx) = seed_run(&kernel).await;
-        assert!(kernel
-            .start_model(1, "parallel".into(), Vec::new(), test_config())
-            .await
-            .is_err());
+        // 并行 run 是头等语义：同会话第二个 run 不再被拒绝。
+        let session_id = kernel.database.list_runs().await.unwrap()[0].session_id;
+        let second = seed_run_in_session(&kernel, session_id, Mode::Code).await;
+        assert_ne!(id, second);
+        assert_eq!(kernel.snapshot().await.active_runs.len(), 2);
+        // 模式切换在并行 run 期间可用（Execute 仍因废弃拒绝）。
+        assert!(kernel.set_mode(Mode::Code).await.is_ok());
         assert!(kernel.set_mode(Mode::Execute).await.is_err());
-        assert!(kernel.cancel(id + 1).await.is_ok());
+        // 错误 id 的授权照常拒绝；陈旧取消幂等成功且不误伤。
+        assert!(kernel.cancel(id + 1000).await.is_ok());
         assert!(kernel.authorize_tool(id, "apply_patch").await.is_err());
-        assert!(kernel.authorize_tool(id + 1, "read_session").await.is_err());
+        assert!(kernel.authorize_tool(id + 1000, "read_session").await.is_err());
         kernel.cancel(id).await.unwrap();
         kernel.finish(id, RunStatus::Cancelled, None).await;
         assert_eq!(
-            kernel.list_runs().await.unwrap()[0].status,
+            kernel
+                .list_runs()
+                .await
+                .unwrap()
+                .iter()
+                .find(|run| run.id == id)
+                .unwrap()
+                .status,
             RunStatus::Cancelled
         );
+        // 取消其一不影响另一并行 run 的控制面。
+        assert!(kernel.authorize_tool(second, "read_session").await.is_ok());
+        kernel.cancel(second).await.ok();
+        kernel.finish(second, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_run_cap_is_enforced() {
+        let (kernel, _) = test_kernel().await;
+        let session_id = kernel.create_session(None).await.unwrap().id;
+        let mut ids = Vec::new();
+        for _ in 0..super::MAX_CONCURRENT_RUNS {
+            ids.push(seed_run_in_session(&kernel, session_id, Mode::Code).await);
+        }
+        assert_eq!(
+            kernel.snapshot().await.active_runs.len(),
+            super::MAX_CONCURRENT_RUNS
+        );
+        // 第 9 个 run 超过上限——但注意：seed 直接装填注册表绕过了
+        // start_run 的闸口，真正的容量闸在 start_run 内，这里改测 start_model。
+        let err = kernel
+            .start_model(session_id, "overflow".into(), Vec::new(), test_config())
+            .await
+            .unwrap_err();
+        assert!(err.contains("并发运行上限"), "{err}");
+        for id in ids {
+            kernel.cancel(id).await.ok();
+            kernel.finish(id, RunStatus::Cancelled, None).await;
+        }
         kernel.shutdown().await.unwrap();
     }
 
@@ -5315,27 +5391,33 @@ mod tests {
             }
         });
         let mut state = kernel.state.lock().await;
-        state.active_run = Some(RunView {
+        state.active_runs.insert(
             id,
-            session_id,
-            prompt: "boundary".into(),
-            mode,
-            status: RunStatus::Running,
-            output: String::new(),
-            error: None,
-            created_at: 0,
-            branch_id: None,
-            parent_run_id: None,
-        });
-        state.control = Some(Control {
-            cancel,
-            done,
-            finishing: false,
-            pending: None,
-            bulk_decision: None,
-            pending_question: None,
-            workspace_root: kernel.router.workspace_root().await,
-        });
+            RunView {
+                id,
+                session_id,
+                prompt: "boundary".into(),
+                mode,
+                status: RunStatus::Running,
+                output: String::new(),
+                error: None,
+                created_at: 0,
+                branch_id: None,
+                parent_run_id: None,
+            },
+        );
+        state.controls.insert(
+            id,
+            Control {
+                cancel,
+                done,
+                finishing: false,
+                pending: None,
+                bulk_decision: None,
+                pending_question: None,
+                workspace_root: kernel.router.workspace_root().await,
+            },
+        );
         (id, receiver)
     }
 
@@ -5348,7 +5430,8 @@ mod tests {
         assert!(kernel
             .snapshot()
             .await
-            .active_run
+            .active_runs
+            .first()
             .unwrap()
             .output
             .is_empty());
@@ -5368,8 +5451,8 @@ mod tests {
             .state
             .lock()
             .await
-            .control
-            .as_mut()
+            .controls
+            .get_mut(&id)
             .unwrap()
             .finishing = true;
         assert!(kernel.cancel(id).await.is_ok());
@@ -5378,7 +5461,8 @@ mod tests {
         assert!(kernel
             .snapshot()
             .await
-            .active_run
+            .active_runs
+            .first()
             .unwrap()
             .output
             .is_empty());
@@ -5386,8 +5470,8 @@ mod tests {
             .state
             .lock()
             .await
-            .control
-            .as_mut()
+            .controls
+            .get_mut(&id)
             .unwrap()
             .finishing = false;
         kernel.finish(id, RunStatus::Completed, None).await;
@@ -5545,7 +5629,7 @@ mod tests {
         kernel.finish(id, RunStatus::Completed, None).await;
         let snapshot = kernel.snapshot().await;
         assert!(!snapshot.ready);
-        assert_eq!(snapshot.active_run.unwrap().status, RunStatus::Failed);
+        assert_eq!(snapshot.active_runs[0].status, RunStatus::Failed);
         assert!(kernel.create_session(None).await.is_err());
         assert!(kernel
             .start_model(1, "late".into(), Vec::new(), test_config())
@@ -6877,6 +6961,21 @@ mod tests {
 
         // Confirm again in the same session: the rule still removes the prompt.
         let second_run = seed_run_in_session(&kernel, session_id, Mode::Confirm).await;
+        // 键控 read-before-write 语义：run 2 是独立任务，run 1 的印章不再
+        // 继承——必须先在本 run 内读过 b.txt 才允许覆写。router 直调绕开
+        // 审批门（本测试考察的是写的豁免，不是读的审批）。
+        kernel
+            .router
+            .execute(
+                second_run,
+                session_id,
+                "read_file",
+                r#"{"path":"b.txt"}"#,
+                Some(workspace.path()),
+                None,
+            )
+            .await
+            .unwrap();
         let second = tokio::time::timeout(
             Duration::from_secs(2),
             kernel.execute_model_tool(
@@ -6914,7 +7013,7 @@ mod tests {
         let (kernel, _) = test_kernel().await;
         let (id, _receiver) = seed_run(&kernel).await;
         assert!(!kernel.is_cancelled(id).await);
-        kernel.state.lock().await.cancelled_run = Some(id);
+        kernel.state.lock().await.cancelled_runs.insert(id);
         assert!(kernel.is_cancelled(id).await);
         kernel.shutdown().await.unwrap();
     }

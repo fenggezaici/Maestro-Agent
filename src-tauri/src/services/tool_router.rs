@@ -213,7 +213,7 @@ pub struct ToolRouter {
     workspace: Mutex<Option<PathBuf>>,
     /// 当前 run 的视觉门控（run 启动时由 kernel 按 config 写入；单 active
     /// run 语义与 workspace_root 一致）。false=非视觉模型→图像降级为元数据。
-    vision: Mutex<bool>,
+    vision: Mutex<HashMap<i64, bool>>,
     database: Arc<Database>,
     architecture: Mutex<ArchitectureState>,
     /// 规则暂停（运行态、不持久化——重启自动恢复 fail-safe）：true 时
@@ -223,7 +223,7 @@ pub struct ToolRouter {
     /// Canonical path → fingerprint the agent last observed via `read_file`
     /// (or produced via a successful write). Write tools refuse a file that
     /// was never read or changed since — the ZCode read-before-write rule.
-    file_stamps: Mutex<HashMap<PathBuf, FileStamp>>,
+    file_stamps: Mutex<HashMap<(i64, PathBuf), FileStamp>>,
     /// Background `run_command` tasks keyed `bg-<n>`; outlives the run that
     /// spawned them (ZCode task registry analog).
     background: Mutex<HashMap<String, BgTask>>,
@@ -250,7 +250,7 @@ impl ToolRouter {
                 &maestro_dir.join("credentials"),
             )?,
             workspace: Mutex::new(None),
-            vision: Mutex::new(false),
+            vision: Mutex::new(HashMap::new()),
             database,
             architecture: Mutex::new(ArchitectureState::default()),
             architecture_paused: std::sync::atomic::AtomicBool::new(false),
@@ -417,8 +417,15 @@ impl ToolRouter {
     }
 
     /// run 启动时按 config 写入视觉门控（单 active run 语义，与 workspace 一致）。
-    pub async fn set_vision_capable(&self, capable: bool) {
-        *self.vision.lock().await = capable;
+    pub async fn set_vision_capable(&self, run_id: i64, capable: bool) {
+        self.vision.lock().await.insert(run_id, capable);
+    }
+
+    /// run 终态清理：视觉门控与 read-before-write 证据随 run 消亡——并行
+    /// run 的证据绝不互相继承（A 读过不等于 B 读过）。
+    pub async fn drop_run_state(&self, run_id: i64) {
+        self.vision.lock().await.remove(&run_id);
+        self.file_stamps.lock().await.retain(|(id, _), _| *id != run_id);
     }
 
     pub async fn set_workspace_root(&self, root: Option<PathBuf>) {
@@ -1445,6 +1452,7 @@ impl ToolRouter {
     /// redirect writes/commands to a different directory.
     pub async fn execute(
         &self,
+        run_id: i64,
         session_id: i64,
         tool: &str,
         arguments_json: &str,
@@ -1472,7 +1480,7 @@ impl ToolRouter {
                         rel,
                         crate::adapters::media::MAX_SOURCE_BYTES,
                     )?;
-                    if *self.vision.lock().await {
+                    if self.vision.lock().await.get(&run_id).copied().unwrap_or(false) {
                         let processed = crate::adapters::media::process(&bytes)?;
                         let note = format!(
                             "[图像 {}×{} 已编码注入（{}，{:.0} KiB）]",
@@ -1525,7 +1533,7 @@ impl ToolRouter {
                         .file_stamps
                         .lock()
                         .await
-                        .get(&target)
+                        .get(&(run_id, target.clone()))
                         .copied()
                         .flatten();
                     if current.is_none() || known.is_none() || current != known {
@@ -1573,7 +1581,7 @@ impl ToolRouter {
                 self.file_stamps
                     .lock()
                     .await
-                    .insert(target.clone(), file_stamp(&target));
+                    .insert((run_id, target.clone()), file_stamp(&target));
                 (report.summary.clone(), Some(report))
             }
             "run_command" => {
@@ -1747,7 +1755,7 @@ impl ToolRouter {
                 // Record the observed fingerprint — read-before-write gate.
                 if let Ok(path) = fs::scoped_path(root, rel) {
                     let stamp = file_stamp(&path);
-                    self.file_stamps.lock().await.insert(path, stamp);
+                    self.file_stamps.lock().await.insert((run_id, path), stamp);
                 }
                 (text, None)
             }
@@ -2331,6 +2339,7 @@ mod tests {
         let outcome = router
             .execute(
                 1,
+                1,
                 "run_command",
                 &serde_json::json!({ "command": command, "workdir": "sub" }).to_string(),
                 Some(workspace.path()),
@@ -2349,6 +2358,7 @@ mod tests {
             let result = router
                 .execute(
                     1,
+                    1,
                     "run_command",
                     &serde_json::json!({ "command": "echo hi", "workdir": bad }).to_string(),
                     Some(workspace.path()),
@@ -2361,6 +2371,7 @@ mod tests {
         std::fs::write(workspace.path().join("afile.txt"), "x").unwrap();
         let result = router
             .execute(
+                1,
                 1,
                 "run_command",
                 &serde_json::json!({ "command": "echo hi", "workdir": "afile.txt" }).to_string(),
@@ -2377,6 +2388,7 @@ mod tests {
         let command = "echo done-marker";
         let outcome = router
             .execute(
+                1,
                 1,
                 "run_command",
                 &serde_json::json!({ "command": command, "background": true, "timeout_ms": 10_000 }).to_string(),

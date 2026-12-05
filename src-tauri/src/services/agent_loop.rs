@@ -878,9 +878,9 @@ async fn stream_turn(
     let session_id = kernel
         .snapshot()
         .await
-        .active_run
-        .as_ref()
-        .filter(|run| run.id == run_id)
+        .active_runs
+        .iter()
+        .find(|run| run.id == run_id)
         .map(|run| run.session_id)
         .ok_or("Run no longer active")?;
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();

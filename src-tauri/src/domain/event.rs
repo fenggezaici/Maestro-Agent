@@ -397,6 +397,7 @@ mod tests {
         let snapshot = Snapshot {
             ready: true,
             mode: Mode::Plan,
+            active_runs: Vec::new(),
             active_run: None,
             last_run: None,
             sequence: 1,
@@ -404,7 +405,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(snapshot).unwrap(),
             json!({
-                "ready": true, "mode": "plan", "activeRun": null, "lastRun": null, "sequence": 1,
+                "ready": true, "mode": "plan", "activeRuns": [], "activeRun": null,
+                "lastRun": null, "sequence": 1,
             })
         );
         let run = RunView {
