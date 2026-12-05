@@ -13,6 +13,7 @@ pub mod error;
 pub mod event;
 pub mod extension;
 pub mod memory;
+pub mod permission;
 pub mod message;
 pub mod metrics;
 pub mod plan;
@@ -69,6 +70,10 @@ pub use memory::{
 };
 pub use message::{validate_messages, ChatMessage, ToolCallSpec, ToolSpec};
 pub use metrics::RunMetrics;
+pub use permission::{
+    action_and_resources, evaluate_rules, resource_matches, PermissionEffect, PermissionFile,
+    PermissionRule,
+};
 pub use plan::{
     validate_plan_steps, PlanCard, PlanDecision, PlanDraft, PlanStatus, PlanStep, PlanStepStatus,
     ProposedDiff,

@@ -111,14 +111,18 @@ impl ApprovalRule {
             .filter(|value| !value.is_empty())
         {
             let (pattern, prefix) = match scope {
-                CommandScope::Prefix => (
-                    command
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or(command)
-                        .to_string(),
-                    true,
-                ),
+                CommandScope::Prefix => {
+                    // 前缀收紧到「程序 + 首个参数」：binary 级宽放（npm 覆盖一切
+                    // npm 调用）与用户的授权意图不符——批准 `npm run test` 的
+                    // 前缀规则只应覆盖 `npm run …`，不应对 `npm install` 免审。
+                    let mut tokens = command.split_whitespace();
+                    let program = tokens.next().unwrap_or(command);
+                    let narrowed = match tokens.next() {
+                        Some(first) => format!("{program} {first}"),
+                        None => program.to_string(),
+                    };
+                    (narrowed, true)
+                }
                 CommandScope::Exact => (command.to_string(), false),
             };
             if pattern.chars().count() > MAX_RULE_PATTERN_CHARS {
@@ -191,13 +195,20 @@ mod tests {
     }
 
     #[test]
-    fn command_prefix_matches_same_binary_but_exact_does_not() {
+    fn command_prefix_narrows_to_program_and_first_argument() {
         let prefix =
             ApprovalRule::from_candidate(&command("npm run test"), CommandScope::Prefix).unwrap();
-        assert_eq!(prefix.pattern, "npm");
+        // 收紧后：`npm run test` 的前缀规则是 `npm run`，不再覆盖整个 npm。
+        assert_eq!(prefix.pattern, "npm run");
         assert!(prefix.matches(&command("npm run test")));
-        assert!(prefix.matches(&command("npm install")));
+        assert!(prefix.matches(&command("npm run build")));
+        assert!(!prefix.matches(&command("npm install")));
         assert!(!prefix.matches(&command("pnpm install")));
+
+        // 无参数命令退化为程序名本身（无更窄身份可用）。
+        let bare = ApprovalRule::from_candidate(&command("ls"), CommandScope::Prefix).unwrap();
+        assert_eq!(bare.pattern, "ls");
+        assert!(bare.matches(&command("ls -la")));
 
         let exact =
             ApprovalRule::from_candidate(&command("npm run test"), CommandScope::Exact).unwrap();

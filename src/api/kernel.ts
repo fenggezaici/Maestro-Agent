@@ -2,7 +2,7 @@
 /// `kernel-event` subscription. All `invoke`/`listen` calls for the kernel
 /// live here — nothing else may touch Tauri IPC for these.
 import { invoke } from '@tauri-apps/api/core';
-import type { ApprovalDecision, ApprovalRuleView, CommandScope, QuestionAnswer } from './types';
+import type { ApprovalDecision, ApprovalRuleView, CommandScope, PermissionFileStatus, PermissionRuleView, QuestionAnswer } from './types';
 import { listen } from '@tauri-apps/api/event';
 import { providerModel } from '../providerModels';
 import { resolveCapability } from '../modelCatalog';
@@ -34,6 +34,12 @@ export const kernelApi = {
   listApprovalRules: (runId: number) => invoke<ApprovalRuleView[]>('list_approval_rules', { runId }),
   revokeApprovalRule: (runId: number, rule: ApprovalRuleView) =>
     invoke<boolean>('revoke_approval_rule', { runId, tool: rule.tool, pattern: rule.pattern, prefix: rule.prefix }),
+  /// 权限规则 v2：分层文件规则（全局/项目）与装载状态——只读视图；编辑经
+  /// read/writePermissionFile，后端校验失败不落盘。
+  listPermissionRules: () => invoke<PermissionRuleView[]>('list_permission_rules'),
+  permissionFileStatus: () => invoke<PermissionFileStatus[]>('permission_file_status'),
+  readPermissionFile: (scope: 'global' | 'project') => invoke<string>('read_permission_file', { scope }),
+  writePermissionFile: (scope: 'global' | 'project', content: string) => invoke<void>('write_permission_file', { scope, content }),
   abort: (runId: number) => invoke<void>('abort_chat', { runId }),
   answerQuestion: (runId: number, requestId: string, answers: QuestionAnswer[]) =>
     invoke<void>('answer_user_question', { runId, requestId, answers }),

@@ -5,10 +5,16 @@ import type { ToolCallView } from '../api/types';
 
 const listApprovalRules = vi.fn();
 const revokeApprovalRule = vi.fn();
+const listPermissionRules = vi.fn().mockResolvedValue([]);
+const permissionFileStatus = vi.fn().mockResolvedValue([]);
 vi.mock('../api/kernel', () => ({
   kernelApi: {
     listApprovalRules: (...args: unknown[]) => listApprovalRules(...args),
     revokeApprovalRule: (...args: unknown[]) => revokeApprovalRule(...args),
+    listPermissionRules: (...args: unknown[]) => listPermissionRules(...args),
+    permissionFileStatus: (...args: unknown[]) => permissionFileStatus(...args),
+    readPermissionFile: vi.fn().mockResolvedValue(''),
+    writePermissionFile: vi.fn().mockResolvedValue(undefined),
   },
 }));
 
@@ -78,6 +84,24 @@ it('offers batch and session decisions for a suspended command', async () => {
   expect(onResolveApproval).toHaveBeenCalledWith(7, 'deny_batch');
 });
 
+it('lists file-layer permission rules with source and effect', async () => {
+  listApprovalRules.mockResolvedValue([]);
+  listPermissionRules.mockResolvedValue([
+    { action: 'shell', resource: 'git push *', effect: 'deny', source: 'global' },
+    { action: 'edit', resource: 'src/generated/*', effect: 'ask', source: 'project' },
+  ]);
+  permissionFileStatus.mockResolvedValue([
+    { path: 'C:\\Users\\u\\.maestro\\permissions.json', exists: true, ruleCount: 1, error: null, skippedUntrusted: false },
+  ]);
+  render(<ToolCallRow call={awaiting({})} onResolveApproval={vi.fn()} />);
+
+  const menu = await openApprovalMenu();
+  fireEvent.click(within(menu).getByText('授权规则…'));
+  expect(await screen.findByText('git push *')).toBeInTheDocument();
+  expect(screen.getByText('拒绝 · 全局')).toBeInTheDocument();
+  expect(screen.getByText('询问 · 项目（后匹配优先）')).toBeInTheDocument();
+});
+
 it('lists session rules and revokes one', async () => {
   listApprovalRules.mockResolvedValue([
     { tool: 'run_command', pattern: 'npm', prefix: true },
@@ -88,7 +112,7 @@ it('lists session rules and revokes one', async () => {
 
   const menu = await openApprovalMenu();
   fireEvent.click(within(menu).getByText('授权规则…'));
-  expect(await screen.findByText('本会话授权规则')).toBeInTheDocument();
+  expect(await screen.findByText('本会话授权记忆')).toBeInTheDocument();
   expect(listApprovalRules).toHaveBeenCalledWith(7);
   expect(await screen.findByText('npm *')).toBeInTheDocument();
   expect(screen.getByText('前缀：同前缀的其他命令也会免审')).toBeInTheDocument();

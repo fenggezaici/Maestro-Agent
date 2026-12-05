@@ -146,6 +146,8 @@ const SESSION_GRANT_TOOL: &str = "*";
 enum AuditKind {
     /// 历史 "always allow" 规则命中。
     RuleApproved,
+    /// 权限规则 v2（用户文件层）显式 allow 命中。
+    FileRule,
     /// 本会话「全部放行」生效中。
     SessionGranted,
     /// 只读白名单直接执行（无 shell）。
@@ -210,6 +212,12 @@ pub struct Kernel {
     /// Per-run 按路径累计的 首版 before → 最新 after：write_result 载荷里的
     /// before/after 有截断上限，面板合并多次写入时无法重算净差，由此下发权威计数。
     write_net: RunWriteNet,
+    /// 无头（CLI）运行：无审批客户端——RequireApproval 立即按拒绝闭环并给出
+    /// 模型可读的补救指引，ask_user 直接报错，绝不悬挂等待永不到来的输入。
+    headless: std::sync::atomic::AtomicBool,
+    /// 权限规则 v2：全局/项目文件分层装载（项目层信任门控），在模式门与
+    /// 审批记忆之前求值——用户显式静态策略优先级最高。
+    permissions: crate::services::permissions::Permissions,
     /// Session-scoped "always allow" rules; cleared when the app exits.
     approval_rules: StdMutex<HashMap<i64, Vec<ApprovalRule>>>,
     /// 会话级「全部放行」（ZCode full access 对应物）：纯内存不落库，
@@ -247,6 +255,8 @@ impl Kernel {
         let last_run = database.list_runs().await?.into_iter().next();
         let credentials = CredentialStore::open(&maestro_dir.join("credentials"))?;
         let kernel = Arc::new(Self {
+            headless: std::sync::atomic::AtomicBool::new(false),
+            permissions: crate::services::permissions::Permissions::new(&maestro_dir),
             router: ToolRouter::new(maestro_dir, database.clone())?,
             database,
             state: Mutex::new(RuntimeState {
@@ -1462,6 +1472,14 @@ impl Kernel {
         arguments_json: &str,
         mut cancel: watch::Receiver<bool>,
     ) -> AppResult<String> {
+        // 无头模式没有提问通道：立即报错而不是悬挂死等——模型应自行决策或
+        // 在最终答复中向用户说明需要的信息。
+        if self.is_headless() {
+            return Err(
+                "ask_user is unavailable in headless mode: no interactive client is connected"
+                    .into(),
+            );
+        }
         let arguments: serde_json::Value =
             serde_json::from_str(arguments_json).unwrap_or_else(|_| serde_json::json!({}));
         let questions = parse_questions(&arguments)?;
@@ -1649,6 +1667,60 @@ impl Kernel {
             .unwrap()
             .get(&session_id)
             .is_some_and(|rules| rules.iter().any(|rule| rule.matches(candidate)))
+    }
+
+    /// 权限规则 v2 求值：提取调用的 (action, resource) 对，read/edit 的绝对
+    /// 路径逃出工作区时追加 external_directory 对，再按分层文件规则求值。
+    /// 返回 None 表示无规则命中——调用方回落到模式门与审批记忆。
+    async fn permission_effect(
+        &self,
+        run_root: Option<&std::path::Path>,
+        tool: &str,
+        arguments_json: &str,
+    ) -> Option<crate::domain::PermissionEffect> {
+        let mut pairs = crate::domain::action_and_resources(tool, arguments_json);
+        if pairs.is_empty() {
+            return None;
+        }
+        if let Some(root) = run_root {
+            if matches!(
+                tool,
+                "read_file" | "write_file" | "apply_patch" | "list_dir" | "glob_files" | "grep_files"
+            ) {
+                if let Some((_, resource)) = pairs.first() {
+                    let path = std::path::Path::new(resource);
+                    if path.is_absolute() && !path.starts_with(root) {
+                        let dir = path
+                            .parent()
+                            .map(|parent| parent.to_path_buf())
+                            .unwrap_or_else(|| path.to_path_buf());
+                        pairs.push(("external_directory".into(), dir.to_string_lossy().to_string()));
+                    }
+                }
+            }
+        }
+        // 项目文件层复用 .maestro 信任边界：未信任工作区只生效全局规则。
+        let trusted = self.router.trusted_project_root(run_root).await;
+        self.permissions.evaluate(trusted.as_deref(), &pairs)
+    }
+
+    pub(crate) fn permissions(&self) -> &crate::services::permissions::Permissions {
+        &self.permissions
+    }
+
+    /// CLI 入口在进入运行前调用：此后所有审批悬挂点走无头闭环。
+    pub fn set_headless(&self) {
+        self.headless.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_headless(&self) -> bool {
+        self.headless.load(Ordering::Relaxed)
+    }
+
+    /// 工作区根的 .maestro 信任判定结果（None = 无根或未信任）——权限文件层
+    /// 与 skills/架构规则共用同一边界。
+    pub async fn router_trusted_root(&self, root: Option<&std::path::Path>) -> Option<PathBuf> {
+        self.router.trusted_project_root(root).await
     }
 
     /// Session-scoped rules currently in force, for display and revocation.
@@ -1894,10 +1966,30 @@ impl Kernel {
                         .await,
                 ),
                 Ok(effect) => {
+                    let raw_gate = policy::gate_call(mode, tool, effect, command.as_deref());
+                    // 权限规则 v2（用户显式静态策略）先于审批记忆求值：
+                    // - deny 全模式生效（含 Auto；Plan 的 Deny 本就分流在前）；
+                    // - allow 只豁免 RequireApproval，永不升格 Plan 的绝对拒绝；
+                    // - ask 把 Allow 升级为 RequireApproval，且不被审批记忆或
+                    //   会话全部放行豁免（文件规则是最高优先级的静态策略）。
+                    let permission = self
+                        .permission_effect(run_root.as_deref(), tool, arguments_json)
+                        .await;
+                    let force_ask = permission == Some(crate::domain::PermissionEffect::Ask);
+                    let ruled_gate = match (permission, raw_gate) {
+                        (Some(crate::domain::PermissionEffect::Deny), _) => ToolGate::Deny,
+                        (Some(crate::domain::PermissionEffect::Allow), ToolGate::RequireApproval) => {
+                            audit_kinds[index] = AuditKind::FileRule;
+                            ToolGate::Allow
+                        }
+                        (Some(crate::domain::PermissionEffect::Ask), ToolGate::Allow) => {
+                            ToolGate::RequireApproval
+                        }
+                        _ => raw_gate,
+                    };
                     // 子智能体保持只读硬门槛：可审批在其作用域内一律降级为
                     // 拒绝——它的契约是"不执行命令"，审批卡只能由主对话发起。
-                    let tool_gate = match policy::gate_call(mode, tool, effect, command.as_deref())
-                    {
+                    let tool_gate = match ruled_gate {
                         ToolGate::RequireApproval if subagent_id.is_some() => ToolGate::Deny,
                         result => result,
                     };
@@ -1907,13 +1999,21 @@ impl Kernel {
                                 run_id,
                                 subagent_id,
                                 tool,
-                                format!(
-                                    "Plan Mode blocked tool: {tool}; only read tools and allowlisted read-only commands are allowed"
-                                ),
+                                if permission == Some(crate::domain::PermissionEffect::Deny)
+                                    && raw_gate != ToolGate::Deny
+                                {
+                                    format!(
+                                        "Permission rule denied tool: {tool}; a user permission rule denies this action/resource in every mode"
+                                    )
+                                } else {
+                                    format!(
+                                        "Plan Mode blocked tool: {tool}; only read tools and allowlisted read-only commands are allowed"
+                                    )
+                                },
                             )
                             .await,
                         ),
-                        ToolGate::RequireApproval if auto || full_access => {
+                        ToolGate::RequireApproval if (auto || full_access) && !force_ask => {
                             audit_kinds[index] = if auto {
                                 AuditKind::RuleApproved
                             } else {
@@ -2135,6 +2235,22 @@ impl Kernel {
                         &preview,
                     )
                     .await;
+                    // 无头模式没有审批客户端：悬挂等于死等。直接按拒绝闭环并
+                    // 给出模型可补救的指引（调整模式或权限规则后重试）。
+                    if self.is_headless() {
+                        results.push(
+                            self.block_tool_scoped(
+                                run_id,
+                                subagent_id,
+                                tool,
+                                format!(
+                                    "Maestro requested permission to use {tool}, but no approval client is configured (headless mode). Rerun with a more permissive mode or add an explicit allow rule to permissions.json"
+                                ),
+                            )
+                            .await,
+                        );
+                        continue;
+                    }
                     let (approved, feedback) = self
                         .wait_for_approval(run_id, run.session_id, candidate.clone())
                         .await;
@@ -2536,6 +2652,7 @@ impl Kernel {
     fn audit_label(kind: AuditKind) -> &'static str {
         match kind {
             AuditKind::RuleApproved => "auto-approved",
+            AuditKind::FileRule => "permission rule",
             AuditKind::SessionGranted => "session granted",
             AuditKind::ReadOnlyAllowlist => "read-only allowlist",
             AuditKind::Autonomous => "autonomous",
@@ -4836,6 +4953,203 @@ mod tests {
         .await
         .unwrap();
         (kernel, events)
+    }
+
+    /// test_kernel 变体：暴露 maestro_dir 以便写入 permissions.json。
+    async fn test_kernel_with_dir() -> (Arc<Kernel>, Arc<StdMutex<Vec<KernelEvent>>>, PathBuf) {
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let captured = events.clone();
+        let maestro_dir = tempfile::tempdir().unwrap().keep();
+        let kernel = Kernel::open(
+            ":memory:".into(),
+            maestro_dir.clone(),
+            Arc::new(move |event| captured.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+        (kernel, events, maestro_dir)
+    }
+
+    fn write_global_permissions(maestro_dir: &std::path::Path, json: &str) {
+        std::fs::write(
+            maestro_dir.join(crate::services::permissions::PERMISSIONS_FILE_NAME),
+            json,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_deny_blocks_write_even_in_auto() {
+        let (kernel, _events, maestro_dir) = test_kernel_with_dir().await;
+        write_global_permissions(
+            &maestro_dir,
+            r#"{"permissions":[{"action":"edit","resource":"*","effect":"deny"}]}"#,
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (id, _rx) = seed_run_mode(&kernel, Mode::Auto).await;
+        let err = kernel
+            .execute_model_tool(id, "write_file", r#"{"path":"a.txt","content":"x"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Permission rule denied"), "{err}");
+        assert!(!workspace.path().join("a.txt").exists());
+        kernel.finish(id, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_allow_waives_confirm_approval() {
+        let (kernel, events, maestro_dir) = test_kernel_with_dir().await;
+        write_global_permissions(
+            &maestro_dir,
+            r#"{"permissions":[{"action":"edit","resource":"a.txt","effect":"allow"}]}"#,
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (id, _rx) = seed_run_mode(&kernel, Mode::Confirm).await;
+        // Confirm 模式逐项审批；文件层 allow 命中后直放，不得挂起。
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            kernel.execute_model_tool(id, "write_file", r#"{"path":"a.txt","content":"x"}"#),
+        )
+        .await
+        .expect("file-rule allow must not suspend")
+        .unwrap();
+        assert!(result.contains("a.txt"), "{result}");
+        // 未命中规则的另一个路径仍须审批挂起。
+        let worker = kernel.clone();
+        let suspended = tokio::spawn(async move {
+            worker
+                .execute_model_tool(id, "write_file", r#"{"path":"b.txt","content":"y"}"#)
+                .await
+        });
+        wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
+        kernel.cancel(id).await.unwrap();
+        let _ = suspended.await;
+        kernel.finish(id, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_allow_cannot_lift_plan_deny() {
+        let (kernel, _events, maestro_dir) = test_kernel_with_dir().await;
+        write_global_permissions(
+            &maestro_dir,
+            r#"{"permissions":[{"action":"edit","resource":"*","effect":"allow"}]}"#,
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (id, _rx) = seed_run_mode(&kernel, Mode::Plan).await;
+        let err = kernel
+            .execute_model_tool(id, "write_file", r#"{"path":"a.txt","content":"x"}"#)
+            .await
+            .unwrap_err();
+        // Plan 的 Deny 是物理剥离：allow 永不升格，拒绝文案保持模式语义。
+        assert!(err.contains("Plan Mode blocked"), "{err}");
+        assert!(!workspace.path().join("a.txt").exists());
+        kernel.finish(id, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_ask_forces_approval_even_in_code() {
+        let (kernel, events, maestro_dir) = test_kernel_with_dir().await;
+        write_global_permissions(
+            &maestro_dir,
+            r#"{"permissions":[{"action":"edit","resource":"*","effect":"ask"}]}"#,
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (id, _rx) = seed_run_mode(&kernel, Mode::Code).await;
+        // Code 模式写文件本直放；ask 规则强制挂起审批。
+        let worker = kernel.clone();
+        let pending = tokio::spawn(async move {
+            worker
+                .execute_model_tool(id, "write_file", r#"{"path":"a.txt","content":"x"}"#)
+                .await
+        });
+        wait_for_phase(&events, ToolPhase::AwaitingApproval).await;
+        kernel
+            .resolve_approval(id, ApprovalDecision::AllowOnce, CommandScope::Exact, None)
+            .await
+            .unwrap();
+        assert!(pending.await.unwrap().is_ok());
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("a.txt")).unwrap(),
+            "x"
+        );
+        kernel.finish(id, RunStatus::Completed, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_shell_deny_blocks_in_auto() {
+        let (kernel, _events, maestro_dir) = test_kernel_with_dir().await;
+        write_global_permissions(
+            &maestro_dir,
+            r#"{"permissions":[{"action":"shell","resource":"git push *","effect":"deny"}]}"#,
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (id, _rx) = seed_run_mode(&kernel, Mode::Auto).await;
+        let err = kernel
+            .execute_model_tool(id, "run_command", r#"{"command":"git push origin main"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Permission rule denied"), "{err}");
+        // 复合命令逐段求值：任一段 deny 即整令拒绝。
+        let err = kernel
+            .execute_model_tool(id, "run_command", r#"{"command":"git status && git push"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Permission rule denied"), "{err}");
+        kernel.finish(id, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_permission_file_requires_workspace_trust() {
+        let (kernel, _events, _maestro_dir) = test_kernel_with_dir().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join(".maestro")).unwrap();
+        std::fs::write(
+            workspace.path().join(".maestro").join("permissions.json"),
+            r#"{"permissions":[{"action":"edit","resource":"*","effect":"deny"}]}"#,
+        )
+        .unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (id, _rx) = seed_run_mode(&kernel, Mode::Auto).await;
+        // 未信任：项目文件不生效——写入照常执行。
+        kernel
+            .execute_model_tool(id, "write_file", r#"{"path":"a.txt","content":"x"}"#)
+            .await
+            .unwrap();
+        assert!(workspace.path().join("a.txt").exists());
+        // 信任后：同一调用被项目规则拒绝。
+        kernel
+            .trust_workspace(workspace.path().to_string_lossy().to_string())
+            .await
+            .unwrap();
+        let err = kernel
+            .execute_model_tool(id, "write_file", r#"{"path":"b.txt","content":"y"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Permission rule denied"), "{err}");
+        kernel.finish(id, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
     }
 
     async fn wait_for_idle(kernel: &Kernel) {

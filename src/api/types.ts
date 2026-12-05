@@ -155,6 +155,9 @@ export type ApprovalPreview =
 /// `prefix` rules exist only for `run_command`; both are shown so they can be
 /// reviewed and revoked instead of silently widening.
 export interface ApprovalRuleView { tool: string; pattern: string; prefix: boolean }
+/// 权限规则 v2 文件层（全局/项目 permissions.json）：静态策略，最高优先级。
+export interface PermissionRuleView { action: string; resource: string; effect: 'allow' | 'ask' | 'deny'; source: 'global' | 'project' }
+export interface PermissionFileStatus { path: string; exists: boolean; ruleCount: number; error: string | null; skippedUntrusted: boolean }
 export interface ContextCompaction {  operationId: string; sessionId: number; throughRunId: number; summary: string;
   trigger: 'auto' | 'manual'; status: 'running' | 'completed' | 'failed' | 'interrupted';
   preTokens: number; postTokens?: number | null; createdAt: number;

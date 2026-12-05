@@ -366,6 +366,12 @@ fn program_name(token: &str) -> Option<String> {
 // `^` 换行），逐段判定。`>`/`<` 同样切开：下一段就是重定向目标，越界目标
 // 会被通用路径检查拦下（`echo x > ../f`）。
 
+/// 复合命令切段（权限规则资源按段求值——`git status && rm x` 各段独立命中规则）。
+/// 与内部分类器同一实现：未加引号的 shell 分隔符处切开，引号内容保留原文。
+pub fn split_segments(command: &str) -> Vec<String> {
+    segments(command)
+}
+
 fn segments(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();

@@ -10,6 +10,7 @@ pub mod extensions;
 pub mod git;
 pub mod kernel;
 pub mod memory;
+pub mod permissions;
 pub mod models;
 pub mod sessions;
 pub mod workspace;

@@ -103,7 +103,9 @@ pub fn project_dir(workspace: &Path) -> PathBuf {
 
 /// Whether the workspace carries project `.maestro/` assets that would be
 /// loaded at runtime. Any non-empty agents/skills/commands directory counts —
-/// an empty `.maestro` folder alone does not require trust.
+/// an empty `.maestro` folder alone does not require trust. 规则文件同样计入：
+/// permissions.json（可预授权免审）与 graph_rules.json（可编排沙盘行为）
+/// 都是仓库可携带、运行时生效的静态策略，必须落入同一边界。
 pub fn has_maestro_assets(workspace: &Path) -> Vec<&'static str> {
     let mut found = Vec::new();
     for dir in ["agents", "skills", "commands"] {
@@ -115,6 +117,14 @@ pub fn has_maestro_assets(workspace: &Path) -> Vec<&'static str> {
             .unwrap_or(false);
         if present {
             found.push(dir);
+        }
+    }
+    for (file, label) in [
+        ("permissions.json", "permissions.json"),
+        (crate::domain::RULES_FILE_NAME, "graph_rules.json"),
+    ] {
+        if workspace.join(".maestro").join(file).is_file() {
+            found.push(label);
         }
     }
     found

@@ -812,3 +812,12 @@
 .git-commit-detail { border-top: 1px solid var(--color-border); padding: 8px 10px; }
 .git-commit-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11px; color: var(--color-muted-foreground); margin-bottom: 8px; }
 .git-log-more { align-self: center; margin-top: 6px; }
+
+/* 权限规则 v2 面板 */
+.approval-rules-section { margin-bottom: 14px; }
+.approval-rules-heading { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; margin: 10px 0 6px; color: var(--text-secondary, #8b949e); }
+.approval-file-row { display: flex; flex-direction: column; gap: 2px; padding: 4px 0; border-bottom: 1px dashed rgba(128,128,128,.18); }
+.approval-file-row code { font-size: 11px; word-break: break-all; }
+.approval-file-row em { font-style: normal; font-size: 11px; opacity: .75; }
+.approval-rules-actions { display: flex; gap: 8px; margin-top: 8px; }
+.permission-editor textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 12px; margin-top: 8px; background: var(--bg-input, rgba(128,128,128,.08)); color: inherit; border: 1px solid rgba(128,128,128,.3); border-radius: 6px; padding: 8px; }
