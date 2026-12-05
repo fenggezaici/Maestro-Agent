@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod cli;
 mod commands;
 pub mod domain;
 pub mod services;
