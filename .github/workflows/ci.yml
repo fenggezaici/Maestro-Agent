@@ -54,6 +54,19 @@ jobs:
       - name: Rust tests (unit + integration + IPC/ACL contracts)
         run: cargo test --manifest-path src-tauri/Cargo.toml --workspace
 
+      # 无头 CLI 冒烟：在干净机器上验证统一二进制可分发到 headless 路径——
+      # tests/cli.rs 已覆盖 mock LLM 全链路，这里补的是「二进制真实启动、
+      # 无 GUI 依赖、控制台子系统 attach 不崩溃」的最低保证。
+      - name: Headless CLI smoke (version + doctor)
+        shell: pwsh
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml
+          & target\debug\maestro.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "maestro --version exited $LASTEXITCODE" }
+          & target\debug\maestro.exe doctor
+          # doctor 报告环境缺失（无凭据）是预期内容，但进程必须正常退出。
+          if ($LASTEXITCODE -ne 0) { throw "maestro doctor exited $LASTEXITCODE" }
+
   e2e-preview:
     runs-on: windows-latest
     needs: test
