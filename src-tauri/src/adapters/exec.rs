@@ -585,7 +585,6 @@ pub async fn run_hook_command(
         // cmd /C 把剩余命令行原样当作命令执行——不能用 MSVCRT 转义的 args
         // 拼接（含引号的命令会被加上 cmd 不认识的 `\"` 反斜杠）。raw_arg
         // 逐字传递，echo JSON、带引号路径等用户脚本才能按预期工作。
-        use std::os::windows::process::CommandExt;
         let mut process = Command::new("cmd");
         process.arg("/C").raw_arg(command);
         process

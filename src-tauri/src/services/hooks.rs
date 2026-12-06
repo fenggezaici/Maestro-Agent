@@ -378,8 +378,7 @@ impl HookEngine {
             let timeout = Duration::from_secs(
                 def.timeout
                     .unwrap_or(DEFAULT_TIMEOUT_SECS)
-                    .min(MAX_TIMEOUT_SECS)
-                    .max(1),
+                    .clamp(1, MAX_TIMEOUT_SECS),
             );
             let started = Instant::now();
             let outcome = run_hook_command(cwd, &def.command, &stdin_json, &envs, timeout).await;
@@ -500,7 +499,7 @@ impl HookEngine {
         };
         match fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str::<HooksFile>(&text)
-                .map_err(|reason| format!("hooks 文件解析失败：{reason}").into()),
+                .map_err(|reason| format!("hooks 文件解析失败：{reason}")),
             Err(_) => Ok(HooksFile::default()),
         }
     }
@@ -554,8 +553,7 @@ pub async fn test_run_hook(
     let timeout = Duration::from_secs(
         timeout_secs
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
-            .min(MAX_TIMEOUT_SECS)
-            .max(1),
+            .clamp(1, MAX_TIMEOUT_SECS),
     );
     let started = Instant::now();
     let output = run_hook_command(&cwd, command, stdin_json, &[], timeout).await?;
@@ -649,7 +647,9 @@ mod tests {
         let verdict = engine
             .evaluate(HookEvent::PreToolUse, &input("PreToolUse"), false, &[])
             .await;
-            }
+        assert!(!verdict.blocked());
+        assert_eq!(verdict.contexts, vec!["injected-ctx".to_string()]);
+    }
 
     #[tokio::test]
     async fn plain_stdout_injects_for_prompt_and_session_events() {

@@ -34,10 +34,10 @@ function parseContent(content: string): { file: HooksFile; error: string | null 
 function sampleInput(event: HookEventName): string {
   return JSON.stringify({
     event,
-    sessionId: 1,
-    runId: 7,
+    session_id: 1,
+    run_id: 7,
     tool: event.startsWith('PreTool') || event.startsWith('PostTool') ? 'write_file' : undefined,
-    toolInput: event.startsWith('PreTool') || event.startsWith('PostTool') ? '{"path":"src/a.ts","content":"..."}' : undefined,
+    tool_input: event.startsWith('PreTool') || event.startsWith('PostTool') ? '{"path":"src/a.ts","content":"..."}' : undefined,
     output: event === 'PostToolUse' ? '写入成功' : undefined,
     prompt: event === 'UserPromptSubmit' ? '示例任务' : undefined,
     workspace: 'E:\\\\project',
@@ -48,7 +48,7 @@ function sampleInput(event: HookEventName): string {
 /// Hook 生命周期可视化编辑器：全局/项目两作用域 × 五事件的结构化编辑，
 /// 合成输入试跑与触发审计抽屉。文件是唯一事实源——编辑器是其投影，
 /// 保存=整文件覆盖写（后端二次校验，坏 JSON 不落盘）。
-export default function HooksPanel() {
+function HooksPanelInner() {
   const [config, setConfig] = useState<HooksConfigView | null>(null);
   const [scope, setScope] = useState<'global' | 'project'>('global');
   const [event, setEvent] = useState<HookEventName>('PostToolUse');
@@ -234,4 +234,12 @@ export default function HooksPanel() {
       </div>}
     </div>
   </div>;
+}
+
+// preview 模式不调用 IPC：渲染静态说明而非真实编辑器（项目边界规则）。
+export default function HooksPanel({ preview = false }: { preview?: boolean }) {
+  if (preview) {
+    return <div className="hooks-panel"><p className="hooks-empty">预览模式：hook 生命周期编辑器需要桌面端 IPC，此处仅占位。</p></div>;
+  }
+  return <HooksPanelInner />;
 }

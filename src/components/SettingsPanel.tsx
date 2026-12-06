@@ -113,7 +113,7 @@ export default function SettingsPanel({ open, onOpenChange, preview, preferences
         </div>
         <div hidden={section !== 'agents'}><AgentsSettings preview={preview} focus={agentFocus} /></div>
         <div hidden={section !== 'memory'}><MemorySettings preview={preview} preferences={preferences} onPreferences={onPreferences} /></div>
-        <div hidden={section !== 'hooks'}><HooksPanel /></div>
+        <div hidden={section !== 'hooks'}><HooksPanel preview={preview} /></div>
         <div hidden={section !== 'shortcuts'}>
           <label className="shortcut-search"><Search size={14} /><input aria-label="搜索快捷键" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索快捷键…" /></label>
           <div className="shortcut-row"><div><strong>发送消息</strong><small>保留键 / 输入法安全</small></div><kbd>Ctrl / Cmd + Enter</kbd></div>

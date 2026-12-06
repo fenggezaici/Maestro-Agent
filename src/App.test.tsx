@@ -508,7 +508,7 @@ describe('desktop IPC interface', () => {
     localStorage.setItem('maestro.llm.models.openai', JSON.stringify([{ id: 'configured-model', enabled: true }]));
     fireEvent.click(screen.getByRole('button', { name: '设置' }));
     const nav = screen.getByRole('navigation', { name: '设置分类' });
-    expect(within(nav).getAllByRole('button').map((button) => button.textContent)).toEqual(['常规', '外观', '模型', '子智能体', '记忆', '快捷键']);
+    expect(within(nav).getAllByRole('button').map((button) => button.textContent)).toEqual(['常规', '外观', '模型', '子智能体', '记忆', '钩子', '快捷键']);
     fireEvent.click(screen.getByRole('button', { name: '外观' }));
     expect(screen.queryByText('Temperature')).not.toBeInTheDocument();
     expect(screen.getByText(/默认 100%/)).toBeInTheDocument();

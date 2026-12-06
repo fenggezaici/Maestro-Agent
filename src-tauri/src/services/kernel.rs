@@ -647,7 +647,7 @@ impl Kernel {
                 .await;
             hook_audit.extend(verdict.audit_lines.iter().map(|line| format!("UserPromptSubmit: {line}")));
             if let Some(reason) = verdict.block_reason {
-                return Err(format!("【hook 拦截】{reason}").into());
+                return Err(format!("【hook 拦截】{reason}"));
             }
             contexts.extend(verdict.contexts);
             if !contexts.is_empty() {
@@ -1866,8 +1866,10 @@ impl Kernel {
     /// 工具结果统一后处理（两条返回路径共用）：
     /// 1. PreToolUse hook 的 additionalContext 追加进成功结果尾部；
     /// 2. PostToolUse hook 逐调用求值（仅成功结果），stderr/备注同样尾部回灌。
+    ///
     /// 失败结果不求值——工具未运行成功时 hook 语义不明（PostToolUseFailure
     /// 细分留作后续增量）。
+    #[allow(clippy::too_many_arguments)]
     async fn apply_hook_postprocessing(
         &self,
         run_id: i64,
