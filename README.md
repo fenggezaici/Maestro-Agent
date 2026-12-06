@@ -33,6 +33,7 @@
 | **停止与并行** | 前端乐观终结 + 迟到 token 丢弃；取消按 run_id 精确作用域（并行 run 互不误伤）。**并行 run**：内核 run 注册表/控制面/推理时间线/read-before-write 印章全部按 run_id 键控，同会话内允许多个并发 run（上限 8）；composer「并行新任务」开关开启后提交不再插话而是并行启动，跨会话并行天然成立。**运行中插话（steering）**：run 活动期输入保持可发送——提交即时注入下一轮上下文（`【用户插话】`user 消息，经 `run_messages` 自动持久化回放），时间线渲染为带「插话」徽标的用户气泡；steer 目标为本会话最新活动 run |
 | **权限策略 v2** | opencode 风格有序规则引擎（`{action, resource, effect}`、最后匹配优先、通配符）：deny 全模式物理生效、ask 在 Code/Auto 也强制审批、allow 只免审批永不升格 Plan 物理剥离；三层叠加——全局 `~/.maestro/permissions.json` + 项目 `.maestro/permissions.json`（纳入工作区信任门，克隆不自动授权）+ 审批派生规则（收窄至 program+subcommand 级前缀）；审批规则面板按来源分组管理 |
 | **生命周期钩子** | Claude Code 兼容的 hook 系统：五个事件（PreToolUse/PostToolUse/UserPromptSubmit/SessionStart/Stop）触发用户 shell 命令——事件 JSON 走 stdin、exit 2 阻断（stderr 回灌模型）、stdout 支持 `{"additionalContext":...}`/`{"decision":"block"}` 结构化决策；双层配置（全局 `~/.maestro/hooks.json` + 项目 `.maestro/hooks.json`，项目层纳入工作区信任门）；hook 失败 fail-open 不拖死主流程；Stop 阻断强制续跑限 3 次防死锁；设置面板可视化编辑 + 合成输入测试 + 审计抽屉 |
+| **自动任务** | 应用内嵌调度器驱动既有内核（ZCode 同构）：结构化规则（一次性/间隔/每日/工作日/每周/每月）+ 完整 cron 表达式（croner）；每次运行新会话并打标归档；任务级 mode/模型快照与 per-run workspace 隔离（并行内核承载）；每任务并发闸（进行中不重入不排队）；启动失败退避 30s-4m、连续 5 次转 failure 可一键重启；窗口关闭期间不触发，错过窗口启动时补记 skipped 不补跑；审批语义随 mode——Confirm/Plan 的审批卡在 UI 可见可干预；列表/编辑器（cron 校验+触发预览）/详情历史/四模板全可视化 |
 | **无头 CLI** | 统一二进制分发：无参数走桌面、带子命令走 headless——`maestro run --prompt "..."`（stdin/`--session` 续写/`--mode`/`--json` JSONL 事件流/`--base-url`/`--model`）、`maestro doctor`；与桌面共享内核/SQLite/DPAPI 凭据（CLI 会话桌面可见）；无审批客户端时 RequireApproval 自动拒绝不悬挂；退出码 0/1/2/64；Windows AttachConsole 挂接父终端 |
 | **执行时间线** | reasoning/工具/过程说明按真实事件顺序进入统一工作折叠区，终态只把最后一段正文提取为最终回复；完成后自动折叠、摘要行仅一条分割线，折叠时明细 DOM 不挂载。思考段在正文/插话开始时被原子封口，已结束思考默认折叠为 `思考 · N 秒`；running 块 markdown 用 `useDeferredValue`，陈旧帧不重解析 |
 | **会话分支** | 终态用户轮次提供「从此处分叉」；后端只追加 branch lineage、不复制 run/消息/文件，未命名分支自动从 fork 点意图派生短名称，UI 创建后立即切换到新分支；单分支会话不显示分支控件。context strip 显示当前分支并提供树状只读关系（父分支、fork run）；切换分支只改变对话上下文投影，不回滚或隔离工作区文件。运行中禁止 fork/switch；Agent 可经 request_branch_fork 自主分叉——run 安全结束后执行 fork+switch 并提示，子代理无权调用；兄弟分支 compaction 不参与当前投影。rename/archive、完整分支图仍未实现 |
@@ -109,4 +110,4 @@ cargo build --features tauri/test          # e2e-desktop 前置
 
 ## Roadmap
 
-- 可写子智能体（独立授权+审批）、Activity 费用估算、完整 i18n、自动任务
+- 可写子智能体（独立授权+审批）、Activity 费用估算、完整 i18n

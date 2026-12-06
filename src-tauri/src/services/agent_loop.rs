@@ -3368,6 +3368,7 @@ mod tests {
                 project_id: 1,
                 archived: false,
                 active_branch_id: Some(1),
+                automation_id: None,
             },
             runs: vec![prior],
             plans: Vec::new(),

@@ -211,6 +211,7 @@ mod tests {
                 project_id: 1,
                 archived: false,
                 active_branch_id: Some(2),
+                automation_id: None,
             },
             runs,
             plans: vec![plan(1), plan(3), plan(4)],

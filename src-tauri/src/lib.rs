@@ -149,6 +149,9 @@ pub fn run() {
                 .map_err(std::io::Error::other)?;
             app.manage(kernel.clone());
             app.manage(WorkspaceService::default());
+            // 自动化调度器：仅桌面宿主启动（CLI 无头进程生命周期以秒计，
+            // 不需要也不应携带调度循环）。
+            crate::services::automations::spawn_scheduler(&kernel);
             // Restore MCP servers in the background: a slow npx download must
             // never delay the window or the first chat turn.
             {
@@ -200,6 +203,15 @@ pub fn run() {
             commands::hooks::save_hooks,
             commands::hooks::test_hook,
             commands::hooks::list_hook_audit,
+            commands::automations::list_automations,
+            commands::automations::create_automation,
+            commands::automations::update_automation,
+            commands::automations::delete_automation,
+            commands::automations::set_automation_paused,
+            commands::automations::restart_automation,
+            commands::automations::run_automation_now,
+            commands::automations::automation_history,
+            commands::automations::delete_automation_run_record,
             commands::permissions::permission_file_status,
             commands::permissions::read_permission_file,
             commands::permissions::write_permission_file,

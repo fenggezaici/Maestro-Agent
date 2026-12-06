@@ -1,5 +1,6 @@
 //! Domain layer: pure data structures and side-effect-free rules.
 pub mod activity;
+pub mod automation;
 pub mod agent;
 pub mod approval;
 pub mod architecture;
@@ -22,6 +23,10 @@ pub mod session;
 pub mod subagent;
 pub mod user_question;
 
+pub use automation::{
+    describe_schedule, next_fire, validate_schedule, Automation, AutomationModelConfig,
+    AutomationRun, AutomationRunStatus, AutomationStatus, Schedule, TriggerKind,
+};
 pub use activity::{ActivityDay, ActivitySnapshot, ModelTrendDay, ModelUsage};
 pub use agent::{
     AgentDefinition, AgentItemRef, AgentSource, SubagentDefaults, MAX_SUBAGENT_TOOL_BUDGET,

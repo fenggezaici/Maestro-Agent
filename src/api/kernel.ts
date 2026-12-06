@@ -2,7 +2,7 @@
 /// `kernel-event` subscription. All `invoke`/`listen` calls for the kernel
 /// live here — nothing else may touch Tauri IPC for these.
 import { invoke } from '@tauri-apps/api/core';
-import type { ApprovalDecision, ApprovalRuleView, CommandScope, HookAuditView, HookRunReport, HooksConfigView, PermissionFileStatus, PermissionRuleView, QuestionAnswer } from './types';
+import type { ApprovalDecision, ApprovalRuleView, Automation, AutomationInput, AutomationRun, CommandScope, HookAuditView, HookRunReport, HooksConfigView, PermissionFileStatus, PermissionRuleView, QuestionAnswer } from './types';
 import { listen } from '@tauri-apps/api/event';
 import { providerModel } from '../providerModels';
 import { resolveCapability } from '../modelCatalog';
@@ -46,6 +46,16 @@ export const kernelApi = {
   testHook: (command: string, stdinJson: string, timeoutSecs?: number) =>
     invoke<HookRunReport>('test_hook', { command, stdinJson, timeoutSecs }),
   listHookAudit: () => invoke<HookAuditView[]>('list_hook_audit'),
+  /// 自动任务：CRUD/暂停/手动触发/历史。
+  listAutomations: () => invoke<Automation[]>('list_automations'),
+  createAutomation: (input: AutomationInput) => invoke<Automation>('create_automation', { input }),
+  updateAutomation: (id: number, input: AutomationInput) => invoke<Automation>('update_automation', { id, input }),
+  deleteAutomation: (id: number) => invoke<void>('delete_automation', { id }),
+  setAutomationPaused: (id: number, paused: boolean) => invoke<Automation>('set_automation_paused', { id, paused }),
+  restartAutomation: (id: number) => invoke<Automation>('restart_automation', { id }),
+  runAutomationNow: (id: number) => invoke<void>('run_automation_now', { id }),
+  automationHistory: (id: number) => invoke<AutomationRun[]>('automation_history', { id }),
+  deleteAutomationRunRecord: (recordId: number) => invoke<void>('delete_automation_run_record', { recordId }),
   abort: (runId: number) => invoke<void>('abort_chat', { runId }),
   answerQuestion: (runId: number, requestId: string, answers: QuestionAnswer[]) =>
     invoke<void>('answer_user_question', { runId, requestId, answers }),

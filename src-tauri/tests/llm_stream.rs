@@ -804,6 +804,7 @@ fn history_is_session_scoped_and_the_current_user_message_is_inserted_once() {
             project_id: 1,
             archived: false,
             active_branch_id: Some(1),
+            automation_id: None,
         },
         runs: vec![prior, foreign, current.clone()],
         plans: Vec::new(),

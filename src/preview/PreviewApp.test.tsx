@@ -96,7 +96,8 @@ it('supports search, settings and navigation without pretending unsupported back
   expect(screen.getByRole('button', { name: '外观' })).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: '关闭设置' }));
   fireEvent.click(screen.getByRole('button', { name: /自动任务/ }));
-  expect(screen.getByText('自动任务尚未接入后端，本次重构仅展示入口。')).toBeInTheDocument();
+  expect(screen.getByTestId('automations-view')).toBeInTheDocument();
+  expect(screen.getByText('晨间构建巡检')).toBeInTheDocument();
 });
 
 it('lists the current project sessions flat, switches projects from the switcher and creates a session inside it', async () => {

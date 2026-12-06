@@ -128,6 +128,9 @@ pub struct SessionView {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_branch_id: Option<i64>,
+    /// 自动化任务创建的会话归属（侧栏徽标/过滤）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

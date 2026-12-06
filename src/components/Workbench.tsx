@@ -5,6 +5,7 @@ import * as Tooltip from '@radix-ui/react-tooltip';
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bot, BrainCircuit, ChartNoAxesColumnIncreasing, Check, ChevronDown, Clock3, Code2, Copy, FolderGit2, GitBranch, GitBranchPlus, LayoutGrid, HelpCircle, ListChecks, ListTodo, Monitor, Moon, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Paperclip, Plus, Puzzle, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, Sun, WandSparkles, Zap } from 'lucide-react';
 import type { Mode, PlanCard as Plan, PlanDecision, PlanStep, ProjectView, RunView, SessionBranch, SessionDetail, SessionView, Snapshot, RunMetrics } from '../api/types';
 import CollapsibleBlock from './CollapsibleBlock';
+import AutomationsView from './AutomationsView';
 import MaestroLogo from './MaestroLogo';
 import TaskPlanPanel from './TaskPlanPanel';
 import { preloadViewer } from '../viewer/loader';
@@ -781,7 +782,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
         </div>}
         <nav className="primary-navigation" aria-label="核心导航">
           <button className="navigation-item" aria-current={navigation === 'agents' ? 'page' : undefined} onClick={() => setNavigation('agents')}><Bot size={17} strokeWidth={1.5} /><span>{text.agents}</span><span className="navigation-count">{c.sessions.length}</span></button>
-          <button className="navigation-item" aria-current={navigation === 'automations' ? 'page' : undefined} onClick={() => setNavigation('automations')}><Zap size={17} strokeWidth={1.5} /><span>{text.automations}</span><span className="soon-label">待接入</span></button>
+          <button className="navigation-item" aria-current={navigation === 'automations' ? 'page' : undefined} onClick={() => setNavigation('automations')}><Zap size={17} strokeWidth={1.5} /><span>{text.automations}</span></button>
           <Popover.Root open={appsOpen} onOpenChange={setAppsOpen}>
             {/* 虚拟锚点定位：锚点在行的水平中点，弹层左上角随 side=bottom/align=start
                 落在行中部——横向右移压在侧栏右半区，与侧栏宽度解耦，无需 JS 测量。 */}
@@ -908,7 +909,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
           <ActivityDashboard data={dashboardData} projectName={activityScopes.find((scope) => scope.id === activityScope)?.name ?? '全部项目'} scopes={activityScopes} scope={activityScope} onScopeChange={setActivityScope} onBack={() => setNavigation('agents')} loading={!preview && !liveDashboard && !activityError} error={activityError} />
         </Suspense> : navigation === 'apps' ? <AppsView preview={preview} controller={preview ? undefined : connectors} focus={appFocus} />
           : navigation === 'extensions' ? <ExtensionsView controller={extensions} onConfigureAgent={(name) => { setAgentFocus({ name, tick: Date.now() }); setSettingsOpen(true); }} />
-          : navigation === 'sandbox' ? <Suspense fallback={<div role="status" className="dashboard-loading">Loading sandbox…</div>}><ArchitectureSandbox preview={preview} extensions={extensions} trace={c.architectureTrace ?? null} /></Suspense> : navigation === 'automations' ? <div className="automation-page"><span className="welcome-icon"><Zap size={27} strokeWidth={1.25} /></span><h3>Your agents, on autopilot.</h3><p>定时执行重复性任务，让专注留给更重要的工作。</p><div className="automation-placeholder"><Clock3 size={19} /><div><strong>Scheduled agents</strong><p>自动任务尚未接入后端，本次重构仅展示入口。</p></div><span className="soon-label">Coming soon</span></div><button className="button-ghost" onClick={() => setNavigation('agents')}>返回 Agents<ArrowUpRight size={14} /></button></div>
+          : navigation === 'sandbox' ? <Suspense fallback={<div role="status" className="dashboard-loading">Loading sandbox…</div>}><ArchitectureSandbox preview={preview} extensions={extensions} trace={c.architectureTrace ?? null} /></Suspense> : navigation === 'automations' ? <AutomationsView preview={preview} projects={projects} />
           : <>
             <ChatStream historyRef={history} runs={c.runs} loadingSession={c.loadingSession}
               detailTools={c.detail?.tools} detailReasoning={c.detail?.reasoning} detailParts={c.detail?.parts} liveTools={c.liveTools} liveTimeline={c.liveTimeline}

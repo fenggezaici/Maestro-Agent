@@ -52,6 +52,14 @@ fn now_ms() -> i64 {
 pub const EVENT_NAME: &str = "kernel-event";
 pub type EventSink = Arc<dyn Fn(KernelEvent) + Send + Sync>;
 
+/// start_run 的显式覆盖包：默认全 None = 从全局状态捕获（UI 路径现状）；
+/// 自动化调度器填入任务快照值，实现 per-run 的 mode/workspace 隔离。
+#[derive(Default)]
+struct RunOverrides {
+    mode: Option<Mode>,
+    workspace: Option<PathBuf>,
+}
+
 struct Control {
     cancel: watch::Sender<bool>,
     done: watch::Receiver<bool>,
@@ -321,6 +329,11 @@ impl Kernel {
         &self.credentials
     }
 
+    /// 调度器/IPC 只读访问持久层（crate 内）；外部不经此口写库。
+    pub(crate) fn database(&self) -> &Arc<Database> {
+        &self.database
+    }
+
     /// Startup restore for MCP servers the user left enabled. Failures stay
     /// per-server and never block the app.
     pub async fn start_enabled_mcp(&self) {
@@ -551,7 +564,32 @@ impl Kernel {
         config: ChatConfig,
     ) -> AppResult<i64> {
         config.validate()?;
-        self.start_run(session_id, prompt, images, config).await
+        self.start_run(session_id, prompt, images, config, RunOverrides::default())
+            .await
+    }
+
+    /// 自动化任务专用入口：mode/workspace 按任务快照显式覆盖，
+    /// 不受 UI 全局模式与资源管理器工作区影响（并行隔离的语义基础）。
+    pub async fn start_automation_run(
+        self: &Arc<Self>,
+        session_id: i64,
+        prompt: String,
+        config: ChatConfig,
+        mode: Mode,
+        workspace: Option<PathBuf>,
+    ) -> AppResult<i64> {
+        config.validate()?;
+        self.start_run(
+            session_id,
+            prompt,
+            Vec::new(),
+            config,
+            RunOverrides {
+                mode: Some(mode),
+                workspace,
+            },
+        )
+        .await
     }
 
     async fn start_run(
@@ -560,6 +598,7 @@ impl Kernel {
         prompt: String,
         images: Vec<String>,
         mut config: ChatConfig,
+        overrides: RunOverrides,
     ) -> AppResult<i64> {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() || prompt.len() > 8192 {
@@ -579,19 +618,19 @@ impl Kernel {
                     "已达并发运行上限（{MAX_CONCURRENT_RUNS}），请等待现有运行完成"
                 ));
             }
-            state.mode
+            overrides.mode.unwrap_or(state.mode)
         };
         // Workspace fallback: sessions live inside projects — use the project's
         // path so read tools work even before the user opens the Explorer.
         // （原位于建 run 之后；hook 求值需要正确工作区，提前——不依赖 run id）
-        {
-            if self.router.workspace_root().await.is_none() {
-                if let Ok(Some(path)) = self.database.project_path_for_session(session_id).await {
-                    if !path.trim().is_empty() {
-                        self.router
-                            .set_workspace_root(Some(std::path::PathBuf::from(path)))
-                            .await;
-                    }
+        // 自动化 run 携带显式 workspace 时跳过本块：既不读也不写全局 router
+        // root——UI 用户打开的工作区与自动化任务的项目互不串扰。
+        if overrides.workspace.is_none() && self.router.workspace_root().await.is_none() {
+            if let Ok(Some(path)) = self.database.project_path_for_session(session_id).await {
+                if !path.trim().is_empty() {
+                    self.router
+                        .set_workspace_root(Some(std::path::PathBuf::from(path)))
+                        .await;
                 }
             }
         }
@@ -601,12 +640,15 @@ impl Kernel {
         let mut prompt = prompt;
         let mut hook_audit: Vec<String> = Vec::new();
         {
-            let workspace = self
-                .router
-                .workspace_root()
-                .await
-                .map(|root| root.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let workspace = match overrides.workspace.clone() {
+                Some(root) => root.to_string_lossy().to_string(),
+                None => self
+                    .router
+                    .workspace_root()
+                    .await
+                    .map(|root| root.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            };
             let first_in_session = self
                 .hook_session_fired
                 .lock()
@@ -685,7 +727,10 @@ impl Kernel {
             branch_id,
             parent_run_id,
         };
-        let run_root = self.router.workspace_root().await;
+        let run_root = match overrides.workspace.clone() {
+            Some(root) => Some(root),
+            None => self.router.workspace_root().await,
+        };
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         {
@@ -4251,6 +4296,24 @@ impl Kernel {
         // 目标已终态，而此时 finish_run 已落库；同时保证前端收到完成事件时
         // 分支已经切换，queued start 不会落在旧分支上。仅 completed 执行——
         // 用户取消/失败意味着"停下来"，不应再被自动换路。
+        // 自动化完结联动：run 持久化落库后同步终结 automation_runs 历史行——
+        // 确定性单次写入，无需调度器轮询。非自动化 run 的 run_id 零匹配天然跳过。
+        {
+            let automation_status = match run.status {
+                RunStatus::Completed => "succeeded",
+                RunStatus::Cancelled => "stopped",
+                _ => "failed",
+            };
+            let _ = self
+                .database
+                .finalize_automation_run_by_run_id(
+                    run_id,
+                    automation_status,
+                    run.error.as_deref(),
+                    crate::domain::unix_now(),
+                )
+                .await;
+        }
         let pending_fork = self.pending_branch_forks.lock().unwrap().remove(&run_id);
         let mut fork_outcome: Option<(String, Result<crate::domain::SessionBranch, String>)> = None;
         if let Some(request) = pending_fork {

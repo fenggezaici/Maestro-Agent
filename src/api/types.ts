@@ -172,6 +172,39 @@ export interface HookRunReport { command: string; code: number; stdout: string; 
 export interface HookAuditView { id: number; runId: number; detail: string; createdAt: number }
 export const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'SessionStart', 'Stop'] as const;
 export type HookEventName = (typeof HOOK_EVENTS)[number];
+
+/// 自动任务：与 Rust domain/automation.rs 线格式一致（Schedule 内标签 kind/snake_case）。
+export type Schedule =
+  | { kind: 'once'; at: number }
+  | { kind: 'interval'; minutes: number }
+  | { kind: 'daily'; hour: number; minute: number }
+  | { kind: 'weekdays'; hour: number; minute: number }
+  | { kind: 'weekly'; weekday: number; hour: number; minute: number }
+  | { kind: 'monthly'; day: number; hour: number; minute: number }
+  | { kind: 'cron'; expr: string };
+export type AutomationStatus = 'active' | 'paused' | 'completed' | 'failure';
+export type AutomationRunStatus = 'running' | 'succeeded' | 'failed' | 'stopped' | 'skipped';
+export interface AutomationModelConfig {
+  provider: string; credentialProvider?: string | null; baseUrl: string; model: string;
+  reasoningEffort?: string | null; visionCapable: boolean; memoryEnabled: boolean;
+}
+export interface Automation {
+  id: number; title: string; prompt: string; projectId: number | null;
+  schedule: Schedule; mode: Mode; model: AutomationModelConfig;
+  endDate: number | null; maxRuns: number | null;
+  status: AutomationStatus; consecutiveStartFailures: number;
+  nextRunAt: number | null; runCount: number; lastRunAt: number | null;
+  createdAt: number; updatedAt: number;
+}
+export interface AutomationRun {
+  id: number; automationId: number; runId: number | null; sessionId: number | null;
+  triggerKind: 'scheduled' | 'manual'; status: AutomationRunStatus;
+  error: string | null; triggeredAt: number; finishedAt: number | null;
+}
+export interface AutomationInput {
+  title: string; prompt: string; projectId: number | null; schedule: Schedule;
+  mode: Mode; model: AutomationModelConfig; endDate: number | null; maxRuns: number | null;
+}
 export interface ContextCompaction {  operationId: string; sessionId: number; throughRunId: number; summary: string;
   trigger: 'auto' | 'manual'; status: 'running' | 'completed' | 'failed' | 'interrupted';
   preTokens: number; postTokens?: number | null; createdAt: number;

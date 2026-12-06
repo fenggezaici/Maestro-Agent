@@ -812,6 +812,426 @@ impl Database {
         .await
     }
 
+    pub async fn get_project(&self, id: i64) -> AppResult<Option<ProjectView>> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT id, name, path, (archived_at IS NOT NULL), created_at FROM projects WHERE id = ?1",
+                    [id],
+                    project_row,
+                )
+                .optional()
+                .map_err(db_error)
+        })
+        .await
+    }
+
+    /// 已消耗的调度触发次数（skipped 不算、manual 不算——max_runs 额度语义）。
+    pub async fn count_scheduled_runs(&self, automation_id: i64) -> AppResult<i64> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM automation_runs WHERE automation_id = ?1 AND trigger_kind = 'scheduled' AND status != 'skipped'",
+                    [automation_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)
+        })
+        .await
+    }
+
+    // ---- 自动任务（automations）----
+
+    /// 创建任务。`next_run_at` 由调用方（IPC/调度器）按创建时刻预先算好。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_automation(
+        &self,
+        title: &str,
+        prompt: &str,
+        project_id: Option<i64>,
+        schedule_json: &str,
+        mode: &str,
+        model_json: &str,
+        end_date: Option<i64>,
+        max_runs: Option<u32>,
+        next_run_at: Option<i64>,
+    ) -> AppResult<i64> {
+        let title = title.to_string();
+        let prompt = prompt.to_string();
+        let schedule_json = schedule_json.to_string();
+        let mode = mode.to_string();
+        let model_json = model_json.to_string();
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO automations
+                     (title, prompt, project_id, schedule_json, mode, model_json, end_date, max_runs, next_run_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    rusqlite::params![
+                        title, prompt, project_id, schedule_json, mode, model_json,
+                        end_date, max_runs.map(i64::from), next_run_at,
+                    ],
+                )
+                .map_err(db_error)?;
+            Ok(connection.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// 全字段更新（编辑器整表单保存）；`next_run_at` 由调用方按变更时刻重算。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_automation(
+        &self,
+        id: i64,
+        title: &str,
+        prompt: &str,
+        schedule_json: &str,
+        mode: &str,
+        model_json: &str,
+        end_date: Option<i64>,
+        max_runs: Option<u32>,
+        next_run_at: Option<i64>,
+    ) -> AppResult<()> {
+        let title = title.to_string();
+        let prompt = prompt.to_string();
+        let schedule_json = schedule_json.to_string();
+        let mode = mode.to_string();
+        let model_json = model_json.to_string();
+        self.call(move |connection| {
+            let changed = connection
+                .execute(
+                    "UPDATE automations SET title = ?2, prompt = ?3, schedule_json = ?4, mode = ?5,
+                     model_json = ?6, end_date = ?7, max_runs = ?8, next_run_at = ?9,
+                     consecutive_start_failures = 0, updated_at = unixepoch()
+                     WHERE id = ?1",
+                    rusqlite::params![
+                        id, title, prompt, schedule_json, mode, model_json,
+                        end_date, max_runs.map(i64::from), next_run_at,
+                    ],
+                )
+                .map_err(db_error)?;
+            if changed != 1 {
+                return Err("Automation not found".into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_automation(&self, id: i64) -> AppResult<()> {
+        self.call(move |connection| {
+            connection
+                .execute("DELETE FROM automations WHERE id = ?1", [id])
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_automation(&self, id: i64) -> AppResult<Option<crate::domain::Automation>> {
+        self.call(move |connection| read_automation(connection, id)).await
+    }
+
+    /// 全部任务（跨项目列表），附项目名与进行中标记。
+    pub async fn list_automations(&self) -> AppResult<Vec<crate::domain::Automation>> {
+        self.call(|connection| {
+            let mut statement = connection
+                .prepare("SELECT id FROM automations ORDER BY created_at, id")
+                .map_err(db_error)?;
+            let ids = statement
+                .query_map([], |row| row.get::<_, i64>(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            ids.into_iter()
+                .map(|id| read_automation(connection, id)?.ok_or("Automation vanished".into()))
+                .collect()
+        })
+        .await
+    }
+
+    /// 到点待触发任务：active 且 next_run_at ≤ now。
+    pub async fn due_automations(&self, now: i64) -> AppResult<Vec<crate::domain::Automation>> {
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id FROM automations WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= ?1
+                     ORDER BY next_run_at, id",
+                )
+                .map_err(db_error)?;
+            let ids = statement
+                .query_map([now], |row| row.get::<_, i64>(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            ids.into_iter()
+                .map(|id| read_automation(connection, id)?.ok_or("Automation vanished".into()))
+                .collect()
+        })
+        .await
+    }
+
+    /// active 且 next_run_at 显著过期（启动补记 skipped 扫描）。
+    pub async fn stale_automations(&self, before: i64) -> AppResult<Vec<crate::domain::Automation>> {
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id FROM automations WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at < ?1
+                     ORDER BY next_run_at, id",
+                )
+                .map_err(db_error)?;
+            let ids = statement
+                .query_map([before], |row| row.get::<_, i64>(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            ids.into_iter()
+                .map(|id| read_automation(connection, id)?.ok_or("Automation vanished".into()))
+                .collect()
+        })
+        .await
+    }
+
+    /// 状态机迁移（pause/resume/complete/failure）；resume 时由调用方重算 next_run_at。
+    pub async fn set_automation_status(
+        &self,
+        id: i64,
+        status: &str,
+        next_run_at: Option<i64>,
+    ) -> AppResult<()> {
+        let status = status.to_string();
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "UPDATE automations SET status = ?2, next_run_at = ?3, updated_at = unixepoch() WHERE id = ?1",
+                    rusqlite::params![id, status, next_run_at],
+                )
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 触发后调度状态推进：重排 next / 计数 / 清零启动失败。
+    /// 刻意不触碰 updated_at——它是调度相位锚点（Interval 起算点），
+    /// 只能随用户编辑变更，否则间隔触发逐次漂移。
+    pub async fn advance_automation_schedule(
+        &self,
+        id: i64,
+        next_run_at: Option<i64>,
+        increment_run_count: bool,
+    ) -> AppResult<()> {
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "UPDATE automations SET next_run_at = ?2,
+                     run_count = run_count + ?3,
+                     consecutive_start_failures = 0
+                     WHERE id = ?1",
+                    rusqlite::params![id, next_run_at, if increment_run_count { 1 } else { 0 }],
+                )
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 启动失败退避：重排 next（退避时刻）并累加连续失败；达上限由调用方置 failure。
+    pub async fn record_start_failure(&self, id: i64, retry_at: Option<i64>) -> AppResult<i64> {
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "UPDATE automations SET next_run_at = ?2,
+                     consecutive_start_failures = consecutive_start_failures + 1
+                     WHERE id = ?1",
+                    rusqlite::params![id, retry_at],
+                )
+                .map_err(db_error)?;
+            connection
+                .query_row(
+                    "SELECT consecutive_start_failures FROM automations WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)
+        })
+        .await
+    }
+
+    /// 触发时插入 running 历史行。
+    pub async fn insert_automation_run(
+        &self,
+        automation_id: i64,
+        run_id: Option<i64>,
+        session_id: Option<i64>,
+        trigger_kind: &str,
+        triggered_at: i64,
+    ) -> AppResult<i64> {
+        let trigger_kind = trigger_kind.to_string();
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO automation_runs (automation_id, run_id, session_id, trigger_kind, status, triggered_at)
+                     VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+                    rusqlite::params![automation_id, run_id, session_id, trigger_kind, triggered_at],
+                )
+                .map_err(db_error)?;
+            Ok(connection.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// 插入立即终态的历史行（skipped/启动即失败）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_finished_automation_run(
+        &self,
+        automation_id: i64,
+        trigger_kind: &str,
+        status: &str,
+        error: Option<&str>,
+        triggered_at: i64,
+    ) -> AppResult<i64> {
+        let trigger_kind = trigger_kind.to_string();
+        let status = status.to_string();
+        let error = error.map(str::to_string);
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "INSERT INTO automation_runs (automation_id, trigger_kind, status, error, triggered_at, finished_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    rusqlite::params![automation_id, trigger_kind, status, error, triggered_at],
+                )
+                .map_err(db_error)?;
+            Ok(connection.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// finish 联动：按 run_id 终结进行中的历史行。返回受影响行数。
+    pub async fn finalize_automation_run_by_run_id(
+        &self,
+        run_id: i64,
+        status: &str,
+        error: Option<&str>,
+        finished_at: i64,
+    ) -> AppResult<usize> {
+        let status = status.to_string();
+        let error = error.map(str::to_string);
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "UPDATE automation_runs SET status = ?2, error = COALESCE(?3, error), finished_at = ?4
+                     WHERE run_id = ?1 AND status = 'running'",
+                    rusqlite::params![run_id, status, error, finished_at],
+                )
+                .map_err(db_error)
+        })
+        .await
+    }
+
+    /// 任务是否存在进行中的运行（并发闸）。
+    pub async fn active_automation_run(&self, automation_id: i64) -> AppResult<bool> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE automation_id = ?1 AND status = 'running')",
+                    [automation_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)
+        })
+        .await
+    }
+
+    /// 任务历史（新到旧）。
+    pub async fn automation_history(
+        &self,
+        automation_id: i64,
+    ) -> AppResult<Vec<crate::domain::AutomationRun>> {
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id, automation_id, run_id, session_id, trigger_kind, status, error, triggered_at, finished_at
+                     FROM automation_runs WHERE automation_id = ?1 ORDER BY id DESC LIMIT 200",
+                )
+                .map_err(db_error)?;
+            let rows = statement
+                .query_map([automation_id], automation_run_row)
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn delete_automation_run_record(&self, id: i64) -> AppResult<()> {
+        self.call(move |connection| {
+            connection
+                .execute("DELETE FROM automation_runs WHERE id = ?1", [id])
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 自动化会话打标：创建时写入 automation_id。
+    pub async fn create_automation_session(
+        &self,
+        project_id: i64,
+        automation_id: i64,
+        title: &str,
+    ) -> AppResult<SessionView> {
+        let title = title.to_string();
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(db_error)?;
+            let changed = transaction
+                .execute(
+                    "INSERT INTO sessions (title, project_id, automation_id)
+                     SELECT ?2, ?1, ?3 WHERE EXISTS
+                     (SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+                    rusqlite::params![project_id, title, automation_id],
+                )
+                .map_err(db_error)?;
+            if changed != 1 {
+                return Err("Project is missing or archived".into());
+            }
+            let session_id = transaction.last_insert_rowid();
+            transaction
+                .execute(
+                    "INSERT INTO session_branches (session_id, name) VALUES (?1, 'main')",
+                    [session_id],
+                )
+                .map_err(db_error)?;
+            let branch_id = transaction.last_insert_rowid();
+            transaction
+                .execute(
+                    "UPDATE sessions SET active_branch_id = ?2 WHERE id = ?1",
+                    rusqlite::params![session_id, branch_id],
+                )
+                .map_err(db_error)?;
+            transaction.commit().map_err(db_error)?;
+            read_session_view(connection, session_id)
+        })
+        .await
+    }
+
+    /// 侧栏过滤/徽标用：会话的 automation 归属。
+    pub async fn automation_id_for_session(&self, session_id: i64) -> AppResult<Option<i64>> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT automation_id FROM sessions WHERE id = ?1",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)
+                .map(|value| value.flatten())
+        })
+        .await
+    }
+
     pub async fn session_detail(&self, session_id: i64) -> AppResult<SessionDetail> {
         self.call(move |connection| {
             let session = read_session_view(connection, session_id)?;
@@ -2225,7 +2645,7 @@ fn read_metrics(connection: &Connection, session_id: i64) -> AppResult<Vec<RunMe
 }
 
 const SESSION_COLUMNS: &str = "s.id, s.title, s.updated_at,
-     (SELECT COUNT(*) FROM runs WHERE session_id = s.id), s.project_id, (s.archived_at IS NOT NULL), s.active_branch_id";
+     (SELECT COUNT(*) FROM runs WHERE session_id = s.id), s.project_id, (s.archived_at IS NOT NULL), s.active_branch_id, s.automation_id";
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionView> {
     Ok(SessionView {
@@ -2236,7 +2656,120 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionView> {
         project_id: row.get(4)?,
         archived: row.get(5)?,
         active_branch_id: row.get(6)?,
+        automation_id: row.get(7)?,
     })
+}
+
+fn automation_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::domain::AutomationRun> {
+    use crate::domain::{AutomationRunStatus, TriggerKind};
+    let trigger = row.get::<_, String>(4)?;
+    let status = row.get::<_, String>(5)?;
+    Ok(crate::domain::AutomationRun {
+        id: row.get(0)?,
+        automation_id: row.get(1)?,
+        run_id: row.get(2)?,
+        session_id: row.get(3)?,
+        trigger_kind: if trigger == "manual" { TriggerKind::Manual } else { TriggerKind::Scheduled },
+        status: match status.as_str() {
+            "succeeded" => AutomationRunStatus::Succeeded,
+            "failed" => AutomationRunStatus::Failed,
+            "stopped" => AutomationRunStatus::Stopped,
+            "skipped" => AutomationRunStatus::Skipped,
+            _ => AutomationRunStatus::Running,
+        },
+        error: row.get(6)?,
+        triggered_at: row.get(7)?,
+        finished_at: row.get(8)?,
+    })
+}
+
+/// 组装 Automation 视图行：JSON 字段反序列化 + 项目名 + 进行中标记。
+fn read_automation(connection: &Connection, id: i64) -> AppResult<Option<crate::domain::Automation>> {
+    use crate::domain::{AutomationStatus, Mode};
+    let row = connection
+        .query_row(
+            "SELECT a.id, a.title, a.prompt, a.project_id, a.schedule_json, a.mode, a.model_json,
+             a.status, a.next_run_at, a.end_date, a.max_runs, a.run_count, a.consecutive_start_failures,
+             a.created_at, a.updated_at,
+             (SELECT name FROM projects WHERE id = a.project_id),
+             EXISTS(SELECT 1 FROM automation_runs WHERE automation_id = a.id AND status = 'running')
+             FROM automations a WHERE a.id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, i64>(11)?,
+                    row.get::<_, i64>(12)?,
+                    row.get::<_, i64>(13)?,
+                    row.get::<_, i64>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, bool>(16)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some((
+        id,
+        title,
+        prompt,
+        project_id,
+        schedule_json,
+        mode,
+        model_json,
+        status,
+        next_run_at,
+        end_date,
+        max_runs,
+        run_count,
+        consecutive_start_failures,
+        created_at,
+        updated_at,
+        project_name,
+        has_active_run,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let schedule = serde_json::from_str(&schedule_json)
+        .map_err(|reason| format!("自动化调度数据损坏：{reason}"))?;
+    let model = serde_json::from_str(&model_json)
+        .map_err(|reason| format!("自动化模型配置损坏：{reason}"))?;
+    let mode = match mode.as_str() {
+        "plan" => Mode::Plan,
+        "confirm" => Mode::Confirm,
+        "auto" => Mode::Auto,
+        _ => Mode::Code,
+    };
+    Ok(Some(crate::domain::Automation {
+        id,
+        title,
+        prompt,
+        project_id,
+        schedule,
+        mode,
+        model,
+        status: AutomationStatus::parse(&status).unwrap_or(AutomationStatus::Active),
+        next_run_at,
+        end_date,
+        max_runs: max_runs.map(|value| value.max(0) as u32),
+        run_count,
+        consecutive_start_failures,
+        created_at,
+        updated_at,
+        has_active_run,
+        project_name,
+    }))
 }
 
 fn project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectView> {
@@ -2458,9 +2991,9 @@ fn initialize(path: PathBuf) -> AppResult<Connection> {
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(db_error)?;
-    if version > 26 {
+    if version > 27 {
         return Err(format!(
-            "Database schema {version} is newer than supported version 26"
+            "Database schema {version} is newer than supported version 27"
         ));
     }
     connection
@@ -2921,6 +3454,46 @@ fn initialize(path: PathBuf) -> AppResult<Connection> {
              PRAGMA user_version = 26;"
         ).map_err(db_error)?;
     }
+    if version < 27 {
+        transaction.execute_batch(
+            "CREATE TABLE automations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+                schedule_json TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                model_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active'
+                    CHECK(status IN ('active', 'paused', 'completed', 'failure')),
+                next_run_at INTEGER,
+                end_date INTEGER,
+                max_runs INTEGER,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                consecutive_start_failures INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );
+             CREATE INDEX automations_due ON automations(status, next_run_at);
+             CREATE TABLE automation_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                automation_id INTEGER NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+                run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+                session_id INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
+                trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('scheduled', 'manual')),
+                status TEXT NOT NULL
+                    CHECK(status IN ('running', 'succeeded', 'failed', 'stopped', 'skipped')),
+                error TEXT,
+                triggered_at INTEGER NOT NULL,
+                finished_at INTEGER
+             );
+             CREATE INDEX automation_runs_task ON automation_runs(automation_id, id);
+             CREATE INDEX automation_runs_run ON automation_runs(run_id);
+             ALTER TABLE sessions ADD COLUMN automation_id INTEGER
+                 REFERENCES automations(id) ON DELETE SET NULL;
+             PRAGMA user_version = 27;"
+        ).map_err(db_error)?;
+    }
     transaction.execute("UPDATE plan_cards SET status = 'invalidated' WHERE status = 'pending' AND run_id IN (SELECT id FROM runs WHERE status = 'running')", []).map_err(db_error)?;
     transaction
         .execute(
@@ -3232,6 +3805,9 @@ mod tests {
                          DROP TABLE session_branches;
                          DROP TABLE trusted_workspaces;
                          DROP TABLE approval_rules;
+                         DROP TABLE automation_runs;
+                         DROP TABLE automations;
+                         ALTER TABLE sessions DROP COLUMN automation_id;
                          PRAGMA user_version = 13;",
                     )
                     .map_err(db_error)
@@ -3269,7 +3845,7 @@ mod tests {
                 "missing {column}"
             );
         }
-        assert_eq!(version, 26);
+        assert_eq!(version, 27);
         reopened.shutdown().await.unwrap();
     }
 
@@ -3305,6 +3881,9 @@ mod tests {
                          DROP TABLE session_branches;
                          DROP TABLE trusted_workspaces;
                          DROP TABLE approval_rules;
+                         DROP TABLE automation_runs;
+                         DROP TABLE automations;
+                         ALTER TABLE sessions DROP COLUMN automation_id;
                          PRAGMA user_version = 12;",
                     )
                     .map_err(db_error)
@@ -3334,7 +3913,7 @@ mod tests {
             has_parts, 1,
             "run_parts must be created when upgrading from v12"
         );
-        assert_eq!(version, 26);
+        assert_eq!(version, 27);
         reopened.shutdown().await.unwrap();
     }
 
@@ -3346,7 +3925,7 @@ mod tests {
         database
             .call(|connection| {
                 connection
-                    .pragma_update(None, "user_version", 27)
+                    .pragma_update(None, "user_version", 28)
                     .map_err(db_error)
             })
             .await
@@ -3534,6 +4113,9 @@ mod tests {
                          ALTER TABLE runs DROP COLUMN branch_id;
                          ALTER TABLE sessions DROP COLUMN active_branch_id;
                          DROP TABLE session_branches;
+                         DROP TABLE automation_runs;
+                         DROP TABLE automations;
+                         ALTER TABLE sessions DROP COLUMN automation_id;
                          PRAGMA user_version = 25;",
                     )
                     .map_err(db_error)
@@ -4588,4 +5170,63 @@ mod tests {
         assert!(database.delete_connector(id).await.unwrap());
         database.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn automation_crud_and_due_scan_roundtrip() {
+        let database = Database::open(":memory:".into()).await.unwrap();
+        let schedule = serde_json::to_string(&crate::domain::Schedule::Interval { minutes: 60 }).unwrap();
+        let model = r#"{"provider":"deepseek","baseUrl":"https://api.deepseek.com","model":"deepseek-chat","visionCapable":false,"memoryEnabled":true}"#;
+        let now = crate::domain::unix_now();
+        let id = database
+            .create_automation("晨检", "跑测试", None, &schedule, "auto", model, None, None, Some(now - 10))
+            .await
+            .unwrap();
+        // 到点扫描命中
+        let due = database.due_automations(now).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].title, "晨检");
+        assert_eq!(due[0].mode, crate::domain::Mode::Auto);
+        assert!(matches!(due[0].schedule, crate::domain::Schedule::Interval { minutes: 60 }));
+        // 运行历史与并发闸（run/session 外键真实化）
+        assert!(!database.active_automation_run(id).await.unwrap());
+        let project = database
+            .create_project("p".into(), Some(std::env::temp_dir().to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        let session = database.create_automation_session(project.id, id, "t").await.unwrap();
+        assert_eq!(session.automation_id, Some(id));
+        let real_run = database
+            .create_run_in_session(session.id, "prompt".into(), Mode::Auto, Vec::new())
+            .await
+            .unwrap();
+        database.insert_automation_run(id, Some(real_run), Some(session.id), "scheduled", now).await.unwrap();
+        assert!(database.active_automation_run(id).await.unwrap());
+        database.finalize_automation_run_by_run_id(real_run, "succeeded", None, now).await.unwrap();
+        assert!(!database.active_automation_run(id).await.unwrap());
+        let history = database.automation_history(id).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, crate::domain::AutomationRunStatus::Succeeded);
+        assert_eq!(database.count_scheduled_runs(id).await.unwrap(), 1);
+        // skipped 不计入 scheduled 额度
+        database.insert_finished_automation_run(id, "scheduled", "skipped", None, now).await.unwrap();
+        assert_eq!(database.count_scheduled_runs(id).await.unwrap(), 1);
+        // 相位推进后不再 due
+        database.advance_automation_schedule(id, Some(now + 3600), true).await.unwrap();
+        assert!(database.due_automations(now).await.unwrap().is_empty());
+        // 暂停不扫描、恢复重锚
+        database.set_automation_status(id, "paused", None).await.unwrap();
+        let task = database.get_automation(id).await.unwrap().unwrap();
+        assert!(matches!(task.status, crate::domain::AutomationStatus::Paused));
+        assert_eq!(task.next_run_at, None);
+        // 完结语义
+        database.set_automation_status(id, "completed", None).await.unwrap();
+        let task = database.get_automation(id).await.unwrap().unwrap();
+        assert!(matches!(task.status, crate::domain::AutomationStatus::Completed));
+        // 会话打标
+        // 删除级联历史
+        database.delete_automation(id).await.unwrap();
+        assert!(database.get_automation(id).await.unwrap().is_none());
+        assert!(database.automation_history(id).await.unwrap().is_empty());
+    }
+
 }
