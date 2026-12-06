@@ -8,6 +8,7 @@ pub mod credentials;
 pub mod debug;
 pub mod extensions;
 pub mod git;
+pub mod hooks;
 pub mod kernel;
 pub mod memory;
 pub mod permissions;

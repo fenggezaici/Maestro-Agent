@@ -161,6 +161,17 @@ export interface ApprovalRuleView { tool: string; pattern: string; prefix: boole
 /// 权限规则 v2 文件层（全局/项目 permissions.json）：静态策略，最高优先级。
 export interface PermissionRuleView { action: string; resource: string; effect: 'allow' | 'ask' | 'deny'; source: 'global' | 'project' }
 export interface PermissionFileStatus { path: string; exists: boolean; ruleCount: number; error: string | null; skippedUntrusted: boolean }
+
+/// Hook 生命周期配置（Claude Code 兼容）：事件 → hook 数组；编辑器按文件投影编辑。
+export interface HookDef { matcher?: string; command: string; timeout?: number; disabled?: boolean }
+export interface HooksFile { hooks: Record<string, HookDef[]> }
+export interface HooksFileStatus { path: string; exists: boolean; hookCount: number; error: string | null; skippedUntrusted: boolean }
+export interface HooksScopeView { status: HooksFileStatus; content: string }
+export interface HooksConfigView { global: HooksScopeView; project: HooksScopeView | null; projectTrusted: boolean }
+export interface HookRunReport { command: string; code: number; stdout: string; stderr: string; timedOut: boolean; durationMs: number; source: string }
+export interface HookAuditView { id: number; runId: number; detail: string; createdAt: number }
+export const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'SessionStart', 'Stop'] as const;
+export type HookEventName = (typeof HOOK_EVENTS)[number];
 export interface ContextCompaction {  operationId: string; sessionId: number; throughRunId: number; summary: string;
   trigger: 'auto' | 'manual'; status: 'running' | 'completed' | 'failed' | 'interrupted';
   preTokens: number; postTokens?: number | null; createdAt: number;

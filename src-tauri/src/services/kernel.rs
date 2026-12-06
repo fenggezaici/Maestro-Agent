@@ -223,6 +223,11 @@ pub struct Kernel {
     /// 权限规则 v2：全局/项目文件分层装载（项目层信任门控），在模式门与
     /// 审批记忆之前求值——用户显式静态策略优先级最高。
     permissions: crate::services::permissions::Permissions,
+    /// Hook 生命周期引擎：用户/项目 shell 命令在事件点自动触发（确定性
+    /// 自动化，Claude Code 参考模型）；项目层信任门控、fail-open 不阻断。
+    hooks: crate::services::hooks::HookEngine,
+    /// SessionStart 已触发的会话集合（应用生命周期内每会话一次）。
+    hook_session_fired: StdMutex<HashSet<i64>>,
     /// Session-scoped "always allow" rules; cleared when the app exits.
     approval_rules: StdMutex<HashMap<i64, Vec<ApprovalRule>>>,
     /// 会话级「全部放行」（ZCode full access 对应物）：纯内存不落库，
@@ -262,6 +267,8 @@ impl Kernel {
         let kernel = Arc::new(Self {
             headless: std::sync::atomic::AtomicBool::new(false),
             permissions: crate::services::permissions::Permissions::new(&maestro_dir),
+            hooks: crate::services::hooks::HookEngine::new(&maestro_dir),
+            hook_session_fired: StdMutex::new(HashSet::new()),
             router: ToolRouter::new(maestro_dir, database.clone())?,
             database,
             state: Mutex::new(RuntimeState {
@@ -574,17 +581,9 @@ impl Kernel {
             }
             state.mode
         };
-        let id = self
-            .database
-            .create_run_in_session(session_id, prompt.clone(), mode, images)
-            .await?;
-        self.metrics_acc.lock().unwrap().remove(&id);
-        self.write_net.lock().unwrap().remove(&id);
-        // 视觉门控按 run 键控生效：read_file 读图据此决定注入图像还是降级
-        // 元数据；并行 run 各自独立（键在 finish 时随 run 清理）。
-        self.router.set_vision_capable(id, config.vision_capable).await;
         // Workspace fallback: sessions live inside projects — use the project's
         // path so read tools work even before the user opens the Explorer.
+        // （原位于建 run 之后；hook 求值需要正确工作区，提前——不依赖 run id）
         {
             if self.router.workspace_root().await.is_none() {
                 if let Ok(Some(path)) = self.database.project_path_for_session(session_id).await {
@@ -596,6 +595,83 @@ impl Kernel {
                 }
             }
         }
+        // Hook SessionStart（每会话每应用生命周期一次）→ UserPromptSubmit：
+        // 阻断在建 run 前直接报错（无持久化垃圾）；上下文注入 prompt 前部，
+        // 随 run_messages 持久化保持回放一致。审计延迟到 run 创建后落库。
+        let mut prompt = prompt;
+        let mut hook_audit: Vec<String> = Vec::new();
+        {
+            let workspace = self
+                .router
+                .workspace_root()
+                .await
+                .map(|root| root.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let first_in_session = self
+                .hook_session_fired
+                .lock()
+                .unwrap()
+                .insert(session_id);
+            let mut contexts: Vec<String> = Vec::new();
+            if first_in_session {
+                let input = crate::services::hooks::HookInput {
+                    event: "SessionStart".into(),
+                    session_id,
+                    run_id: None,
+                    tool: None,
+                    tool_input: None,
+                    output: None,
+                    prompt: None,
+                    workspace: workspace.clone(),
+                    mode: mode.as_str().to_string(),
+                };
+                let verdict = self
+                    .evaluate_hook(crate::services::hooks::HookEvent::SessionStart, &input, &[])
+                    .await;
+                hook_audit.extend(verdict.audit_lines.iter().map(|line| format!("SessionStart: {line}")));
+                contexts.extend(verdict.contexts);
+            }
+            let input = crate::services::hooks::HookInput {
+                event: "UserPromptSubmit".into(),
+                session_id,
+                run_id: None,
+                tool: None,
+                tool_input: None,
+                output: None,
+                prompt: Some(prompt.clone()),
+                workspace,
+                mode: mode.as_str().to_string(),
+            };
+            let verdict = self
+                .evaluate_hook(crate::services::hooks::HookEvent::UserPromptSubmit, &input, &[])
+                .await;
+            hook_audit.extend(verdict.audit_lines.iter().map(|line| format!("UserPromptSubmit: {line}")));
+            if let Some(reason) = verdict.block_reason {
+                return Err(format!("【hook 拦截】{reason}").into());
+            }
+            contexts.extend(verdict.contexts);
+            if !contexts.is_empty() {
+                // 注入总量封顶：hook 失控输出不能挤爆 prompt 预算。
+                let joined = contexts.join("\n\n");
+                let joined = joined.chars().take(4096).collect::<String>();
+                prompt = format!("【hook 上下文】\n{joined}\n\n{prompt}");
+            }
+        }
+        let id = self
+            .database
+            .create_run_in_session(session_id, prompt.clone(), mode, images)
+            .await?;
+        if !hook_audit.is_empty() {
+            let _ = self
+                .database
+                .record_anomaly(id, "hook".into(), hook_audit.join(" | "))
+                .await;
+        }
+        self.metrics_acc.lock().unwrap().remove(&id);
+        self.write_net.lock().unwrap().remove(&id);
+        // 视觉门控按 run 键控生效：read_file 读图据此决定注入图像还是降级
+        // 元数据；并行 run 各自独立（键在 finish 时随 run 清理）。
+        self.router.set_vision_capable(id, config.vision_capable).await;
         let (branch_id, parent_run_id) = self.database.run_branch_info(id).await?;
         let run = RunView {
             id,
@@ -1727,6 +1803,123 @@ impl Kernel {
         &self.permissions
     }
 
+    pub(crate) fn hooks(&self) -> &crate::services::hooks::HookEngine {
+        &self.hooks
+    }
+
+    /// Hook 触发审计回放（UI 审计抽屉）：薄透传，业务语义在 db 层。
+    pub(crate) async fn hook_audit(&self, limit: i64) -> AppResult<Vec<(i64, i64, String, i64)>> {
+        self.database.list_hook_audit(limit).await
+    }
+
+    /// Hook 求值统一入口：信任判定 + 审计落库。项目层 hooks 只在工作区已
+    /// 信任时参与（trusted_project_root 返回 None 即未信任）。
+    pub(crate) async fn evaluate_hook(
+        &self,
+        event: crate::services::hooks::HookEvent,
+        input: &crate::services::hooks::HookInput,
+        extra_envs: &[(String, String)],
+    ) -> crate::services::hooks::HookVerdict {
+        let run_root = if input.workspace.is_empty() {
+            None
+        } else {
+            Some(std::path::Path::new(&input.workspace))
+        };
+        let trusted = self.router.trusted_project_root(run_root).await;
+        let verdict = self
+            .hooks
+            .evaluate(event, input, trusted.is_some(), extra_envs)
+            .await;
+        if !verdict.audit_lines.is_empty() {
+            let detail = format!(
+                "{}: {}",
+                event.as_str(),
+                verdict.audit_lines.join(" | ")
+            );
+            let _ = self
+                .database
+                .record_anomaly(input.run_id.unwrap_or(0), "hook".into(), detail)
+                .await;
+        }
+        verdict
+    }
+
+    /// 写类/文件类工具的 path 参数提取（MAESTRO_FILE 环境变量来源）。
+    fn hook_file_target(tool: &str, arguments_json: &str) -> Option<String> {
+        if !matches!(
+            tool,
+            "write_file" | "apply_patch" | "read_file" | "edit_file" | "append_file"
+        ) {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(arguments_json)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("path")
+                    .or_else(|| value.get("file"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+    }
+
+    /// 工具结果统一后处理（两条返回路径共用）：
+    /// 1. PreToolUse hook 的 additionalContext 追加进成功结果尾部；
+    /// 2. PostToolUse hook 逐调用求值（仅成功结果），stderr/备注同样尾部回灌。
+    /// 失败结果不求值——工具未运行成功时 hook 语义不明（PostToolUseFailure
+    /// 细分留作后续增量）。
+    async fn apply_hook_postprocessing(
+        &self,
+        run_id: i64,
+        session_id: i64,
+        mode: Mode,
+        run_root: Option<&PathBuf>,
+        calls: &[(String, String)],
+        hook_contexts: &[Vec<String>],
+        mut results: Vec<AppResult<ToolPayload>>,
+    ) -> Vec<AppResult<ToolPayload>> {
+        let workspace = run_root
+            .map(|root| root.to_string_lossy().to_string())
+            .unwrap_or_default();
+        for (index, result) in results.iter_mut().enumerate() {
+            let Ok((text, _)) = result else {
+                continue;
+            };
+            let contexts = hook_contexts.get(index).cloned().unwrap_or_default();
+            if !contexts.is_empty() {
+                text.push_str("\n\n[hook 上下文]\n");
+                text.push_str(&contexts.join("\n\n"));
+            }
+            let Some((tool, arguments_json)) = calls.get(index) else {
+                continue;
+            };
+            let input = crate::services::hooks::HookInput {
+                event: "PostToolUse".into(),
+                session_id,
+                run_id: Some(run_id),
+                tool: Some(tool.clone()),
+                tool_input: Some(arguments_json.chars().take(64 * 1024).collect()),
+                output: Some(text.chars().take(32 * 1024).collect()),
+                prompt: None,
+                workspace: workspace.clone(),
+                mode: mode.as_str().to_string(),
+            };
+            let mut envs = Vec::new();
+            if let Some(file) = Self::hook_file_target(tool, arguments_json) {
+                envs.push(("MAESTRO_FILE".to_string(), file));
+            }
+            let verdict = self
+                .evaluate_hook(crate::services::hooks::HookEvent::PostToolUse, &input, &envs)
+                .await;
+            for note in verdict.notes.iter().chain(verdict.contexts.iter()) {
+                text.push_str("\n\n[hook]\n");
+                text.push_str(note);
+            }
+        }
+        results
+    }
+
+
     /// CLI 入口在进入运行前调用：此后所有审批悬挂点走无头闭环。
     pub fn set_headless(&self) {
         self.headless.store(true, Ordering::Relaxed);
@@ -1922,6 +2115,8 @@ impl Kernel {
         // approval candidate — decisions are resolved per call, never shared.
         let mut gates = Vec::with_capacity(calls.len());
         let mut audit_kinds: Vec<AuditKind> = Vec::with_capacity(calls.len());
+        // PreToolUse hook 注入的上下文按调用索引暂存，执行成功后追加进结果。
+        let mut hook_contexts: Vec<Vec<String>> = vec![Vec::new(); calls.len()];
         let mut any_suspended = false;
         // 会话全部放行只在非 Plan 模式生效，且不能越过模式的绝对禁止
         // （它豁免的是 RequireApproval，Plan 的 Deny 在此之前就已分流）。
@@ -2050,6 +2245,50 @@ impl Kernel {
                     }
                 }
             };
+            // Hook PreToolUse：静态门禁（模式/权限）之后、架构沙盘之前。
+            // 已 Deny 的调用不再求值（省进程成本）；hook 阻断转为 Denied
+            // 回灌模型，additionalContext 暂存待执行成功后注入结果。
+            if matches!(gate, Gate::Allow(_) | Gate::Suspended(_, _)) {
+                let workspace = run_root
+                    .as_ref()
+                    .map(|root| root.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let input = crate::services::hooks::HookInput {
+                    event: "PreToolUse".into(),
+                    session_id: run.session_id,
+                    run_id: Some(run_id),
+                    tool: Some(tool.clone()),
+                    tool_input: Some(arguments_json.chars().take(64 * 1024).collect()),
+                    output: None,
+                    prompt: None,
+                    workspace,
+                    mode: mode.as_str().to_string(),
+                };
+                let mut envs = Vec::new();
+                if let Some(file) = Self::hook_file_target(tool, arguments_json) {
+                    envs.push(("MAESTRO_FILE".to_string(), file));
+                }
+                envs.push((
+                    "MAESTRO_TARGET".to_string(),
+                    target.chars().take(4096).collect::<String>(),
+                ));
+                let verdict = self
+                    .evaluate_hook(crate::services::hooks::HookEvent::PreToolUse, &input, &envs)
+                    .await;
+                if let Some(reason) = verdict.block_reason {
+                    gate = Gate::Denied(
+                        self.block_tool_scoped(
+                            run_id,
+                            subagent_id,
+                            tool,
+                            format!("【hook 拦截】{reason}"),
+                        )
+                        .await,
+                    );
+                } else {
+                    hook_contexts[index].extend(verdict.contexts);
+                }
+            }
             // 架构预检（审批前）：本会话历史 + 本批次此前调用的乐观快照。
             // 命中阻断即在进入审批前拦下；是否可放行仍以 Phase 3 真实历史为准。
             if has_rules {
@@ -2141,7 +2380,17 @@ impl Kernel {
                     .await,
                 );
             }
-            return results;
+            return self
+                .apply_hook_postprocessing(
+                    run_id,
+                    run.session_id,
+                    mode,
+                    run_root.as_ref(),
+                    calls,
+                    &hook_contexts,
+                    results,
+                )
+                .await;
         }
 
         // Phase 2: execute calls in order. Every suspended call gets its own
@@ -2396,7 +2645,16 @@ impl Kernel {
                 }
             }
         }
-        results
+        self.apply_hook_postprocessing(
+            run_id,
+            run.session_id,
+            mode,
+            run_root.as_ref(),
+            calls,
+            &hook_contexts,
+            results,
+        )
+        .await
     }
 
     /// Phase 3 架构权威检查（执行前最后一次）：真实历史上的完整求值，
@@ -4047,6 +4305,7 @@ impl Kernel {
         }
         self.write_net.lock().unwrap().remove(&run_id);
         self.router.drop_run_state(run_id).await;
+        self.hooks.drop_run(run_id);
         self.emit_locked(&mut state, EventData::Status { run: run.clone() });
         self.emit_locked(&mut state, EventData::SessionsChanged);
         match fork_outcome {

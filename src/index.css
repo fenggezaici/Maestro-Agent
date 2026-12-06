@@ -1507,3 +1507,43 @@ body[data-scroll-locked] { padding-right: 0 !important; }
 .parallel-start-row { padding: 0 16px 4px; }
 .parallel-start-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted, #888); cursor: pointer; user-select: none; }
 .parallel-start-toggle input { margin: 0; }
+
+/* Hook 生命周期编辑器 */
+.hooks-panel { display: flex; flex-direction: column; gap: 12px; padding: 4px 0; }
+.hooks-header { display: flex; align-items: center; gap: 12px; }
+.hooks-scope-tabs { display: inline-flex; border: 1px solid var(--border, #333); border-radius: 6px; overflow: hidden; }
+.hooks-scope-tab { padding: 5px 16px; background: transparent; border: none; color: var(--muted, #999); cursor: pointer; font-size: 12px; }
+.hooks-scope-tab[aria-selected="true"] { background: var(--accent-dim, #2a4a6b); color: var(--text, #eee); }
+.hooks-path { font-size: 11px; color: var(--muted, #888); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hooks-untrusted { display: flex; gap: 6px; align-items: center; color: var(--warning, #d9a13b); font-size: 12px; margin: 0; }
+.hooks-event-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.hooks-event-tab { padding: 5px 10px; border: 1px solid var(--border, #333); border-radius: 6px; background: transparent; color: var(--muted, #999); cursor: pointer; font-size: 12px; font-family: monospace; }
+.hooks-event-tab[aria-selected="true"] { border-color: var(--accent, #4a8ac2); color: var(--text, #eee); }
+.hooks-event-count { margin-left: 6px; font-size: 10px; opacity: 0.7; }
+.hooks-event-hint { font-size: 12px; color: var(--muted, #999); margin: 0; }
+.hooks-list { display: flex; flex-direction: column; gap: 10px; }
+.hooks-empty, .hooks-loading { font-size: 12px; color: var(--muted, #888); }
+.hook-card { border: 1px solid var(--border, #333); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.hook-card-head { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+.hook-field { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 140px; }
+.hook-field span { font-size: 11px; color: var(--muted, #888); }
+.hook-field input { background: var(--input-bg, #1c1c1e); border: 1px solid var(--border, #333); border-radius: 5px; color: var(--text, #eee); padding: 5px 8px; font-size: 12px; font-family: monospace; }
+.hook-timeout { max-width: 90px; flex: none; }
+.hook-disabled-toggle { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted, #999); cursor: pointer; padding-bottom: 6px; }
+.hook-delete { margin-left: auto; padding-bottom: 4px; }
+.hook-command { width: 100%; background: var(--input-bg, #1c1c1e); border: 1px solid var(--border, #333); border-radius: 5px; color: var(--text, #eee); padding: 6px 8px; font-size: 12px; font-family: monospace; resize: vertical; box-sizing: border-box; }
+.hook-test-row { display: flex; gap: 10px; align-items: center; }
+.hook-test-input-details { font-size: 11px; color: var(--muted, #888); }
+.hook-test-input-details textarea { width: 100%; margin-top: 4px; background: var(--input-bg, #1c1c1e); border: 1px solid var(--border, #333); border-radius: 5px; color: var(--text, #eee); font-family: monospace; font-size: 11px; padding: 6px; box-sizing: border-box; }
+.hook-test-result { border-top: 1px solid var(--border, #333); padding-top: 6px; display: flex; flex-direction: column; gap: 4px; }
+.hook-test-meta { font-size: 11px; color: var(--muted, #999); font-family: monospace; }
+.hook-test-stream { margin: 0; font-size: 11px; background: var(--input-bg, #1c1c1e); padding: 6px 8px; border-radius: 5px; white-space: pre-wrap; word-break: break-all; max-height: 120px; overflow: auto; }
+.hook-test-stderr { color: var(--warning, #d9a13b); }
+.hooks-actions { display: flex; gap: 10px; align-items: center; }
+.hooks-actions-spacer { flex: 1; }
+.hooks-notice { font-size: 12px; color: var(--success, #4caf50); margin: 0; }
+.hooks-audit-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; max-height: 200px; overflow: auto; }
+.hooks-audit-row { display: flex; gap: 8px; font-size: 11px; align-items: baseline; }
+.hooks-audit-row code { color: var(--accent, #4a8ac2); flex: none; }
+.hooks-audit-row span { flex: 1; color: var(--text, #ddd); word-break: break-all; }
+.hooks-audit-row em { color: var(--muted, #888); font-style: normal; flex: none; }

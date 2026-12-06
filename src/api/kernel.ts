@@ -2,7 +2,7 @@
 /// `kernel-event` subscription. All `invoke`/`listen` calls for the kernel
 /// live here — nothing else may touch Tauri IPC for these.
 import { invoke } from '@tauri-apps/api/core';
-import type { ApprovalDecision, ApprovalRuleView, CommandScope, PermissionFileStatus, PermissionRuleView, QuestionAnswer } from './types';
+import type { ApprovalDecision, ApprovalRuleView, CommandScope, HookAuditView, HookRunReport, HooksConfigView, PermissionFileStatus, PermissionRuleView, QuestionAnswer } from './types';
 import { listen } from '@tauri-apps/api/event';
 import { providerModel } from '../providerModels';
 import { resolveCapability } from '../modelCatalog';
@@ -40,6 +40,12 @@ export const kernelApi = {
   permissionFileStatus: () => invoke<PermissionFileStatus[]>('permission_file_status'),
   readPermissionFile: (scope: 'global' | 'project') => invoke<string>('read_permission_file', { scope }),
   writePermissionFile: (scope: 'global' | 'project', content: string) => invoke<void>('write_permission_file', { scope, content }),
+  /// Hook 生命周期：配置读写/合成试跑/触发审计。
+  listHooks: () => invoke<HooksConfigView>('list_hooks'),
+  saveHooks: (scope: 'global' | 'project', content: string) => invoke<void>('save_hooks', { scope, content }),
+  testHook: (command: string, stdinJson: string, timeoutSecs?: number) =>
+    invoke<HookRunReport>('test_hook', { command, stdinJson, timeoutSecs }),
+  listHookAudit: () => invoke<HookAuditView[]>('list_hook_audit'),
   abort: (runId: number) => invoke<void>('abort_chat', { runId }),
   answerQuestion: (runId: number, requestId: string, answers: QuestionAnswer[]) =>
     invoke<void>('answer_user_question', { runId, requestId, answers }),

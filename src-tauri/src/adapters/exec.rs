@@ -552,6 +552,117 @@ enum End {
     Cancelled,
 }
 
+/// Structured result of a lifecycle-hook command: unlike `run_command` (which
+/// renders one model-facing blob), hooks need the raw exit code and separated
+/// streams — exit 2 is a blocking verdict, stdout may carry a JSON decision,
+/// stderr is model feedback.
+pub struct HookOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// Execute a lifecycle-hook shell command: JSON event context arrives on
+/// stdin (Claude Code contract), `MAESTRO_*` env vars expose the same facts
+/// for one-liner scripts. Timeout terminates the process tree and reports
+/// `timed_out` instead of erroring — the hooks engine decides fail-open.
+pub async fn run_hook_command(
+    root: &Path,
+    command: &str,
+    stdin_payload: &str,
+    envs: &[(String, String)],
+    timeout: Duration,
+) -> AppResult<HookOutput> {
+    let command = command.trim();
+    if command.is_empty() || command.len() > MAX_COMMAND_CHARS {
+        return Err("hook 命令为空或超过长度限制".into());
+    }
+    let cwd = root
+        .canonicalize()
+        .map_err(|_| "工作区不可用".to_string())?;
+    let process = if cfg!(windows) {
+        // cmd /C 把剩余命令行原样当作命令执行——不能用 MSVCRT 转义的 args
+        // 拼接（含引号的命令会被加上 cmd 不认识的 `\"` 反斜杠）。raw_arg
+        // 逐字传递，echo JSON、带引号路径等用户脚本才能按预期工作。
+        use std::os::windows::process::CommandExt;
+        let mut process = Command::new("cmd");
+        process.arg("/C").raw_arg(command);
+        process
+    } else {
+        let mut process = Command::new("sh");
+        process.args(["-c", command]);
+        process
+    };
+    run_hook_process(process, &cwd, stdin_payload, envs, timeout).await
+}
+
+async fn run_hook_process(
+    mut process: Command,
+    cwd: &Path,
+    stdin_payload: &str,
+    envs: &[(String, String)],
+    timeout: Duration,
+) -> AppResult<HookOutput> {
+    use tokio::io::AsyncWriteExt;
+    for (key, value) in envs {
+        process.env(key, value);
+    }
+    let mut child = process
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "无法启动 hook 进程".to_string())?;
+    let stdout_pipe = child.stdout.take().ok_or("无法获取 stdout")?;
+    let stderr_pipe = child.stderr.take().ok_or("无法获取 stderr")?;
+    let mut tree = ProcessTree::attach(&child);
+    let spill = spill_dir(cwd);
+    let stdout_task = tokio::spawn(drain_capped(stdout_pipe, spill.clone(), "stdout"));
+    let stderr_task = tokio::spawn(drain_capped(stderr_pipe, spill, "stderr"));
+    // Feed the JSON payload on a side task: a hook that never reads stdin
+    // must not deadlock the writer on a full pipe buffer.
+    let mut stdin_pipe = child.stdin.take();
+    let payload = stdin_payload.to_string();
+    let stdin_task = tokio::spawn(async move {
+        if let Some(pipe) = stdin_pipe.as_mut() {
+            let _ = pipe.write_all(payload.as_bytes()).await;
+            let _ = pipe.shutdown().await;
+        }
+    });
+
+    let end = tokio::select! {
+        status = child.wait() => End::Exited(status),
+        () = tokio::time::sleep(timeout) => End::TimedOut,
+    };
+    let timed_out = matches!(end, End::TimedOut);
+    if timed_out {
+        tree.terminate(&mut child);
+        let _ = child.wait().await;
+    }
+    let _ = stdin_task.await;
+    let stdout = join_drain(stdout_task).await;
+    let stderr = join_drain(stderr_task).await;
+    match end {
+        End::Exited(Ok(status)) => Ok(HookOutput {
+            code: status.code().unwrap_or(-1),
+            stdout: stdout.render(),
+            stderr: stderr.render(),
+            timed_out,
+        }),
+        End::Exited(Err(_)) => Err("无法读取 hook 输出".into()),
+        End::TimedOut => Ok(HookOutput {
+            code: -1,
+            stdout: stdout.render(),
+            stderr: stderr.render(),
+            timed_out: true,
+        }),
+        End::Cancelled => unreachable!("hook 执行无取消通道"),
+    }
+}
+
 /// A detached command: pipes drain into the shared bounded buffer, the
 /// waiter task applies the same timeout/cancel/tree-kill semantics as the
 /// foreground path, and `status` transitions to a terminal label exactly

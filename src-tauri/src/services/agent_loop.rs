@@ -2533,6 +2533,10 @@ pub(crate) async fn run(
         // 会话级欠账仍在——下一轮首个实质调用照样被 Layer-B 拦。
         let mut post_nudges = 0u32;
         const POST_NUDGE_LIMIT: u32 = 2;
+        // Hook Stop 收尾拦截上限：hook 连续阻止收尾时防死锁——3 次后强制
+        // 终结（审计已留证，hook 失控不劫持 run）。独立于验收追问计数。
+        let mut hook_stop_nudges = 0u32;
+        const HOOK_STOP_LIMIT: u32 = 3;
         // 空轮追问上限：provider 完成一轮却零正文零可解析调用（网关丢弃
         // 工具调用等瞬时异常）时追问自愈；耗尽后以可见标记收尾。
         let mut empty_nudges = 0u32;
@@ -2686,6 +2690,42 @@ pub(crate) async fn run(
                         format!("【架构规则】本轮尚有未完成的验收义务：\n{lines}\n请先完成上述验收调用，再给出最终答复。"),
                     ));
                     continue;
+                }
+                // Hook Stop：模型想收尾时求值——block 注入用户消息强制续跑
+                // （如「测试未通过不许收工」），封顶 HOOK_STOP_LIMIT 防死锁。
+                // 与架构验收正交：沙盘管流程义务，hook 管用户脚本硬闸门。
+                if hook_stop_nudges < HOOK_STOP_LIMIT {
+                    let input = crate::services::hooks::HookInput {
+                        event: "Stop".into(),
+                        session_id: run.session_id,
+                        run_id: Some(run.id),
+                        tool: None,
+                        tool_input: None,
+                        output: Some(outcome.content.chars().take(32 * 1024).collect()),
+                        prompt: Some(run.prompt.chars().take(4096).collect()),
+                        workspace: run_root
+                            .as_ref()
+                            .map(|root| root.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        mode: run.mode.as_str().to_string(),
+                    };
+                    let verdict = kernel
+                        .evaluate_hook(crate::services::hooks::HookEvent::Stop, &input, &[])
+                        .await;
+                    if let Some(reason) = verdict.block_reason {
+                        hook_stop_nudges += 1;
+                        kernel
+                            .audit_turn_anomaly(
+                                run.id,
+                                format!("hook_stop_block nudge={hook_stop_nudges}"),
+                            )
+                            .await;
+                        messages.push(ChatMessage::text(
+                            "user",
+                            format!("【hook 阻止收尾】{reason}\n请处理上述要求后再给出最终答复。"),
+                        ));
+                        continue;
+                    }
                 }
                 // 长度截断的回复与正常完成不可区分是误导性的——
                 // finish_reason 透出后向用户标记（DSH 同款语义）。

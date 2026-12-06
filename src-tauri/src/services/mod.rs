@@ -6,5 +6,6 @@ pub mod extensions;
 pub mod kernel;
 pub mod memory_extraction;
 pub mod permissions;
+pub mod hooks;
 pub mod summarize;
 pub mod tool_router;

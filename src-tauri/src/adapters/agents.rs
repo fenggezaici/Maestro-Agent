@@ -121,6 +121,7 @@ pub fn has_maestro_assets(workspace: &Path) -> Vec<&'static str> {
     }
     for (file, label) in [
         ("permissions.json", "permissions.json"),
+        ("hooks.json", "hooks.json"),
         (crate::domain::RULES_FILE_NAME, "graph_rules.json"),
     ] {
         if workspace.join(".maestro").join(file).is_file() {

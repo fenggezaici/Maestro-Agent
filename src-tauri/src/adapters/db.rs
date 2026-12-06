@@ -1336,6 +1336,35 @@ impl Database {
         .await
     }
 
+    /// Hook 触发审计回放（action='hook'）：`(id, run_id, detail, created_at)`
+    /// 按时间倒序——UI 审计抽屉数据源。
+    pub async fn list_hook_audit(&self, limit: i64) -> AppResult<Vec<(i64, i64, String, i64)>> {
+        self.call(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id, run_id, detail, created_at FROM audit
+                     WHERE action = 'hook' ORDER BY id DESC LIMIT ?1",
+                )
+                .map_err(db_error)?;
+            let rows = statement
+                .query_map(params![limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(db_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_error)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// 架构沙盘 Session 工具历史：`audit.action='tool_history'`，detail 为
     /// `{"tool","target"}` JSON —— 与 `tool_allowed` 展示行分开，避免迁移。
     pub async fn record_tool_history(
