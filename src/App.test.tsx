@@ -119,7 +119,9 @@ beforeEach(() => {
         receive({ payload: { type: 'status', run, sequence: snapshot.sequence } });
         return 7;
       }
+      case 'workspace_trust_status': return null;
       case 'cancel_agent':
+      case 'trust_workspace':
       case 'steer_run':
       case 'abort_chat': return;
       default: throw new Error(`Unexpected command ${command}`);
@@ -281,6 +283,55 @@ describe('desktop IPC interface', () => {
     await waitFor(() => expect(mocks.invoke.mock.calls.filter(([command]) => command === 'stream_chat')).toHaveLength(2));
     const payload = mocks.invoke.mock.calls.filter(([command]) => command === 'stream_chat')[1][1];
     expect((payload.messages as ChatMessage[]).at(-1)?.content).toBe('parallel follow-up');
+  });
+
+  it('uses Ctrl+Enter as a one-shot parallel start while a run is active', async () => {
+    render(<App />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'first run' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '停止生成' })).toBeEnabled());
+    expect(screen.queryByText(/并行新任务/)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'parallel with modifier' } });
+    fireEvent.keyDown(screen.getByLabelText('发送消息'), { key: 'Enter', ctrlKey: true });
+    await waitFor(() => expect(mocks.invoke.mock.calls.filter(([command]) => command === 'stream_chat')).toHaveLength(2));
+    expect(mocks.invoke).not.toHaveBeenCalledWith('steer_run', { runId: 7, text: 'parallel with modifier' });
+
+    fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'parallel with ctrl click' } });
+    fireEvent.click(screen.getByRole('button', { name: '插话发送' }), { ctrlKey: true });
+    await waitFor(() => expect(mocks.invoke.mock.calls.filter(([command]) => command === 'stream_chat')).toHaveLength(3));
+    expect(mocks.invoke).not.toHaveBeenCalledWith('steer_run', { runId: 7, text: 'parallel with ctrl click' });
+  });
+
+  it('scopes running composer controls to the selected session', async () => {
+    const foreign: RunView = { id: 20, sessionId: 2, prompt: 'other session', mode: 'code', status: 'running', output: '', error: null };
+    snapshot = { ...snapshot, activeRuns: [foreign], activeRun: foreign };
+    render(<App />);
+    await ready();
+
+    expect(screen.queryByRole('button', { name: '停止生成' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/并行新任务/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: 'local session message' } });
+    fireEvent.keyDown(screen.getByLabelText('发送消息'), { key: 'Enter' });
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('stream_chat', expect.objectContaining({ session_id: 1 })));
+    expect(mocks.invoke.mock.calls.some(([command]) => command === 'steer_run')).toBe(false);
+  });
+
+  it('places the trust banner inside the composer width and clears it after trust is granted', async () => {
+    render(<App />);
+    await ready();
+    act(() => receive({ payload: { type: 'workspace_trust_required', path: 'E:/actual-project', assets: ['skills'], sequence: 2 } }));
+
+    const bannerText = await screen.findByText(/此目录包含项目级/);
+    const banner = bannerText.closest('.trust-banner');
+    expect(banner).not.toBeNull();
+    expect(banner?.closest('.composer-inner')).not.toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '信任并启用' }));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('trust_workspace', { path: 'E:/actual-project' }));
+    act(() => receive({ payload: { type: 'workspace_trusted', path: 'E:/actual-project', sequence: 3 } }));
+    await waitFor(() => expect(screen.queryByText(/此目录包含项目级/)).not.toBeInTheDocument());
   });
 
   it('refreshes persisted history after a terminal event', async () => {

@@ -1,6 +1,6 @@
 /// Dumb composer: prompt input, attachments, mode/project pickers and the
 /// send/stop controls. Pure props in, callbacks out — no IPC, no stores.
-import { useEffect, useImperativeHandle, useRef, useState, type ChangeEvent, type ClipboardEvent, type Dispatch, type DragEvent, type FormEvent, type Ref, type RefObject, type SetStateAction } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type ChangeEvent, type ClipboardEvent, type Dispatch, type DragEvent, type FormEvent, type ReactNode, type Ref, type RefObject, type SetStateAction } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { ArrowDown, ArrowUp, Check, ChevronDown, Code2, FileEdit, FolderGit2, Grip, ListChecks, Paperclip, Search, ShieldAlert, ShieldCheck, Square, SquareTerminal, X, Zap } from 'lucide-react';
 import type { PendingApprovalView } from '../lib/conversation';
@@ -36,13 +36,18 @@ export interface ComposerHandle { setText: (text: string) => void; clear: () => 
 /// back into Workbench state, which would re-render the shell on every keystroke.
 let draftCache = '';
 
-function Composer({ ref, atBottom, onScrollBottom, onSubmit, attachments, onAttachmentsChange, blocked, architectureWarning, preview, mode, onSetMode, currentProject, projects, onSelectProject, onSetProjectPath, onBrowse, onNewProject, preferences, onPreferences, settingsVersion, onError, onCapability, running, pending, onCancel, runs, metrics, context, compactions, modelLabel, status, slash, sessionId }: {
+export interface ComposerSubmitOptions {
+  parallel?: boolean;
+}
+
+function Composer({ ref, atBottom, onScrollBottom, onSubmit, attachments, onAttachmentsChange, blocked, notice, architectureWarning, preview, mode, onSetMode, currentProject, projects, onSelectProject, onSetProjectPath, onBrowse, onNewProject, preferences, onPreferences, settingsVersion, onError, onCapability, running, pending, onCancel, runs, metrics, context, compactions, modelLabel, status, slash, sessionId }: {
   atBottom: boolean;
   onScrollBottom: () => void;
-  onSubmit: (event: FormEvent<HTMLFormElement>, value: string) => boolean | Promise<boolean>;
+  onSubmit: (event: FormEvent<HTMLFormElement>, value: string, options?: ComposerSubmitOptions) => boolean | Promise<boolean>;
   attachments: LocalAttachment[];
   onAttachmentsChange: Dispatch<SetStateAction<LocalAttachment[]>>;
   blocked: boolean;
+  notice?: ReactNode;
   /** 架构沙盘规则拦截反馈（红色警告，展示在输入框上方）。 */
   architectureWarning?: string | null;
   preview: boolean;
@@ -80,6 +85,7 @@ function Composer({ ref, atBottom, onScrollBottom, onSubmit, attachments, onAtta
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const promptInput = useRef<HTMLTextAreaElement>(null);
+  const parallelSubmit = useRef(false);
   // The draft lives here, not in Workbench: typing must not re-render the page
   // shell or the chat history (ZCode keeps it inside the editor for the same reason).
   const [draft, setDraftState] = useState(() => draftCache);
@@ -214,8 +220,10 @@ function Composer({ ref, atBottom, onScrollBottom, onSubmit, attachments, onAtta
     promptInput.current?.focus();
   }
 
-  return <div className="composer-area"><button type="button" className={`scroll-bottom-fab ${atBottom ? '' : 'visible'}`} aria-label="回到底部" onClick={onScrollBottom}><ArrowDown size={16} /></button><div className={`composer-inner${dropActive ? ' drop-active' : ''}`} onDragEnter={handleDragEnter} onDragOver={(event) => { if (hasFiles(event)) event.preventDefault(); }} onDragLeave={handleDragLeave} onDrop={handleDrop}>{dropActive && <div className="composer-drop-hint" aria-hidden="true">松开以添加附件</div>}{architectureWarning && <div className="composer-architecture-warning" role="alert"><ShieldAlert size={14} /><span><strong>架构规则拦截：</strong>{architectureWarning}</span></div>}{status && <span className="agent-status-pill" role="status" aria-live="polite" title="总耗时（含工具执行、审批与网络等待）"><Grip size={13} /><span>{AGENT_STATUS_LABEL[status]} {formatStatusElapsed(statusElapsed)}</span></span>}<form onSubmit={(event) => {
-      const accepted = onSubmit(event, draft);
+  return <div className="composer-area"><button type="button" className={`scroll-bottom-fab ${atBottom ? '' : 'visible'}`} aria-label="回到底部" onClick={onScrollBottom}><ArrowDown size={16} /></button><div className={`composer-inner${dropActive ? ' drop-active' : ''}`} onDragEnter={handleDragEnter} onDragOver={(event) => { if (hasFiles(event)) event.preventDefault(); }} onDragLeave={handleDragLeave} onDrop={handleDrop}>{dropActive && <div className="composer-drop-hint" aria-hidden="true">松开以添加附件</div>}{notice}{architectureWarning && <div className="composer-architecture-warning" role="alert"><ShieldAlert size={14} /><span><strong>架构规则拦截：</strong>{architectureWarning}</span></div>}{status && <span className="agent-status-pill" role="status" aria-live="polite" title="总耗时（含工具执行、审批与网络等待）"><Grip size={13} /><span>{AGENT_STATUS_LABEL[status]} {formatStatusElapsed(statusElapsed)}</span></span>}<form onSubmit={(event) => {
+      const parallel = parallelSubmit.current;
+      parallelSubmit.current = false;
+      const accepted = onSubmit(event, draft, { parallel });
       if (typeof accepted === 'boolean') { if (accepted) setDraft(''); return; }
       void accepted.then((ok) => { if (ok) setDraft(''); });
     }} className="composer">
@@ -227,7 +235,7 @@ function Composer({ ref, atBottom, onScrollBottom, onSubmit, attachments, onAtta
       setSlashDismissed(false);
       setDraft(value);
       if (slash && value === '/') slash.onRefresh();
-    }} placeholder="描述你的任务… 输入 / 打开命令；Enter 发送，Shift+Enter 换行"
+    }} placeholder={running ? '描述插话… Enter 插话当前任务，Ctrl+Enter 并行新任务；Shift+Enter 换行' : '描述你的任务… 输入 / 打开命令；Enter 发送，Shift+Enter 换行'}
       disabled={blocked} onPaste={handlePaste} onKeyDown={(event) => {
         if (slashState && !event.nativeEvent.isComposing) {
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -244,7 +252,11 @@ function Composer({ ref, atBottom, onScrollBottom, onSubmit, attachments, onAtta
             return;
           }
         }
-        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
+        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          parallelSubmit.current = event.ctrlKey || event.metaKey;
+          event.currentTarget.form?.requestSubmit();
+        }
       }} />
     <div className="composer-toolbar"><IconButton label="添加图片或视频" disabled={!preview && (running || pending || blocked)} onClick={() => fileInput.current?.click()}><Paperclip size={17} /></IconButton>
 
@@ -281,9 +293,9 @@ function Composer({ ref, atBottom, onScrollBottom, onSubmit, attachments, onAtta
       <ContextRing key={sessionId} used={sessionUsage(runs, metrics, context, compactions).contextUsed} context={context} />
       <span className={`input-count ${promptBytes > 8192 ? 'invalid' : ''}`}>{promptBytes > 0 ? `${promptBytes} / 8192` : 'Enter ↵'}</span>
       {running && !preview ? <>
-        <button type="submit" aria-label="插话发送" title="运行中发送将作为插话注入下一轮" className="send-button" disabled={blocked || promptBytes === 0 || promptBytes > 8192}><ArrowUp size={19} strokeWidth={1.8} /></button>
+        <button type="submit" aria-label="插话发送" title="Enter 插话当前任务；Ctrl+Enter 并行新任务" className="send-button" disabled={blocked || promptBytes === 0 || promptBytes > 8192} onClick={(event) => { parallelSubmit.current = event.ctrlKey || event.metaKey; }}><ArrowUp size={19} strokeWidth={1.8} /></button>
         <IconButton label="停止生成" className="stop-button" onClick={onCancel}><Square size={13} /></IconButton>
-      </> : <button type="submit" aria-label="发送" className="send-button" disabled={blocked || promptBytes === 0 || promptBytes > 8192}><ArrowUp size={19} strokeWidth={1.8} /></button>}
+      </> : <button type="submit" aria-label="发送" className="send-button" disabled={blocked || promptBytes === 0 || promptBytes > 8192} onClick={(event) => { parallelSubmit.current = event.ctrlKey || event.metaKey; }}><ArrowUp size={19} strokeWidth={1.8} /></button>}
     </div>
   </form><SessionStats runs={runs} metrics={metrics} context={context} compactions={compactions} /><div className="composer-caption"><span><ShieldCheck size={11} />{preview ? '预览不调用模型；媒体仅本地显示' : '图片/文本附件随消息发送（图片需视觉模型）；视频仅本地预览。'}</span><span>{modelLabel || 'Maestro Agent'}</span></div></div></div>;
 }

@@ -716,7 +716,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       await refreshDetail(card.sessionId);
       return plan;
     }),
-    trustWorkspace: (path) => kernelApi.trustWorkspace(path),
+    trustWorkspace: async (path) => { await command(() => kernelApi.trustWorkspace(path)); },
     refreshTrustStatus: async () => {
       const status = await kernelApi.workspaceTrustStatus();
       if (!mounted) return;

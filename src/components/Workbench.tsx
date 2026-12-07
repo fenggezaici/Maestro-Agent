@@ -57,7 +57,7 @@ import { useAppearance } from '../useAppearance';
 import LocalAttachments, { type LocalAttachment } from './LocalAttachments';
 import SessionStats from './SessionStats';
 import ChatStream from './ChatStream';
-import Composer, { type ComposerHandle } from './Composer';
+import Composer, { type ComposerHandle, type ComposerSubmitOptions } from './Composer';
 import { resolveCapability } from '../modelCatalog';
 import type { ProviderId } from '../modelCapabilities';
 
@@ -172,8 +172,6 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const [capability, setCapability] = useState<{ model: string; provider: ProviderId | (string & {}); context: number | null }>({ model: '', provider: 'openai', context: null });
   const updateCapability = useCallback((model: string, provider: ProviderId | (string & {}), context: number | null) => setCapability({ model, provider, context }), []);
   const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
-  // 并行新任务开关：会话有活动 run 时，开启后提交不再插话而是并行启动新 run。
-  const [parallelStart, setParallelStart] = useState(false);
   const [messageAttachments, setMessageAttachments] = useState<Record<number, LocalAttachment[]>>({});
   const attachmentUrls = useRef(new Set<string>());
   const fileInput = useRef<HTMLInputElement>(null);
@@ -299,19 +297,23 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const planSteps = c.currentPlan ?? EMPTY_PLAN;
   const planCompleted = planSteps.filter((step) => step.status === 'completed').length;
   const lastChangedPath = c.lastChangedPath ?? null;
-  const stoppingActiveRun = (c.stoppingRunIds?.length ?? 0) > 0;
-  const planRunning = !stoppingActiveRun && (c.planRunning ?? (c.state.activeRun?.status === 'running' && c.state.activeRun.sessionId === c.selectedSessionId));
+  const sessionActiveRuns = useMemo(() => {
+    const stopping = new Set(c.stoppingRunIds ?? []);
+    return c.state.activeRuns.filter((run) => run.sessionId === c.selectedSessionId && run.status === 'running' && !stopping.has(run.id));
+  }, [c.state.activeRuns, c.selectedSessionId, c.stoppingRunIds]);
+  const sessionActiveRun = sessionActiveRuns.at(-1) ?? null;
+  const running = sessionActiveRun != null;
+  const planRunning = c.planRunning ?? running;
   const approval = useMemo(() => pendingApproval(c.liveTools), [c.liveTools]);
   const sessionRuns = useMemo(() => c.runs.filter((run) => run.sessionId === c.selectedSessionId).sort((a, b) => a.id - b.id), [c.runs, c.selectedSessionId]);
   const sessionRunIds = useMemo(() => sessionRuns.map((run) => run.id), [sessionRuns]);
   const focusedRun = useMemo(() => {
-    const active = c.state.activeRun?.status === 'running' && c.state.activeRun.sessionId === c.selectedSessionId ? c.state.activeRun : null;
-    if (active) return active;
+    if (sessionActiveRun) return sessionActiveRun;
     return sessionRuns.reduce<RunView | null>((latest, run) => {
       if (run.status === 'running') return latest;
       return latest == null || run.id > latest.id ? run : latest;
     }, null);
-  }, [c.state.activeRun, c.selectedSessionId, sessionRuns]);
+  }, [sessionActiveRun, sessionRuns]);
   const focusedTurnIndex = focusedRun ? sessionRuns.findIndex((run) => run.id === focusedRun.id) : -1;
   const revertedRunIds = useMemo(() => Object.entries(turnSummaries).filter(([, summary]) => summary.state === 'reverted').map(([runId]) => Number(runId)), [turnSummaries]);
   const focusedReverted = focusedRun != null && turnSummaries[focusedRun.id]?.state === 'reverted';
@@ -331,15 +333,15 @@ export default function Workbench({ controller: c, source = 'live', projects: su
     : focusedRun && focusedTurnIndex >= 0
       ? `第 ${focusedTurnIndex + 1} 轮 · ${focusedRun.status === 'running' ? '运行中' : '已结束'}`
       : '最新一轮';
-  const status = agentStatus({ running: !stoppingActiveRun && (c.state.activeRun?.status === 'running' || (c.runs ?? []).some((run) => run.status === 'running')), liveCalls: c.selectedSessionId != null ? c.liveTools?.[c.selectedSessionId] : undefined, reasoning: Object.values(c.liveTimeline ?? {}).some((items) => items.some((item) => item.kind === 'reasoning' && item.segment.endedAt === undefined)) ? 'x' : '', hasApproval: Boolean(approval) });
+  const status = agentStatus({ running, liveCalls: c.selectedSessionId != null ? c.liveTools?.[c.selectedSessionId] : undefined, reasoning: Object.values(c.liveTimeline ?? {}).some((items) => items.some((item) => item.kind === 'reasoning' && item.segment.endedAt === undefined)) ? 'x' : '', hasApproval: Boolean(approval) });
   // 架构规则红色拦截反馈：仅展示与当前会话当前运行相关的最近一次 Trace。
   const architectureWarning = useMemo(() => {
     const trace = c.architectureTrace;
     if (!trace?.blocked || trace.sessionId !== c.selectedSessionId) return null;
-    const runId = c.state.activeRun?.id ?? c.state.lastRun?.id ?? null;
+    const runId = sessionActiveRun?.id ?? c.state.lastRun?.id ?? null;
     if (runId !== null && trace.runId !== runId) return null;
     return trace.message ?? '工具调用被架构规则拦截。';
-  }, [c.architectureTrace, c.selectedSessionId, c.state.activeRun?.id, c.state.lastRun?.id]);
+  }, [c.architectureTrace, c.selectedSessionId, sessionActiveRun?.id, c.state.lastRun?.id]);
   // Surface suspended tool calls in the Review pane the moment they appear —
   // the diff/command preview is what the user actually approves.
   useEffect(() => {
@@ -475,7 +477,6 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   };
 
   const dashboardData = useMemo(() => preview ? createMockDashboard(currentProject) : liveDashboard ?? createEmptyDashboard(), [preview, currentProject, liveDashboard]);
-  const running = !stoppingActiveRun && c.state.activeRun?.status === 'running';
   const blocked = preview || !c.state.ready || c.pending;
   // Stable array identity: a fresh Object.values() per render would defeat
   // memo(RightPanel) on every kernel event, not just on subagent updates.
@@ -500,7 +501,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
     { id: 'confirm', description: '切换到 Confirm 模式（每个工具都需确认）', disabled: running || c.state.mode === 'confirm', run: () => void c.setMode('confirm') },
     { id: 'auto', description: '切换到 Auto 模式（已开放工具直接执行）', disabled: running || c.state.mode === 'auto', run: () => void c.setMode('auto') },
     { id: 'new', description: '在当前项目新建会话', disabled: projects.length === 0 || c.pending, run: () => { const numeric = Number(currentProject.id); if (Number.isFinite(numeric)) void c.createSession(numeric); } },
-    { id: 'stop', description: '停止当前生成', disabled: !running || !c.state.activeRun, run: () => { if (c.state.activeRun) c.cancel(c.state.activeRun.id); } },
+    { id: 'stop', description: '停止当前生成', disabled: !sessionActiveRun, run: () => { if (sessionActiveRun) c.cancel(sessionActiveRun.id); } },
     { id: 'compact', description: '压缩当前会话上下文', disabled: running || c.selectedSessionId === null || !c.compactSession, run: () => { if (c.selectedSessionId && c.compactSession) void c.compactSession(c.selectedSessionId); } },
     { id: 'review', description: '切换右侧审查面板', run: () => setReviewOpen((value) => !value) },
     { id: 'sidebar', description: '切换左侧会话面板', run: () => setSidebarOpen((value) => !value) },
@@ -562,7 +563,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   useEffect(() => {
     if (!preview && c.state.ready && c.refreshTrustStatus) void c.refreshTrustStatus().catch(() => {});
   }, [preview, c.state.ready, currentProject.id]);
-  useEffect(() => { autoFollowChanges.current = true; }, [c.state.activeRun?.id]);
+  useEffect(() => { autoFollowChanges.current = true; }, [sessionActiveRun?.id]);
   const changeViewKey = `${c.selectedSessionId ?? 0}:${changeScope}:${focusedRun?.id ?? 0}`;
   const previousChangeViewKey = useRef(changeViewKey);
   useEffect(() => {
@@ -632,7 +633,7 @@ export default function Workbench({ controller: c, source = 'live', projects: su
     // eslint-disable-next-line react-hooks/exhaustive-deps -- returning to the chat should follow new output.
   }, [navigation]);
 
-  async function submit(event: FormEvent<HTMLFormElement>, value: string): Promise<boolean> {
+  async function submit(event: FormEvent<HTMLFormElement>, value: string, options?: ComposerSubmitOptions): Promise<boolean> {
     event.preventDefault();
     const bytes = new TextEncoder().encode(value.trim()).length;
     if (blocked || bytes === 0 || bytes > 8192) return false;
@@ -653,12 +654,8 @@ ${item.text}\`\`\``).join('');
     }
     // 运行中插话：run 活动且非停止中——即时注入下一轮上下文纠偏，
     // 不打断已完成的工具进度（ZCode/Claude Code steering 对应物）。
-    // 并行语义：steer 目标是本会话最新的活动 run；用户打开「并行新任务」
-    // 开关时跳过插话直接落到底部 start，与现有 run 并行执行。
-    const sessionActiveRun = !parallelStart
-      ? [...(c.state.activeRuns ?? [])].filter((run) => run.sessionId === c.selectedSessionId && run.status === 'running').at(-1) ?? null
-      : null;
-    if (running && sessionActiveRun) {
+    // Ctrl+Enter 是一次性并行语义：跳过插话直接落到底部 start，与现有 run 并行执行。
+    if (sessionActiveRun && !options?.parallel) {
       if (images.length) { setToastError('插话仅支持文本，请先移除图片附件'); return false; }
       void c.steer?.(sessionActiveRun.id, submitted + texts);
       setAttachments([]);
@@ -926,25 +923,17 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
               compactions={compactions}
               runFooter={renderRunFooter}
               onScroll={scroll.onScroll} />
-            {!preview && c.trustPrompt && (
-              <TrustBanner prompt={c.trustPrompt} pending={c.pending}
-                onTrust={(path) => { void c.trustWorkspace?.(path).catch((reason: unknown) => setToastError(reason instanceof Error ? reason.message : String(reason))); }}
-                onDismiss={() => c.dismissTrustPrompt?.()} />
-            )}
             <div className={`composer-stack${c.pendingQuestion ? ' has-question' : ''}`}>
             {c.pendingQuestion && <div className="user-question-dock">
               <UserQuestionDialog request={c.pendingQuestion} pending={Boolean(c.pending)}
                 onSubmit={(answers) => { const request = c.pendingQuestion; if (request && c.answerQuestion) void c.answerQuestion(request.runId, request.requestId, answers); }} />
             </div>}
-            {running && <div className="parallel-start-row">
-              <label className="parallel-start-toggle">
-                <input type="checkbox" checked={parallelStart} onChange={(event) => setParallelStart(event.target.checked)} />
-                并行新任务（不与当前运行插话）
-              </label>
-            </div>}
             <Composer atBottom={atBottom} onScrollBottom={scroll.stickToBottom}
               ref={composerRef} onSubmit={submit} attachments={attachments} onAttachmentsChange={setAttachments}
               blocked={blocked}
+              notice={!preview && c.trustPrompt ? <TrustBanner prompt={c.trustPrompt} pending={c.pending}
+                onTrust={(path) => { void c.trustWorkspace?.(path).catch((reason: unknown) => setToastError(reason instanceof Error ? reason.message : String(reason))); }}
+                onDismiss={() => c.dismissTrustPrompt?.()} /> : null}
               architectureWarning={architectureWarning}
               preview={preview} mode={c.state.mode} onSetMode={(mode) => void c.setMode(mode)}
               status={status} currentProject={currentProject} projects={projects}
@@ -955,7 +944,7 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
               preferences={preferences} onPreferences={updatePreferences} settingsVersion={settingsVersion}
               onError={setToastError} onCapability={updateCapability}
               running={running} pending={c.pending}
-              onCancel={() => { const run = c.state.activeRun; if (run) void c.cancel(run.id); }}
+              onCancel={() => { if (sessionActiveRun) void c.cancel(sessionActiveRun.id); }}
               runs={c.runs} metrics={c.metrics} context={capability.context} compactions={compactions} modelLabel={capability.model} sessionId={c.selectedSessionId}
               slash={{ actions: slashActions, skills: slashSources.skills, commands: slashSources.commands, onRefresh: slashSources.refresh, onRunCommand: runSlashCommand }} />
             </div>
@@ -1007,13 +996,15 @@ function TrustBanner({ prompt, pending, onTrust, onDismiss }: {
   const kinds = prompt.assets.map((kind) => kind === 'agents' ? '子智能体' : kind === 'skills' ? '技能' : '命令').join('、');
   return (
     <div className="trust-banner" role="alert">
-      <ShieldAlert size={16} strokeWidth={1.75} />
+      <ShieldAlert size={15} strokeWidth={1.75} />
       <span className="trust-banner-text">
-        此目录包含项目级 <strong>.maestro/</strong> 扩展（{kinds}），信任前不会注入到对话。仅信任你了解的项目。
-        <span className="trust-path">{prompt.path}</span>
+        此目录包含项目级 <strong>.maestro/</strong> 扩展（{kinds}），信任前不会注入对话；仅信任你了解的项目。
+        <span className="trust-path" title={prompt.path}>{prompt.path}</span>
       </span>
-      <button type="button" className="trust-dismiss" onClick={onDismiss}>暂不</button>
-      <button type="button" className="trust-allow" disabled={pending} onClick={() => onTrust(prompt.path)}>信任并启用</button>
+      <span className="trust-banner-actions">
+        <button type="button" className="trust-dismiss" onClick={onDismiss}>暂不</button>
+        <button type="button" className="trust-allow" disabled={pending} onClick={() => onTrust(prompt.path)}>信任并启用</button>
+      </span>
     </div>
   );
 }
