@@ -3007,21 +3007,21 @@ pub(crate) async fn run(
     };
     // All terminal events follow database completion; transport never marks the UI done early.
     kernel.finish(run.id, status, error).await;
-    // 后台记忆抽取：仅真实成功收尾（finish 内会把取消的 Completed 改写为
-    // Cancelled——这里同步排除取消态）的非 Plan 轮次；detached 调度，
-    // 不阻塞下一run，失败熔断与用户无感语义在调度器内部。
+    // 成功收尾的非 Plan 轮次有两个互不依赖的后台任务：记忆抽取受
+    // memory_enabled 控制；白话变更说明独立于该开关，只按是否有文件变更调度。
     if status == RunStatus::Completed
         && !*cancel.borrow()
-        && config.memory_enabled
         && run.mode != Mode::Plan
     {
-        if let Some(root) = run_root {
-            kernel.schedule_memory_extraction(crate::services::memory_extraction::ExtractionJob {
-                run_id: run.id,
-                session_id: run.session_id,
-                workspace_root: root,
-                config: config.clone(),
-            });
+        if config.memory_enabled {
+            if let Some(root) = run_root {
+                kernel.schedule_memory_extraction(crate::services::memory_extraction::ExtractionJob {
+                    run_id: run.id,
+                    session_id: run.session_id,
+                    workspace_root: root,
+                    config: config.clone(),
+                });
+            }
         }
         // 白话变更说明：仅当本 run 留有文件变更才花这一次 LLM 调用——
         // run_changes 读的是已落库的净差，无变更直接跳过（连 pending 行都不写）。

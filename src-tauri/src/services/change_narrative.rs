@@ -124,7 +124,9 @@ async fn run_narrative(kernel: &Arc<Kernel>, job: &NarrativeJob) -> Result<Strin
     };
     let provider = kernel.llm_provider(&config);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut cancel = watch::channel(false).1;
+    // sender 必须活到请求结束：watch sender drop 会让 changed() 立即完成，
+    // stream_common 会把尚未开始的 utility 请求误判为取消。
+    let (_cancel_tx, mut cancel) = watch::channel(false);
     let streamed = tokio::time::timeout(
         std::time::Duration::from_secs(60),
         provider

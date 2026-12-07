@@ -5682,6 +5682,195 @@ mod tests {
         kernel.shutdown().await.unwrap();
     }
 
+    const NARRATIVE_PROBE_TEXT: &str = "**总览** 写入测试文件\n\n**逐文件**\n- `a.txt`：新增测试内容\n\n**影响面** 无外部影响";
+    const MEMORY_PROBE_JSON: &str = r#"[{"op":"upsert","name":"pnpm-only","type":"project","description":"项目使用 pnpm","body":"前端包管理使用 pnpm。"}]"#;
+
+    /// 一次性后台 LLM 调用的取消语义探针：真实传输层会把已关闭的 watch
+    /// 视为取消；这里在 utility 调用上复现该判定，防止 sender 被误 drop。
+    struct UtilityCancelProbe {
+        write_first: bool,
+        turn: std::sync::atomic::AtomicUsize,
+    }
+
+    impl UtilityCancelProbe {
+        fn outcome(
+            content: &str,
+            tool_calls: Vec<crate::domain::ToolCallSpec>,
+        ) -> crate::adapters::llm::TurnOutcome {
+            crate::adapters::llm::TurnOutcome {
+                done: true,
+                tool_calls,
+                content: content.into(),
+                thinking: None,
+                finish_reason: None,
+                dropped_tool_calls: 0,
+                input_tokens: None,
+            }
+        }
+    }
+
+    impl LlmProvider for UtilityCancelProbe {
+        fn stream<'a>(
+            self: Arc<Self>,
+            _config: &'a ChatConfig,
+            messages: &'a [crate::domain::ChatMessage],
+            _tools: &'a [crate::domain::ToolSpec],
+            cancel: &'a mut watch::Receiver<bool>,
+            events: tokio::sync::mpsc::UnboundedSender<crate::adapters::llm::StreamEvent>,
+        ) -> futures_util::future::BoxFuture<'a, AppResult<crate::adapters::llm::TurnOutcome>>
+        {
+            let narrative = messages.iter().any(|message| {
+                message.role == "system" && message.content.contains("代码变更说明撰写者")
+            });
+            let extraction = messages.iter().any(|message| {
+                message.role == "system" && message.content.contains("记忆提取器")
+            });
+            let write_first = self.write_first;
+            let round = if narrative || extraction {
+                0
+            } else {
+                self.turn
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            };
+            Box::pin(async move {
+                use crate::adapters::llm::StreamEvent;
+                if narrative || extraction {
+                    use futures_util::FutureExt;
+                    // sender 关闭会让 changed() 立即就绪；存活的无取消通道则应保持 pending。
+                    if cancel.changed().now_or_never().is_some() {
+                        return Ok(crate::adapters::llm::TurnOutcome::default());
+                    }
+                    let text = if narrative {
+                        NARRATIVE_PROBE_TEXT
+                    } else {
+                        MEMORY_PROBE_JSON
+                    };
+                    let _ = events.send(StreamEvent::Token(text.into()));
+                    let _ = events.send(StreamEvent::Done);
+                    return Ok(UtilityCancelProbe::outcome(text, Vec::new()));
+                }
+                if write_first && round == 0 {
+                    let _ = events.send(StreamEvent::Token("先写文件".into()));
+                    let _ = events.send(StreamEvent::Done);
+                    return Ok(UtilityCancelProbe::outcome(
+                        "先写文件",
+                        vec![crate::domain::ToolCallSpec {
+                            id: "write-a".into(),
+                            name: "write_file".into(),
+                            arguments: r#"{"path":"a.txt","content":"new"}"#.into(),
+                        }],
+                    ));
+                }
+                let _ = events.send(StreamEvent::Token("完成".into()));
+                let _ = events.send(StreamEvent::Done);
+                Ok(UtilityCancelProbe::outcome("完成", Vec::new()))
+            })
+        }
+    }
+
+    async fn run_change_narrative_probe(
+        memory_enabled: bool,
+    ) -> (Arc<Kernel>, i64, tempfile::TempDir) {
+        let (kernel, _) = test_kernel().await;
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        kernel.set_mode(Mode::Code).await.unwrap();
+        let probe = Arc::new(UtilityCancelProbe {
+            write_first: true,
+            turn: std::sync::atomic::AtomicUsize::new(0),
+        });
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(move |_| probe.clone());
+        let session = kernel.create_session(None).await.unwrap();
+        let mut config = test_config();
+        config.memory_enabled = memory_enabled;
+        let run_id = kernel
+            .start_model(session.id, "写入一个测试文件".into(), Vec::new(), config)
+            .await
+            .unwrap();
+        wait_for_idle(&kernel).await;
+        assert!(workspace.path().join("a.txt").is_file());
+        (kernel, run_id, workspace)
+    }
+
+    async fn wait_for_narrative_terminal(
+        kernel: &Kernel,
+        run_id: i64,
+    ) -> crate::domain::RunChangeNarrative {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(row) = kernel.change_narrative(run_id).await.unwrap() {
+                    if row.status != "pending" {
+                        return row;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("change narrative should reach a terminal state")
+    }
+
+    async fn assert_change_narrative_done(memory_enabled: bool) {
+        let (kernel, run_id, _workspace) = run_change_narrative_probe(memory_enabled).await;
+        let row = wait_for_narrative_terminal(&kernel, run_id).await;
+        assert_eq!(row.status, "done", "unexpected narrative text: {}", row.text);
+        for section in ["总览", "逐文件", "影响面"] {
+            assert!(row.text.contains(section), "missing {section}: {}", row.text);
+        }
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn change_narrative_stream_is_not_cancelled_before_the_model_call() {
+        assert_change_narrative_done(true).await;
+    }
+
+    #[tokio::test]
+    async fn change_narrative_is_independent_of_the_memory_extraction_switch() {
+        assert_change_narrative_done(false).await;
+    }
+
+    #[tokio::test]
+    async fn memory_extraction_stream_is_not_cancelled_before_the_model_call() {
+        let (kernel, _) = test_kernel().await;
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        kernel.set_mode(Mode::Code).await.unwrap();
+        let probe = Arc::new(UtilityCancelProbe {
+            write_first: false,
+            turn: std::sync::atomic::AtomicUsize::new(0),
+        });
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(move |_| probe.clone());
+        let session = kernel.create_session(None).await.unwrap();
+        let mut config = test_config();
+        config.memory_enabled = true;
+        kernel
+            .start_model(session.id, "请记住这个项目使用 pnpm".into(), Vec::new(), config)
+            .await
+            .unwrap();
+        wait_for_idle(&kernel).await;
+
+        let memory_file = crate::adapters::memory::project_memory_dir(
+            &kernel.maestro_dir(),
+            workspace.path(),
+        )
+        .join("pnpm-only.md");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !memory_file.is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("memory extraction should write pnpm-only.md");
+        let content = std::fs::read_to_string(memory_file).unwrap();
+        assert!(content.contains("前端包管理使用 pnpm"), "{content}");
+        kernel.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn demo_stream_is_ordered_and_persisted() {
         let (kernel, events) = test_kernel().await;
