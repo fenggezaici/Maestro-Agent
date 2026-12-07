@@ -9,8 +9,8 @@ use crate::{
     },
     commands::require_main,
     domain::{
-        AppResult, ApprovalDecision, ApprovalRule, ChatMessage, CommandScope, Mode, QuestionAnswer,
-        RunView, Snapshot, SubagentView,
+        AppResult, ApprovalDecision, ApprovalRule, ChatMessage, CommandScope, Mode, PlanHandoff,
+        QuestionAnswer, RunView, Snapshot, SubagentView,
     },
     services::kernel::Kernel,
 };
@@ -55,6 +55,7 @@ pub async fn stream_chat(
     context_window: Option<u64>,
     vision_capable: Option<bool>,
     memory_enabled: Option<bool>,
+    plan_handoff: Option<PlanHandoff>,
 ) -> AppResult<i64> {
     if window.label() != "main" || app.get_webview_window("main").is_none() {
         return Err("Only the main window may start a chat".into());
@@ -87,7 +88,7 @@ pub async fn stream_chat(
     kernel.set_workspace_root(workspace.current_root()).await;
     kernel
         .inner()
-        .start_chat(session_id, messages, config)
+        .start_chat(session_id, messages, config, plan_handoff)
         .await
 }
 

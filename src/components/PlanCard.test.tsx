@@ -31,7 +31,7 @@ it('shows implement and revise actions for a pending plan', () => {
   expect(onImplement).toHaveBeenCalledWith(pending);
 });
 
-it('collects revision feedback and submits it without rejecting the old plan', () => {
+it('collects revision feedback and keeps it visible until the revise decision settles', () => {
   const onRevise = vi.fn();
   render(<PlanCard {...base} plan={pending} onRevise={onRevise} />);
   fireEvent.click(screen.getByRole('button', { name: '修改计划' }));
@@ -39,7 +39,7 @@ it('collects revision feedback and submits it without rejecting the old plan', (
   fireEvent.change(input, { target: { value: '先补回归测试，再改实现' } });
   fireEvent.click(screen.getByRole('button', { name: '提交修改' }));
   expect(onRevise).toHaveBeenCalledWith(pending, '先补回归测试，再改实现');
-  expect(screen.queryByLabelText('告诉 Agent 需要怎样修改计划')).not.toBeInTheDocument();
+  expect(screen.getByLabelText('告诉 Agent 需要怎样修改计划')).toHaveValue('先补回归测试，再改实现');
 });
 
 it('cannot act before the run finishes, and says why', () => {

@@ -25,7 +25,8 @@ use crate::{
         ApprovalCandidate, ApprovalDecision, ApprovalRule, ArmedObligation, ChatMessage,
         CommandScope, ConnectorKind, ConnectorStatus, ConnectorView, ContextCompaction, EventData,
         GraphDecision, HistoryEntry, KernelEvent, Mode, PlanCard, PlanDecision, PlanDraft,
-        ProjectView, Question, QuestionAnswer, ReasoningSegment, RunMessage, RunMetrics, RunPart,
+        PlanHandoff, PlanHandoffKind, ProjectView, Question, QuestionAnswer, ReasoningSegment,
+        RunMessage, RunMetrics, RunPart,
         RunStatus, RunView, SessionDetail, SessionView, Snapshot, SubagentStatus,
         SubagentTokenKind, SubagentView, ToolCallView, ToolPhase, ToolSpec, TraceStatus, TraceStep,
         TrelloBoardSnapshot, WorkspaceTrustStatus, DEFAULT_POLL_SECONDS, MAX_CONNECTORS,
@@ -58,6 +59,9 @@ pub type EventSink = Arc<dyn Fn(KernelEvent) + Send + Sync>;
 struct RunOverrides {
     mode: Option<Mode>,
     workspace: Option<PathBuf>,
+    /// 类型化计划交接的应用生成上下文；不出现在 runs.prompt/用户气泡，
+    /// 由 agent loop 作为 system 消息注入并持久化到 run_messages。
+    handoff_context: Option<String>,
 }
 
 struct Control {
@@ -546,6 +550,7 @@ impl Kernel {
         session_id: Option<i64>,
         messages: Vec<ChatMessage>,
         config: ChatConfig,
+        plan_handoff: Option<PlanHandoff>,
     ) -> AppResult<i64> {
         config.validate()?;
         let (prompt, images) = crate::domain::validate_messages(&messages)?;
@@ -553,7 +558,48 @@ impl Kernel {
             Some(id) => id,
             None => self.create_session(None).await?.id,
         };
-        self.start_model(id, prompt, images, config).await
+        let handoff_context = match plan_handoff {
+            Some(handoff) => {
+                let plan = self.database.plan(id, handoff.plan_id).await?;
+                match (handoff.kind, plan.status) {
+                    (PlanHandoffKind::Implement, crate::domain::PlanStatus::Approved)
+                    | (PlanHandoffKind::Revise, crate::domain::PlanStatus::Invalidated) => {}
+                    (PlanHandoffKind::Implement, _) => {
+                        return Err("实施交接要求计划已批准".into());
+                    }
+                    (PlanHandoffKind::Revise, _) => {
+                        return Err("修订交接要求源计划已失效".into());
+                    }
+                }
+                // 模式是权限边界而不只是 UI 状态：revise 绝不能因前端切换
+                // 失败而在 Code 模式获得写权限；implement 也不能在 Plan 模式
+                // 里启动一个注定无法写文件的实施运行。
+                let mode = self.state.lock().await.mode;
+                match (handoff.kind, mode) {
+                    (PlanHandoffKind::Implement, Mode::Code)
+                    | (PlanHandoffKind::Revise, Mode::Plan) => {}
+                    (PlanHandoffKind::Implement, _) => {
+                        return Err("实施交接要求当前处于 Code 模式".into());
+                    }
+                    (PlanHandoffKind::Revise, _) => {
+                        return Err("修订交接要求当前处于 Plan 模式".into());
+                    }
+                }
+                Some(crate::domain::plan_handoff_context(handoff.kind, &plan.draft))
+            }
+            None => None,
+        };
+        self.start_run(
+            id,
+            prompt,
+            images,
+            config,
+            RunOverrides {
+                handoff_context,
+                ..RunOverrides::default()
+            },
+        )
+        .await
     }
 
     pub async fn start_model(
@@ -587,6 +633,7 @@ impl Kernel {
             RunOverrides {
                 mode: Some(mode),
                 workspace,
+                handoff_context: None,
             },
         )
         .await
@@ -754,7 +801,7 @@ impl Kernel {
         }
         let kernel = self.clone();
         tauri::async_runtime::spawn(async move {
-            agent_loop::run(kernel, run, config, cancel_rx).await;
+            agent_loop::run(kernel, run, config, overrides.handoff_context, cancel_rx).await;
             let _ = done_tx.send(true);
         });
         Ok(id)
@@ -6091,6 +6138,151 @@ mod tests {
             .decide_plan(card.session_id, card.id, PlanDecision::Reject)
             .await
             .is_err());
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revising_a_plan_invalidates_it_without_switching_to_code() {
+        let (kernel, _) = test_kernel().await;
+        let (id, _receiver) = seed_run(&kernel).await;
+        let card = kernel.publish_plan(id, draft("revise me")).await.unwrap();
+        kernel.finish(id, RunStatus::Completed, None).await;
+        let decided = kernel
+            .decide_plan(card.session_id, card.id, PlanDecision::Revise)
+            .await
+            .unwrap();
+        assert_eq!(decided.status, crate::domain::PlanStatus::Invalidated);
+        assert_eq!(kernel.snapshot().await.mode, Mode::Plan);
+        assert!(kernel
+            .decide_plan(card.session_id, card.id, PlanDecision::Approve)
+            .await
+            .is_err());
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_handoff_keeps_the_user_message_short_and_persists_hidden_context() {
+        let (kernel, _) = test_kernel().await;
+        *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(StubProvider));
+        let session = kernel.create_session(None).await.unwrap();
+        let source = seed_run_in_session(&kernel, session.id, Mode::Plan).await;
+        let card = kernel.publish_plan(source, draft("持久化交接")).await.unwrap();
+        kernel.finish(source, RunStatus::Completed, None).await;
+        kernel
+            .decide_plan(session.id, card.id, PlanDecision::Revise)
+            .await
+            .unwrap();
+
+        let visible = "修改计划：先补测试";
+        let run_id = kernel
+            .start_chat(
+                Some(session.id),
+                vec![ChatMessage::text("user", visible)],
+                test_config(),
+                Some(PlanHandoff { kind: PlanHandoffKind::Revise, plan_id: card.id }),
+            )
+            .await
+            .unwrap();
+        wait_for_idle(&kernel).await;
+
+        let run = kernel
+            .list_runs()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .unwrap();
+        assert_eq!(run.prompt, visible);
+        assert!(!run.prompt.contains("【计划正文】"));
+        let detail = kernel.session_detail(session.id).await.unwrap();
+        let stored = detail
+            .run_messages
+            .iter()
+            .filter(|message| message.run_id == run_id)
+            .collect::<Vec<_>>();
+        assert!(stored.iter().any(|message| {
+            message.seq == 0
+                && message.role == "system"
+                && message.content.contains("【系统生成的计划交接上下文】")
+                && message.content.contains("# 持久化交接")
+        }), "hidden handoff missing: {stored:?}");
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_handoff_rejects_a_mismatched_mode_before_starting_a_run() {
+        let (kernel, _) = test_kernel().await;
+        let session = kernel.create_session(None).await.unwrap();
+
+        let revise_source = seed_run_in_session(&kernel, session.id, Mode::Plan).await;
+        let revise_card = kernel.publish_plan(revise_source, draft("mode revise")).await.unwrap();
+        kernel.finish(revise_source, RunStatus::Completed, None).await;
+        kernel
+            .decide_plan(session.id, revise_card.id, PlanDecision::Revise)
+            .await
+            .unwrap();
+        kernel.set_mode(Mode::Code).await.unwrap();
+        let error = kernel
+            .start_chat(
+                Some(session.id),
+                vec![ChatMessage::text("user", "修改计划：mode")],
+                test_config(),
+                Some(PlanHandoff { kind: PlanHandoffKind::Revise, plan_id: revise_card.id }),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("Plan 模式"), "{error}");
+
+        let implement_source = seed_run_in_session(&kernel, session.id, Mode::Plan).await;
+        let implement_card = kernel.publish_plan(implement_source, draft("mode implement")).await.unwrap();
+        kernel.finish(implement_source, RunStatus::Completed, None).await;
+        kernel
+            .decide_plan(session.id, implement_card.id, PlanDecision::Approve)
+            .await
+            .unwrap();
+        kernel.set_mode(Mode::Plan).await.unwrap();
+        let error = kernel
+            .start_chat(
+                Some(session.id),
+                vec![ChatMessage::text("user", "实施计划：mode")],
+                test_config(),
+                Some(PlanHandoff { kind: PlanHandoffKind::Implement, plan_id: implement_card.id }),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("Code 模式"), "{error}");
+        assert!(kernel.snapshot().await.active_runs.is_empty());
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_handoff_rejects_the_wrong_decision_state_before_starting_a_run() {
+        let (kernel, _) = test_kernel().await;
+        let (id, _receiver) = seed_run(&kernel).await;
+        let card = kernel.publish_plan(id, draft("state gate")).await.unwrap();
+        kernel.finish(id, RunStatus::Completed, None).await;
+        let messages = vec![ChatMessage::text("user", "实施计划：state gate")];
+        let implement = kernel
+            .start_chat(
+                Some(card.session_id),
+                messages.clone(),
+                test_config(),
+                Some(PlanHandoff { kind: PlanHandoffKind::Implement, plan_id: card.id }),
+            )
+            .await
+            .unwrap_err();
+        assert!(implement.contains("计划已批准"), "{implement}");
+        let revise = kernel
+            .start_chat(
+                Some(card.session_id),
+                messages,
+                test_config(),
+                Some(PlanHandoff { kind: PlanHandoffKind::Revise, plan_id: card.id }),
+            )
+            .await
+            .unwrap_err();
+        assert!(revise.contains("源计划已失效"), "{revise}");
+        assert!(kernel.snapshot().await.active_runs.is_empty());
         kernel.shutdown().await.unwrap();
     }
 

@@ -9,14 +9,15 @@ import { resolveCapability } from '../modelCatalog';
 import { wireProvider } from '../customProviders';
 import type { LlmSettings } from '../settings';
 import { readUiPreferences } from '../uiPreferences';
-import type { ChatMessage, KernelEvent, Mode, RunView, Snapshot } from './types';
+import type { ChatMessage, KernelEvent, Mode, PlanHandoff, RunView, Snapshot } from './types';
 
 export const kernelApi = {
   snapshot: () => invoke<Snapshot>('get_snapshot'),
   history: () => invoke<RunView[]>('list_runs'),
   setMode: (mode: Mode) => invoke<void>('set_mode', { mode }),
-  start: (sessionId: number, messages: ChatMessage[], settings: LlmSettings) => invoke<number>('stream_chat', {
+  start: (sessionId: number, messages: ChatMessage[], settings: LlmSettings, planHandoff?: PlanHandoff) => invoke<number>('stream_chat', {
     session_id: sessionId, messages, base_url: settings.baseUrl, model: settings.model,
+    ...(planHandoff ? { plan_handoff: planHandoff } : {}),
     ...(settings.provider ? { provider: wireProvider(settings.provider) } : {}),
     ...(settings.provider ? { credential_provider: settings.provider } : {}),
     ...(settings.reasoning ? { reasoning_effort: settings.reasoning } : {}),

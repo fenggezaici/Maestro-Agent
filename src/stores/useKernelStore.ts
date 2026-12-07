@@ -8,7 +8,7 @@ import { kernelApi } from '../api/kernel';
 import { sessionsApi } from '../api/sessions';
 import { subagentsApi } from '../api/subagents';
 import type {
-  ArchitectureTrace, KernelEvent, Mode, PlanCard, PlanDecision, PlanStep, ProjectView, RunMetrics,
+  ArchitectureTrace, KernelEvent, Mode, PlanCard, PlanDecision, PlanHandoff, PlanStep, ProjectView, RunMetrics,
   ApprovalDecision, CommandScope, ContextCompaction, QuestionAnswer, SessionBranch, SessionDetail, SessionView, Snapshot, SubagentView, ToolCallView, UserQuestion,
 } from '../api/types';
 import {
@@ -93,7 +93,7 @@ export interface KernelStore {
   deleteSession: (sessionId: number) => Promise<void>;
   forkFromRun: (sessionId: number, runId: number) => Promise<SessionBranch | undefined>;
   switchBranch: (sessionId: number, branchId: number) => Promise<SessionView | undefined>;
-  start: (prompt: string, images?: string[]) => Promise<number | undefined>;
+  start: (prompt: string, images?: string[], planHandoff?: PlanHandoff) => Promise<number | undefined>;
   cancel: (runId: number) => Promise<void>;
   steer: (runId: number, text: string) => Promise<void>;
   answerQuestion: (runId: number, requestId: string, answers: QuestionAnswer[]) => Promise<void>;
@@ -612,7 +612,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
       return session;
     }),
 
-    start: (prompt, images) => command(async () => {
+    start: (prompt, images, planHandoff) => command(async () => {
       set({ lastChangedPath: null });
       const settings = validateLlmSettings(readLlmSettings(), { requireKey: false });
       const provider = settings.provider ?? 'openai';
@@ -627,7 +627,7 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
         if (mounted && revision === selectionRevision) selectSession(id);
       }
       const context = await sessionsApi.session(id);
-      const runId = await kernelApi.start(id, chatMessages(context.runs, id, prompt, images), settings);
+      const runId = await kernelApi.start(id, chatMessages(context.runs, id, prompt, images), settings, planHandoff);
       await refreshSessions();
       await refreshDetail(id);
       return runId;

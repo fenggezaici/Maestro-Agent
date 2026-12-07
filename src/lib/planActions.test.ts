@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildPlanImplementationPrompt, buildPlanRevisionPrompt, planDraftToMarkdown } from './planActions';
+import { buildPlanImplementationPrompt, buildPlanRevisionPrompt } from './planActions';
 
 const draft = {
   title: '实施计划审批闭环',
@@ -9,39 +9,30 @@ const draft = {
 };
 
 describe('planActions', () => {
-  it('renders title, steps and diffs as auditable markdown', () => {
-    const markdown = planDraftToMarkdown(draft);
-    expect(markdown).toContain('# 实施计划审批闭环');
-    expect(markdown).toContain('1. 实现 exit_plan_mode');
-    expect(markdown).toContain('### src/a.ts');
-  });
-
-  it('implementation prompt asks for execution rather than another plan', () => {
+  it('implementation handoff is a compact visible user message', () => {
     const prompt = buildPlanImplementationPrompt({ draft });
-    expect(prompt).toContain('现在已进入 Code 模式');
-    expect(prompt).toContain('不要重新输出计划');
-    expect(prompt).toContain('【已批准的计划】');
+    expect(prompt).toBe('实施计划：实施计划审批闭环');
+    expect(prompt).not.toContain('【已批准的计划】');
+    expect(prompt).not.toContain('实现 exit_plan_mode');
+    expect(prompt).not.toContain('src/a.ts');
   });
 
-  it('revision prompt keeps Plan mode and requires exit_plan_mode', () => {
+  it('revision handoff keeps only the user feedback visible', () => {
     const prompt = buildPlanRevisionPrompt({ draft }, '把验证拆成单独步骤');
-    expect(prompt).toContain('当前仍处于 Plan 模式');
-    expect(prompt).toContain('exit_plan_mode');
-    expect(prompt).toContain('把验证拆成单独步骤');
+    expect(prompt).toBe('修改计划：把验证拆成单独步骤');
+    expect(prompt).not.toContain('【原计划】');
+    expect(prompt).not.toContain('exit_plan_mode');
+    expect(prompt).not.toContain('实现实施/修改按钮');
   });
 
-  it('keeps generated prompts below the 8192-byte user-message boundary', () => {
+  it('visible prompts stay concise even for oversized drafts', () => {
     const huge = {
       ...draft,
+      title: `超长标题${'长'.repeat(1000)}`,
       summary: '长'.repeat(10000),
       diffs: [{ path: 'src/huge.ts', before: '前'.repeat(10000), after: '后'.repeat(10000) }],
     };
-    for (const prompt of [
-      buildPlanImplementationPrompt({ draft: huge }),
-      buildPlanRevisionPrompt({ draft: huge }, '反馈'.repeat(5000)),
-    ]) {
-      expect(new TextEncoder().encode(prompt).length).toBeLessThanOrEqual(8192);
-      expect(prompt).toContain('内容过长已截断');
-    }
+    expect(new TextEncoder().encode(buildPlanImplementationPrompt({ draft: huge })).length).toBeLessThanOrEqual(8192);
+    expect(buildPlanRevisionPrompt({ draft: huge }, '反馈')).toBe('修改计划：反馈');
   });
 });

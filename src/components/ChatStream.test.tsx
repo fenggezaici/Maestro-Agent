@@ -30,7 +30,7 @@ const base = {
   onCopyError: () => {},
   onReviewPlan: () => {},
   onImplementPlan: () => {},
-  onRevisePlan: () => {},
+  onRevisePlan: () => true,
 };
 
 it('pins the active reasoning pane while streaming, pauses on scroll up, and resumes at the bottom', () => {

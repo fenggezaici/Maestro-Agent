@@ -176,7 +176,7 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
   onCopyError: (message: string) => void;
   onReviewPlan: (id: number) => void;
   onImplementPlan: (plan: Plan) => void;
-  onRevisePlan: (plan: Plan, feedback: string) => void;
+  onRevisePlan: (plan: Plan, feedback: string) => boolean | Promise<boolean>;
   onSelectFile?: (path: string) => void;
   onEditPrompt?: (text: string) => void;
   onForkRun?: (run: RunView) => void;
@@ -358,7 +358,7 @@ const ChatStream = memo(function ChatStream({ historyRef, onScroll, runs, loadin
         })()}
         <article aria-label={`Agent 回复 ${run.id}`} className="agent-message">
           {run.error && <p className="error-message">{run.error}</p>}
-          {plans.filter((plan) => plan.runId === run.id).map((plan) => <PlanCard key={plan.id} plan={plan} preview={preview} canDecide={!preview && run.status === 'completed'} pending={pending} onReview={onReviewPlan} onImplement={(target) => { if (!preview) onImplementPlan(target); }} onRevise={(target, feedback) => { if (!preview) onRevisePlan(target, feedback); }} />)}
+          {plans.filter((plan) => plan.runId === run.id).map((plan) => <PlanCard key={plan.id} plan={plan} preview={preview} canDecide={!preview && run.status === 'completed'} pending={pending} onReview={onReviewPlan} onImplement={(target) => { if (!preview) onImplementPlan(target); }} onRevise={(target, feedback) => preview ? false : onRevisePlan(target, feedback)} />)}
         </article>
         {runFooter?.(run)}
       </section>)}

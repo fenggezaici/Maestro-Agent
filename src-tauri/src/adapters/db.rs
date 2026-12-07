@@ -1642,6 +1642,19 @@ impl Database {
         }).await
     }
 
+    pub async fn plan(&self, session_id: i64, plan_id: i64) -> AppResult<PlanCard> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT id, session_id, run_id, status, draft FROM plan_cards WHERE id = ?1 AND session_id = ?2",
+                    params![plan_id, session_id],
+                    plan_row,
+                )
+                .map_err(db_error)
+        })
+        .await
+    }
+
     pub async fn decide_plan(
         &self,
         session_id: i64,
@@ -1650,7 +1663,11 @@ impl Database {
     ) -> AppResult<PlanCard> {
         self.call(move |connection| {
             let transaction = connection.transaction().map_err(db_error)?;
-            let status = match decision { PlanDecision::Approve => PlanStatus::Approved, PlanDecision::Reject => PlanStatus::Rejected };
+            let status = match decision {
+                PlanDecision::Approve => PlanStatus::Approved,
+                PlanDecision::Reject => PlanStatus::Rejected,
+                PlanDecision::Revise => PlanStatus::Invalidated,
+            };
             let changed = transaction.execute(
                 "UPDATE plan_cards SET status = ?1, decided_at = unixepoch()
                  WHERE id = ?2 AND session_id = ?3 AND status = 'pending'

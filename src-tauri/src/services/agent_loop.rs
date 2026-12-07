@@ -2471,6 +2471,7 @@ pub(crate) async fn run(
     kernel: Arc<Kernel>,
     run: RunView,
     config: ChatConfig,
+    handoff_context: Option<String>,
     mut cancel: watch::Receiver<bool>,
 ) {
     // 提升在 async 块外：run 收尾调度记忆抽取时 active_run 已清空，
@@ -2519,6 +2520,39 @@ pub(crate) async fn run(
         }
         let mut saved_upto = messages.len();
         let mut next_seq = 0i64;
+        // 计划审批/修订交接：runs.prompt 只保留用户可见短句，完整计划正文
+        // 作为应用生成 system 消息进入模型。它在第一轮请求前显式落
+        // run_messages——后续轮次回放同一事实，但 ChatStream 不把 wire
+        // 消息当用户气泡渲染，因此不会再形成“文字墙”。
+        if let Some(context) = handoff_context.filter(|value| !value.trim().is_empty()) {
+            let message = ChatMessage::text("system", context);
+            messages.push(message.clone());
+            message_refs.push(ContextMessageRef::synthetic(
+                "system",
+                &message.content,
+                None,
+                Some(next_seq),
+            ));
+            let stored = RunMessage {
+                run_id: run.id,
+                session_id: run.session_id,
+                seq: next_seq,
+                role: message.role.clone(),
+                content: message.content.clone(),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                thinking: None,
+                is_error: false,
+            };
+            if let Err(error) = kernel.save_run_messages(vec![stored]).await {
+                kernel
+                    .audit_turn_anomaly(run.id, format!("handoff_persist_failed: {error}"))
+                    .await;
+            }
+            next_seq += 1;
+            saved_upto = messages.len();
+        }
         let mut tools = kernel.agent_tools(run.mode, run_root.as_deref()).await;
         if memory_dir.is_some() {
             tools.extend(kernel.memory_tools(run.mode).await);

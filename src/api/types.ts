@@ -82,7 +82,8 @@ export interface ProjectView {
 }
 
 export type PlanStatus = 'pending' | 'approved' | 'rejected' | 'invalidated';
-export type PlanDecision = 'approve' | 'reject';
+export type PlanDecision = 'approve' | 'reject' | 'revise';
+export interface PlanHandoff { kind: 'implement' | 'revise'; planId: number }
 export interface ProposedDiff { path: string; before: string; after: string }
 export interface PlanDraft { title: string; summary: string; steps: string[]; diffs: ProposedDiff[] }
 export interface PlanCard {

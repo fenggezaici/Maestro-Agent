@@ -3,6 +3,8 @@ import type { PlanCard as Plan } from '../api/types';
 import { useT } from '../i18n';
 import { ArrowUpRight, Check, ChevronDown, FileCheck2, NotepadText, Pencil, X } from 'lucide-react';
 
+const REVISION_FEEDBACK_LIMIT = 1800;
+
 export const planLabels = {
   pending: '待审批', approved: '已批准', rejected: '已拒绝', invalidated: '已失效',
 };
@@ -14,7 +16,7 @@ interface Props {
   pending: boolean;
   onReview: (id: number) => void;
   onImplement: (plan: Plan) => void;
-  onRevise: (plan: Plan, feedback: string) => void;
+  onRevise: (plan: Plan, feedback: string) => boolean | Promise<boolean>;
 }
 
 export default function PlanCard({ plan, canDecide, pending, preview = false, onReview, onImplement, onRevise }: Props) {
@@ -23,6 +25,7 @@ export default function PlanCard({ plan, canDecide, pending, preview = false, on
   const [seenStatus, setSeenStatus] = useState(plan.status);
   const [revising, setRevising] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [submittingRevision, setSubmittingRevision] = useState(false);
   const t = useT();
   const actionable = plan.status === 'pending';
   const disabled = !canDecide || pending;
@@ -33,14 +36,18 @@ export default function PlanCard({ plan, canDecide, pending, preview = false, on
       setExpanded(false);
       setRevising(false);
       setFeedback('');
+      setSubmittingRevision(false);
     }
   }
   const submitRevision = () => {
     const text = feedback.trim();
     if (!text) return;
-    onRevise(plan, text);
-    setRevising(false);
-    setFeedback('');
+    setSubmittingRevision(true);
+    // 不立即清空本地草稿：revise 决策失败时保留反馈并解除提交态便于重试；
+    // 成功决策会把卡片置为 invalidated，becameSettled 分支统一关闭并清理。
+    void Promise.resolve(onRevise(plan, text))
+      .then((accepted) => { if (!accepted) setSubmittingRevision(false); })
+      .catch(() => setSubmittingRevision(false));
   };
   const previewStep = plan.draft.steps[0];
   return (
@@ -85,18 +92,19 @@ export default function PlanCard({ plan, canDecide, pending, preview = false, on
         </div>
         {actionable && revising && <div className="plan-revision-panel" aria-label={`修改计划面板 ${plan.id}`}>
           <label htmlFor={`plan-feedback-${plan.id}`}>告诉 Agent 需要怎样修改计划</label>
-          <textarea id={`plan-feedback-${plan.id}`} value={feedback} rows={4} autoFocus
+          <textarea id={`plan-feedback-${plan.id}`} value={feedback} rows={4} autoFocus maxLength={REVISION_FEEDBACK_LIMIT}
             placeholder="例如：把验证拆成单独步骤；不要修改鉴权模块；先补测试再重构…"
             onChange={(event) => setFeedback(event.target.value)} />
           <div className="plan-revision-actions">
-            <button type="button" className="button-ghost" onClick={() => { setRevising(false); setFeedback(''); }}><X size={13} />取消</button>
-            <button type="button" className="button-approve" disabled={disabled || !feedback.trim()} onClick={submitRevision}><Pencil size={13} />提交修改</button>
+            <span className="plan-revision-count">{feedback.length}/{REVISION_FEEDBACK_LIMIT}</span>
+            <button type="button" className="button-ghost" onClick={() => { setRevising(false); setFeedback(''); setSubmittingRevision(false); }}><X size={13} />取消</button>
+            <button type="button" className="button-approve" disabled={disabled || submittingRevision || !feedback.trim()} onClick={submitRevision}><Pencil size={13} />{submittingRevision ? '提交中…' : '提交修改'}</button>
           </div>
         </div>}
-        <p className="approval-footnote">{preview ? '静态预览：按钮仅供展示，不执行或应用修改。' : '实施计划会批准计划并自动进入 Code 模式；修改计划会保持 Plan 模式并发起修订。'}</p>
+        <p className="approval-footnote">{preview ? '静态预览：按钮仅供展示，不执行或应用修改。' : '实施计划会批准计划并自动进入 Code 模式；提交修改会使原计划立即失效，并保持 Plan 模式发起修订。'}</p>
         {actionable && !canDecide && !preview && <p className="approval-footnote">等待本轮 Agent 完成后才能实施或修改计划。</p>}
         {plan.status === 'approved' && <p className="approval-footnote">计划已批准，实施过程会作为新的运行记录在对话中。</p>}
-        {plan.status === 'invalidated' && <p className="approval-footnote">来源运行已取消、失败、中断或已被修订计划替代，计划不可审批。</p>}
+        {plan.status === 'invalidated' && <p className="approval-footnote">计划已失效：可能已被用户修订/替代，或来源运行取消、失败、中断；不可再审批。</p>}
       </>}
     </article>
   );

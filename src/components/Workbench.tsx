@@ -3,7 +3,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import * as Popover from '@radix-ui/react-popover';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ArrowUpRight, Bot, BrainCircuit, ChartNoAxesColumnIncreasing, Check, ChevronDown, Clock3, Code2, Copy, FolderGit2, GitBranch, GitBranchPlus, LayoutGrid, HelpCircle, ListChecks, ListTodo, Monitor, Moon, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Paperclip, Plus, Puzzle, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, Sun, WandSparkles, Zap } from 'lucide-react';
-import type { Mode, PlanCard as Plan, PlanDecision, PlanStep, ProjectView, RunView, SessionBranch, SessionDetail, SessionView, Snapshot, RunMetrics } from '../api/types';
+import type { Mode, PlanCard as Plan, PlanDecision, PlanHandoff, PlanStep, ProjectView, RunView, SessionBranch, SessionDetail, SessionView, Snapshot, RunMetrics } from '../api/types';
 import CollapsibleBlock from './CollapsibleBlock';
 import AutomationsView from './AutomationsView';
 import MaestroLogo from './MaestroLogo';
@@ -106,7 +106,7 @@ export interface WorkbenchController {
   deleteSession?: (sessionId: number) => unknown;
   forkFromRun?: (sessionId: number, runId: number) => Promise<SessionBranch | undefined>;
   switchBranch?: (sessionId: number, branchId: number) => Promise<SessionView | undefined>;
-  start: (prompt: string, images?: string[]) => Promise<number | undefined>;
+  start: (prompt: string, images?: string[], planHandoff?: PlanHandoff) => Promise<number | undefined>;
   cancel: (id: number) => unknown;
   pendingQuestion?: { runId: number; requestId: string; questions: import('../api/types').UserQuestion[] } | null;
   compactions?: import('../api/types').ContextCompaction[];
@@ -693,17 +693,22 @@ const reviewPlan = useCallback((id: number) => { setSelectedPlanId(id); setListT
       const decided = await c.decidePlan?.(plan, 'approve');
       // decidePlan 的失败已写入全局错误条；只有审批真正落库后才允许自动开工。
       if (!decided) return;
-      await c.start(buildPlanImplementationPrompt(plan));
+      await c.start(buildPlanImplementationPrompt(plan), undefined, { kind: 'implement', planId: plan.id });
     })();
   }, [c.decidePlan, c.start, preview]);
-  const revisePlan = useCallback((plan: Plan, feedback: string) => {
-    if (preview) return;
-    void (async () => {
-      // 修订必须是只读规划运行；用户可能在计划生成后手动切走过模式。
-      if (c.state.mode !== 'plan') await c.setMode?.('plan');
-      await c.start(buildPlanRevisionPrompt(plan, feedback));
-    })();
-  }, [c.start, c.setMode, c.state.mode, preview]);
+  const revisePlan = useCallback(async (plan: Plan, feedback: string) => {
+    if (preview) return false;
+    // 修订必须是只读规划运行；用户可能在计划生成后手动切走过模式。
+    if (c.state.mode !== 'plan') await c.setMode?.('plan');
+    // 用户已明确选择修订：源计划立即作废折叠，不再保留可批准回退。
+    const decided = await c.decidePlan?.(plan, 'revise');
+    if (!decided) return false;
+    const runId = await c.start(buildPlanRevisionPrompt(plan, feedback), undefined, { kind: 'revise', planId: plan.id });
+    // start 经 command 包装，失败返回 undefined 且错误已进全局错误条；
+    // 原计划按产品语义保持失效，但用户反馈不能随面板折叠丢失。
+    if (runId === undefined) composerRef.current?.setText(feedback);
+    return runId !== undefined;
+  }, [c.start, c.setMode, c.decidePlan, c.state.mode, preview]);
   const handleEditPrompt = useCallback((text: string) => { composerRef.current?.setText(text); }, []);
   const handleJumpToTurn = useCallback((runId: number) => {
     const root = history.current;

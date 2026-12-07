@@ -436,6 +436,7 @@ body[data-scroll-locked] { padding-right: 0 !important; }
 .plan-revision-panel textarea { box-sizing: border-box; width: 100%; resize: vertical; min-height: 76px; padding: 8px 10px; border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-input, transparent); color: var(--color-foreground); font: inherit; font-size: var(--text-ui-sm, 11px); line-height: 1.55; }
 .plan-revision-panel textarea:focus { outline: 1px solid var(--color-focus, #7aa2ff); outline-offset: 1px; }
 .plan-revision-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+.plan-revision-count { margin-right: auto; align-self: center; color: var(--color-foreground-subtlest, #777); font-size: 9px; font-variant-numeric: tabular-nums; }
 .approval-footnote { color: #747474; font-size: 8px; line-height: 1.8; margin-top: 11px; }
 .is-preview .button-approve:disabled { opacity: .8; }
 .is-preview .button-ghost:disabled { opacity: .7; }

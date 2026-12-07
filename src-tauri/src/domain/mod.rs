@@ -80,8 +80,8 @@ pub use permission::{
     PermissionRule,
 };
 pub use plan::{
-    validate_plan_steps, PlanCard, PlanDecision, PlanDraft, PlanStatus, PlanStep, PlanStepStatus,
-    ProposedDiff,
+    plan_handoff_context, validate_plan_steps, PlanCard, PlanDecision, PlanDraft, PlanHandoff,
+    PlanHandoffKind, PlanStatus, PlanStep, PlanStepStatus, ProposedDiff,
 };
 pub use policy::{authorize, classify, gate, gate_call, spec_visible, ToolEffect, ToolGate};
 pub use session::{

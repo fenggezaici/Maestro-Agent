@@ -15,6 +15,7 @@ let history: RunView[];
 let sessions: SessionView[];
 let branches: SessionBranch[];
 let plans: PlanCard[];
+let streamChatError: string | null;
 let receive: (event: { payload: KernelEvent }) => void;
 let channels: Map<string, (event: { payload: unknown }) => void>;
 
@@ -101,7 +102,7 @@ beforeEach(() => {
       case 'decide_plan': {
         const plan = plans.find((item) => item.id === args!.planId && item.sessionId === args!.sessionId)!;
         if (plan.status !== 'pending') throw new Error('Plan already decided');
-        plan.status = args!.decision === 'approve' ? 'approved' : 'rejected';
+        plan.status = args!.decision === 'approve' ? 'approved' : args!.decision === 'revise' ? 'invalidated' : 'rejected';
         snapshot = { ...snapshot, mode: args!.decision === 'approve' ? 'code' : snapshot.mode, sequence: snapshot.sequence + 1 };
         receive({ payload: { type: 'plan_updated', plan: structuredClone(plan), sequence: snapshot.sequence } });
         return structuredClone(plan);
@@ -112,6 +113,11 @@ beforeEach(() => {
         return;
       }
       case 'stream_chat': {
+        if (streamChatError) {
+          const error = streamChatError;
+          streamChatError = null;
+          throw new Error(error);
+        }
         const messages = args!.messages as ChatMessage[];
         const run: RunView = { id: 7, sessionId: Number(args!.session_id), prompt: messages.at(-1)!.content, mode: snapshot.mode, status: 'running', output: '', error: null };
         history = [...history, run];
@@ -410,8 +416,10 @@ describe('desktop IPC interface', () => {
     await waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === 'stream_chat')).toBe(true));
     const stream = mocks.invoke.mock.calls.find(([command]) => command === 'stream_chat')!;
     const messages = (stream[1] as { messages: ChatMessage[] }).messages;
-    expect(messages.at(-1)!.content).toContain('请实施以下已经批准的计划');
-    expect(messages.at(-1)!.content).toContain('# 实现计划');
+    expect(messages.at(-1)!.content).toBe('实施计划：实现计划');
+    expect(messages.at(-1)!.content).not.toContain('# 实现计划');
+    expect(messages.at(-1)!.content).not.toContain('old line');
+    expect(stream[1]).toMatchObject({ plan_handoff: { kind: 'implement', planId: 9 } });
     expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('代码');
     expect(screen.queryByRole('button', { name: '实施计划' })).not.toBeInTheDocument();
     const settledCard = screen.getByLabelText('计划审批 9');
@@ -438,15 +446,23 @@ describe('desktop IPC interface', () => {
     await waitFor(() => expect(mocks.invoke.mock.calls.some(([command]) => command === 'stream_chat')).toBe(true));
     const stream = mocks.invoke.mock.calls.find(([command]) => command === 'stream_chat')!;
     const messages = (stream[1] as { messages: ChatMessage[] }).messages;
-    expect(messages.at(-1)!.content).toContain('请根据用户反馈修订以下实施计划');
-    expect(messages.at(-1)!.content).toContain('先补测试再实施');
-    expect(mocks.invoke).not.toHaveBeenCalledWith('decide_plan', { sessionId: 1, planId: 9, decision: 'reject' });
+    expect(messages.at(-1)!.content).toBe('修改计划：先补测试再实施');
+    expect(messages.at(-1)!.content).not.toContain('请根据用户反馈修订以下实施计划');
+    expect(messages.at(-1)!.content).not.toContain('exit_plan_mode');
+    expect(messages.at(-1)!.content).not.toContain('implement');
+    expect(stream[1]).toMatchObject({ plan_handoff: { kind: 'revise', planId: 9 } });
+    expect(mocks.invoke).toHaveBeenCalledWith('decide_plan', { sessionId: 1, planId: 9, decision: 'revise' });
     expect(mocks.invoke).toHaveBeenCalledWith('set_mode', { mode: 'plan' });
     const setModeOrder = mocks.invoke.mock.calls.findIndex(([command]) => command === 'set_mode');
+    const decideOrder = mocks.invoke.mock.calls.findIndex(([command]) => command === 'decide_plan');
     const streamOrder = mocks.invoke.mock.calls.findIndex(([command]) => command === 'stream_chat');
     expect(setModeOrder).toBeGreaterThanOrEqual(0);
-    expect(streamOrder).toBeGreaterThan(setModeOrder);
+    expect(decideOrder).toBeGreaterThan(setModeOrder);
+    expect(streamOrder).toBeGreaterThan(decideOrder);
     expect(screen.getByLabelText('由 Rust 强制执行')).toHaveTextContent('计划');
+    const invalidatedCard = await screen.findByLabelText('计划审批 9');
+    await within(invalidatedCard).findByRole('button', { name: '查看全文' });
+    expect(within(invalidatedCard).queryByText('verify')).not.toBeInTheDocument();
 
     const replacement = { id: 10, sessionId: 1, runId: 7, status: 'pending' as const, draft: { title: '修订后的实现计划', summary: 'revised', steps: ['write regression test', 'implement fix'], diffs: [] } };
     plans = [{ ...plans[0], status: 'invalidated' }, replacement];
@@ -460,10 +476,25 @@ describe('desktop IPC interface', () => {
     expect(within(newCard).getByRole('button', { name: '实施计划' })).toBeDisabled();
   });
 
+  it('restores revision feedback to the composer when the revision run fails to start', async () => {
+    const run: RunView = { id: 3, sessionId: 1, prompt: 'request', mode: 'plan', status: 'completed', output: 'done', error: null };
+    history = [run];
+    plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: { title: '实现计划', summary: 'proposal', steps: ['review'], diffs: [] } }];
+    render(<App />);
+    await ready();
+    fireEvent.click(screen.getByRole('button', { name: '修改计划' }));
+    fireEvent.change(screen.getByLabelText('告诉 Agent 需要怎样修改计划'), { target: { value: '先补测试再实施' } });
+    streamChatError = 'provider offline';
+    fireEvent.click(screen.getByRole('button', { name: '提交修改' }));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('decide_plan', { sessionId: 1, planId: 9, decision: 'revise' }));
+    await waitFor(() => expect(screen.getByLabelText('发送消息')).toHaveValue('先补测试再实施'));
+    expect(screen.getByLabelText('计划审批 9')).toHaveTextContent('已失效');
+  });
+
   it('folds a pending plan into a compact summary after the user stops its run', async () => {
     const run: RunView = { id: 3, sessionId: 1, prompt: 'request', mode: 'plan', status: 'running', output: 'partial', error: null };
     history = [run];
-    snapshot = { ...snapshot, mode: 'plan', activeRuns: [], activeRun: run };
+    snapshot = { ...snapshot, mode: 'plan', activeRuns: [run], activeRun: run };
     plans = [{ id: 9, sessionId: 1, runId: 3, status: 'pending', draft: { title: '实现计划', summary: 'proposal', steps: ['review', 'implement', 'verify'], diffs: [] } }];
     render(<App />);
     await ready();
