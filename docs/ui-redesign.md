@@ -8,7 +8,7 @@
 - 默认三栏：侧栏 280px（220-360，可拖拽并持久化）+ 弹性对话主舞台 + 可增删的右侧面板；右侧为 文件/变更/任务 Tab，Diff 默认行内/上下。
 - 外层布局使用自定义 flex + 像素宽度 + pointer drag（参考 ZCode 的 WorkspaceShellLayout），不再使用 react-resizable-panels，避免开关右栏时重挂载重置侧栏宽度。
 - 窄窗口使用嵌套纵向分栏，移动端单列；代码预览自适应尺寸，隐藏/恢复和断点切换保留文件及 Diff 模式。
-- 会话按 Workspace 使用 Radix Accordion 分组，保留展开状态；搜索临时展开匹配组，清空后恢复。
+- 会话按项目分组为自定义树；项目行以 Folder/FolderOpen 文件夹图标表达折叠态并保留 `aria-expanded`，搜索时切换为扁平匹配会话列表，清空后恢复项目树。
 - Activity 采用单行导航入口，点击后只切换中间工作区，不打开 Modal 或覆盖右侧 Diff。
 - Dashboard 包含四项 KPI、六个月 GitHub 风格热力图与 Recharts 30 日 Token 折线图；live 使用本地 SQLite 聚合，preview 保留 Mock。修改行数仅统计接入 run_file_changes 之后的变更，历史不回填；Cost 暂显示 —。
 - 本地 Inter 字体、Lucide 细线图标、Radix Select / Tabs / Tooltip / DropdownMenu / Dialog。

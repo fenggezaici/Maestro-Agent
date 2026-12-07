@@ -58,3 +58,5 @@ Browser checks retain production CSP, local fonts/workers, resizable layouts, Ac
 - Composer is 960px wide while the reading column is 896px; the right split uses a pointer + requestAnimationFrame CSS-variable divider and commits only on release.
 - Change cards follow the ZCode lifecycle: summary first, details on expand, preview/apply rewind with safe/unsafe/ignored files, and a retained “reverted” state.
 - Sidebar rows share the ZCode row model: 10px left / 4px right padding, 16px leading slot, 8px gap; metadata right edges align and hover actions overlay instead of reserving width.
+- Project rows use `Folder` / `FolderOpen` in that leading slot instead of a rotating disclosure triangle; collapse remains on the project button with unchanged `aria-expanded` behavior.
+- Image attachment thumbnails are themselves the preview trigger: the full 103×65 thumbnail button opens the shared lightbox, while the 17px remove button is a separate hit target and cannot intercept the preview click.

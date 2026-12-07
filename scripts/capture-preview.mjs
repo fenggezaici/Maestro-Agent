@@ -49,7 +49,7 @@ try {
 
   await page.getByRole('tab', { name: '文件' }).click();
   await page.getByRole('button', { name: '文件 src/bridge/BridgeSession.cpp' }).click();
-  await page.locator('[data-code-ready="true"]').waitFor({ timeout: 30_000 });
+  await page.locator('.viewer-file').waitFor({ timeout: 30_000 });
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: path.join(output, 'maestro-explorer.png'), animations: 'disabled' });
   console.log('captured maestro-workbench.png and maestro-explorer.png');
