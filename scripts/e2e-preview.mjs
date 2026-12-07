@@ -92,6 +92,33 @@ try {
     assert.equal(await input.isDisabled(), true);
   });
 
+  await check('composer image attachment opens its large preview from the thumbnail', async () => {
+    const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    await page.locator('input[type="file"]').first().setInputFiles({ name: 'pixel.png', mimeType: 'image/png', buffer: pixel });
+    const thumb = page.locator('.attachment-thumb').first();
+    await thumb.waitFor({ timeout: 5_000 });
+    const box = await thumb.boundingBox();
+    assert.ok(box && box.width > 80 && box.height > 50, `thumbnail hit target too small: ${JSON.stringify(box)}`);
+    await thumb.click();
+    const viewer = page.locator('.attachment-viewer');
+    await viewer.waitFor({ timeout: 5_000 });
+    assert.ok((await viewer.locator('img').getAttribute('src'))?.startsWith('blob:'), 'expected the preview image to use the local object URL');
+    await viewer.getByRole('button', { name: '关闭' }).click();
+    await page.waitForSelector('.attachment-viewer', { state: 'detached', timeout: 5_000 });
+  });
+
+  await check('project rows use folder icons without losing collapse behavior', async () => {
+    const toggle = page.locator('.project-toggle').first();
+    await toggle.waitFor({ timeout: 5_000 });
+    assert.equal(await toggle.locator('.project-folder-icon').count(), 1);
+    assert.equal(await toggle.locator('.project-chevron').count(), 0);
+    const beforeExpanded = await toggle.getAttribute('aria-expanded');
+    await toggle.click();
+    assert.notEqual(await toggle.getAttribute('aria-expanded'), beforeExpanded);
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'), beforeExpanded);
+  });
+
   await check('mode picker lists every mode', async () => {
     await page.getByLabel('由 Rust 强制执行').click();
     for (const label of ['计划', '代码', '确认', '自动']) {

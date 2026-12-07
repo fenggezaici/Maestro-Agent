@@ -390,6 +390,9 @@
 .dialog-content-form { width: min(620px, calc(100vw - 48px)); }
 .dialog-content-panel { width: min(850px, calc(100vw - 44px)); height: min(670px, calc(100dvh - 44px)); padding: 0; display: grid; grid-template-columns: 170px minmax(0, 1fr); overflow: hidden; }
 .dialog-content-palette { top: 76px; transform: translateX(-50%); z-index: 121; width: min(560px, calc(100vw - 32px)); max-height: min(480px, calc(100dvh - 110px)); }
+.dialog-content.attachment-viewer { width: min(920px, calc(100vw - 48px)); padding: 12px; gap: 10px; align-items: center; overflow: hidden; }
+.attachment-viewer img { display: block; width: auto; height: auto; max-width: 100%; max-height: clamp(180px, calc(80vh - 76px), 680px); object-fit: contain; border-radius: var(--radius-lg); background: var(--color-panel-alt); }
+.attachment-viewer-caption { width: 100%; margin: 0; color: var(--color-foreground-subtle); font-size: var(--text-ui-sm); line-height: 1.5; text-align: center; overflow-wrap: anywhere; }
 .dialog-content .dialog-close { position: absolute; top: 12px; right: 12px; }
 
 /* ZCode 式窄审批菜单：固定宽度，长命令 pattern 在第二行截断。 */

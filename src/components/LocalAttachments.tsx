@@ -46,7 +46,7 @@ function AttachmentCard({ item, onRemove, sent }: { item: LocalAttachment; onRem
       : <span className="attachment-text-icon">{item.name.slice(0, 2)}</span>}
     <div>{item.type === 'image' ? <Image size={11} /> : <FileText size={11} />}<span>{item.name}</span></div>
     <small>{receipt}</small>
-    {onRemove && <button type="button" aria-label={`移除附件 ${item.name}`} onClick={() => onRemove(item.id)}><X size={12} /></button>}
+    {onRemove && <button type="button" className="attachment-remove" aria-label={`移除附件 ${item.name}`} onClick={() => onRemove(item.id)}><X size={12} /></button>}
   </div>;
 }
 

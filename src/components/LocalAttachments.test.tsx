@@ -44,6 +44,12 @@ describe('LocalAttachments image viewer', () => {
     expect(dialog.querySelector('.attachment-viewer-caption')?.textContent).toContain('pasted.png');
   });
 
+  it('uses separate class hooks for thumbnail and remove actions', () => {
+    render(<LocalAttachments items={[image]} onRemove={() => undefined} />);
+    expect(screen.getByRole('button', { name: '查看附件 pasted.png' }).className).toContain('attachment-thumb');
+    expect(screen.getByRole('button', { name: '移除附件 pasted.png' }).className).toContain('attachment-remove');
+  });
+
   it('closes the viewer via the close button', () => {
     render(<LocalAttachments items={[image]} />);
     fireEvent.click(screen.getByRole('button', { name: '查看附件 pasted.png' }));

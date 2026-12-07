@@ -566,7 +566,7 @@ button:disabled {
   padding: 0 4px 0 10px;
 }
 .project-chevron { justify-self: center; }
-.project-folder-icon { display: none; }
+.project-folder-icon { justify-self: center; }
 .session-item { padding: 4px 4px 4px 10px; gap: 8px; }
 .session-row .session-item { padding-right: 4px; }
 .session-age { margin-right: 0; }

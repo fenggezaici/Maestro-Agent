@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
-import { Archive, ArchiveRestore, ChevronRight, MoreHorizontal, Pencil, Pin, PinOff, Plus, Search, Settings2, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Folder, FolderOpen, MoreHorizontal, Pencil, Pin, PinOff, Plus, Search, Settings2, Trash2 } from 'lucide-react';
 import ConfirmDialog from './ConfirmDialog';
 import { EditProjectDialog } from './NewProjectDialog';
 import { IconButton } from './ui';
@@ -118,7 +118,7 @@ export default function ProjectSessions({ projects, currentProjectId, selectedSe
             setCollapsed((value) => { const next = new Set(value); next.has(project.id) ? next.delete(project.id) : next.add(project.id); return next; });
             if (project.id !== currentProjectId) onSelectProject?.(project.id);
           }}>
-          {expanded ? <ChevronRight size={13} className="project-chevron open" /> : <ChevronRight size={13} className="project-chevron" />}
+          {expanded ? <FolderOpen size={13} className="project-folder-icon" /> : <Folder size={13} className="project-folder-icon" />}
           <span className="project-name">{project.name}</span>
         </button>
         <DropdownMenu.Root>
