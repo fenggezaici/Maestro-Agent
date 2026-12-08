@@ -51,7 +51,7 @@ import { flattenFileTree } from '../commandCenter';
 import { readPinnedSessions, savePinnedSessions } from '../sessionGroups';
 import { mockExplorerFiles, mockSessionChanges, mockTurnChangeSummaries, mockTurnChanges } from './workbenchMock';
 import { pickDirectory } from '../api/dialog';
-import { agentStatus, pendingApproval, reviewFiles, type TimelineItem } from '../lib/conversation';
+import { agentStatus, foldSubagentTools, pendingApproval, reviewFiles, type TimelineItem } from '../lib/conversation';
 import { buildPlanImplementationPrompt, buildPlanRevisionPrompt } from '../lib/planActions';
 import { useAppearance } from '../useAppearance';
 import LocalAttachments, { type LocalAttachment } from './LocalAttachments';
@@ -320,14 +320,15 @@ export default function Workbench({ controller: c, source = 'live', projects: su
   const latestAppliedChanges = useMemo(() => focusedRun == null || focusedReverted ? [] : turnChanges[focusedRun.id] ?? [], [focusedRun, focusedReverted, turnChanges]);
   const appliedChanges = useMemo(() => changeScope === 'latest' ? latestAppliedChanges : sessionChanges, [changeScope, latestAppliedChanges, sessionChanges]);
   const liveOverlayRunIds = useMemo(() => changeScope === 'latest' ? (focusedRun ? [focusedRun.id] : []) : sessionRunIds, [changeScope, focusedRun, sessionRunIds]);
+  const reviewOverlayTools = useMemo(() => foldSubagentTools(c.liveTools, c.subagents), [c.liveTools, c.subagents]);
   const panelReviewFiles = useMemo(() => reviewFiles({
-    liveTools: c.liveTools,
+    liveTools: reviewOverlayTools,
     pending: approval,
     plans,
     appliedChanges,
     liveOverlayRunIds,
     revertedRunIds,
-  }), [c.liveTools, approval, plans, appliedChanges, liveOverlayRunIds, revertedRunIds]);
+  }), [reviewOverlayTools, approval, plans, appliedChanges, liveOverlayRunIds, revertedRunIds]);
   const changeScopeLabel = changeScope === 'session'
     ? '会话累计 · 净差异'
     : focusedRun && focusedTurnIndex >= 0

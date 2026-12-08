@@ -258,6 +258,33 @@ function writeResult(detail: string): { path: string; before: string; after: str
   }
 }
 
+/// Fold subagent trace tool rows into the per-run overlay input. Child tool
+/// events travel the `subagent_tool` channel and only mirror into `liveTools`
+/// while suspended on approval, so a directly-executed child write never
+/// reaches the review panel otherwise — the change list would sit on stale
+/// plan proposals until the terminal DB refresh. Child rows go first: within
+/// one run the parent's own writes usually follow up on what children wrote,
+/// and the overlay chains same-file before/after in array order.
+export function foldSubagentTools(
+  liveTools: Record<number, ToolCallView[]> | undefined,
+  subagents: Record<string, { tools?: ToolCallView[] }> | undefined,
+): Record<number, ToolCallView[]> | undefined {
+  const childRows: Record<number, ToolCallView[]> = {};
+  for (const trace of Object.values(subagents ?? {})) {
+    for (const call of trace.tools ?? []) {
+      (childRows[call.runId] ??= []).push(call);
+    }
+  }
+  const runIds = Object.keys(childRows);
+  if (!runIds.length) return liveTools;
+  const merged: Record<number, ToolCallView[]> = { ...liveTools };
+  for (const key of runIds) {
+    const runId = Number(key);
+    merged[runId] = [...childRows[runId], ...(liveTools?.[runId] ?? [])];
+  }
+  return merged;
+}
+
 /// Flatten the diff-shaped things in the caller-selected change scope into one
 /// ordered list. Precedence is explicit: pending write > applied write > latest
 /// valid plan proposal. The caller decides whether applied rows mean the latest
@@ -273,11 +300,16 @@ export function reviewFiles(input: {
 }): ReviewFile[] {
   const files: ReviewFile[] = [];
   const indexByPath = new Map<string, number>();
+  // Merge key only: Windows model output mixes `ui\widgets\x` with
+  // `ui/widgets/x` (and the occasional `./` prefix) across plan diffs and
+  // write paths — the same file must never split into separate rows.
+  const mergeKey = (path: string) => path.replace(/\\/g, '/').replace(/^\.\//, '');
   const upsert = (file: ReviewFile, overwrite: boolean) => {
     if (!file.path) return;
-    const existing = indexByPath.get(file.path);
+    const key = mergeKey(file.path);
+    const existing = indexByPath.get(key);
     if (existing === undefined) {
-      indexByPath.set(file.path, files.length);
+      indexByPath.set(key, files.length);
       files.push(file);
     } else if (overwrite) {
       files[existing] = file;
@@ -315,7 +347,7 @@ export function reviewFiles(input: {
       if (!call.allowed || call.pending || call.awaitingApproval) continue;
       const result = writeResult(call.detail);
       if (!result) continue;
-      const existing = indexByPath.get(result.path);
+      const existing = indexByPath.get(mergeKey(result.path));
       const previous = existing === undefined ? undefined : files[existing];
       upsert({
         path: result.path,
