@@ -278,6 +278,25 @@ try {
     await lightPage.close();
   });
 
+  await check('workspace file link in markdown never navigates the shell', async () => {
+    // 回归：Windows 绝对路径链接曾被剥成空 href，点击不再 preventDefault——
+    // <a href="" target="_blank"> 真实导航到当前页 URL，整个应用 shell 重载。
+    // 放在最后：点击会真实触发应用内打开文件（右侧面板切到 explorer），
+    // 这是预期的端到端行为但会改变面板状态，不能影响前面的用例。
+    // reload 归零前面的导航/面板状态，保证链接锚点稳定可见。
+    await page.reload({ waitUntil: 'networkidle' });
+    const link = page.locator('.markdown-message a.workspace-file-link').first();
+    await link.waitFor({ state: 'attached', timeout: 5_000 });
+    assert.ok((await link.getAttribute('href')) !== '', 'windows-absolute file link href stripped empty');
+    let popups = 0;
+    page.on('popup', () => { popups += 1; });
+    const before = page.url();
+    await link.dispatchEvent('click');
+    await page.locator('.preview-toolbar-path', { hasText: 'BridgeSession.cpp' }).waitFor({ timeout: 5_000 });
+    assert.equal(page.url(), before, 'clicking a workspace file link navigated the shell');
+    assert.equal(popups, 0, 'clicking a workspace file link opened a popup');
+  });
+
   await check('no uncaught page errors', async () => {
     assert.deepEqual(consoleErrors, []);
   });

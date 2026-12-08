@@ -105,7 +105,7 @@ export const previewPlan: PlanCard = {
   },
 };
 
-const mainOutput = '建议保留公共 API，收敛所有权与状态边界：start / stop 增加幂等保护，统一并发状态访问，再补生命周期回归测试。已按三步拆分任务（见右上任务计划面板），先从所有权收敛开始。';
+const mainOutput = '建议保留公共 API，收敛所有权与状态边界：start / stop 增加幂等保护，统一并发状态访问，再补生命周期回归测试。已按三步拆分任务（见右上任务计划面板），先从所有权收敛开始。改动集中在 [实现文件](D:/maestro_agent/src/bridge/BridgeSession.cpp) 内。';
 
 const mainRun: RunView = {
   id: 1001, sessionId: 101, mode: 'code', status: 'completed', error: null,
