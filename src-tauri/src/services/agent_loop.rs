@@ -124,10 +124,10 @@ const TONE_HINT: &str = "# 语气与输出\n\
 /// Task-tracker discipline: the model must publish a plan before multi-step
 /// work and refresh it after every finished step, otherwise the UI panel has
 /// nothing to render.
-const SUBAGENT_HINT: &str = "当任务需要同时分析多个独立文件/目录，或需要并行只读调研时，优先在同一轮调用多个 spawn_subagent（最多 3 个），并选择合适的 subagent_type：explore 用于代码调研，general 用于分析总结。单文件读取或简单顺序任务不要使用。子智能体只读，不能写文件或执行命令；把返回摘要作为证据。";
+const SUBAGENT_HINT: &str = "当任务需要同时分析多个独立文件/目录，或需要并行调研/实施时，优先在同一轮调用多个 spawn_subagent（最多 3 个），并选择合适的 subagent_type：explore 用于代码调研，general 用于分析总结。单文件读取或简单顺序任务不要使用。子智能体能力由其 tools 白名单与当前模式共同决定；把返回摘要作为证据或变更汇报。";
 
 /// Fallback instruction when a user-defined agent has an empty prompt body.
-const DEFAULT_SUBAGENT_PROMPT: &str = "你是只读研究子智能体。只使用提供的只读工具分析，不写文件、不执行命令；完成后用简洁中文给出结论、证据路径和风险。涉及具体路径、符号、数值先查证，查证不了就如实说明，不凭印象编造。";
+const DEFAULT_SUBAGENT_PROMPT: &str = "你是子智能体。只能使用实际提供的工具：若提供写工具，先读后写、最小修改并汇报变更文件与验证结果；若未提供写工具，则保持只读。完成后用简洁中文给出结论、证据路径、变更与风险。涉及具体路径、符号、数值先查证，查证不了就如实说明，不凭印象编造。";
 
 /// Efficiency budget: broad research otherwise reads every file until timeout.
 /// 如实告知双约束——模型无法管理它看不见的限制；一轮可并行多调用是
@@ -139,6 +139,21 @@ fn subagent_budget_hint(steps: Option<u32>, tool_budget: Option<usize>) -> Strin
     format!("效率约束：你最多有 {} 轮对话和 {} 次工具调用。一轮可以并行调用多个工具——先 repo_map 拿仓库全貌，再每轮批量并行读取多个关键文件；不要逐文件顺序读取，不要重复读取同一文件。接近上限时立即输出已有结论；最后一轮工具将被禁用，必须输出纯文本的最终结论、证据路径与风险。",
         steps.map(|v| v.to_string()).unwrap_or_else(|| "不限".into()),
         tool_budget.map(|v| v.to_string()).unwrap_or_else(|| "不限".into()))
+}
+
+fn subagent_write_capable(definition: &crate::domain::AgentDefinition) -> bool {
+    definition
+        .tools
+        .iter()
+        .any(|tool| tool == "write_file" || tool == "apply_patch")
+}
+
+fn subagent_effective_mode(parent_mode: Mode, definition: &crate::domain::AgentDefinition) -> Mode {
+    if subagent_write_capable(definition) {
+        parent_mode
+    } else {
+        Mode::Plan
+    }
 }
 
 /// None = 无硬顶：终止权在模型不在计数器（上下文由压缩续命）；显式设置
@@ -1456,7 +1471,7 @@ fn squad_dispatch_prompt(squad: &ResolvedSquad) -> String {
         .map(|member| member.agent.as_str())
         .collect();
     format!(
-        "\n【军团编排】你是本军团的指挥：可用 spawn_subagent 向成员派发只读研究任务。必选成员（收尾前必须实际派发）：{}。可选成员：{}。成员只读并返回摘要作为证据；不要试图派发成员之外的类型。",
+        "\n【军团编排】你是本军团的指挥：可用 spawn_subagent 向成员派发任务。必选成员（收尾前必须实际派发）：{}。可选成员：{}。成员能力由各自 tools 白名单决定并返回摘要；不要试图派发成员之外的类型。",
         if required.is_empty() { "无".into() } else { required.join("、") },
         if optional.is_empty() { "无".into() } else { optional.join("、") },
     )
@@ -1493,6 +1508,7 @@ async fn run_squad_parallel(
     prompt: &str,
     description: &str,
     parent_cancel: watch::Receiver<bool>,
+    parent_mode: Mode,
 ) -> AppResult<String> {
     if squad.members.is_empty() {
         return Err("军团没有成员子智能体".into());
@@ -1544,6 +1560,7 @@ async fn run_squad_parallel(
                 arguments,
                 parent_cancel.clone(),
                 false,
+                parent_mode,
                 grants.clone(),
             ))
         })
@@ -1607,6 +1624,7 @@ pub(crate) async fn run_subagent(
     mut parent_cancel: watch::Receiver<bool>,
     // 成员/孙级递归传 false：军团成员只引用 agent 定义，禁止军团套军团。
     resolve_squad: bool,
+    parent_mode: Mode,
     // 军团级/成员级图谱补充授权（并入本调用 grants）。
     extra_grants: Vec<SubagentGrant>,
 ) -> AppResult<String> {
@@ -1666,6 +1684,7 @@ pub(crate) async fn run_subagent(
                 &prompt,
                 &description,
                 parent_cancel,
+                parent_mode,
             )
             .await;
         }
@@ -1723,7 +1742,7 @@ pub(crate) async fn run_subagent(
         grants.extend(squad.squad_grants.clone());
         grants.extend(squad.coordinator_grants.clone());
     }
-    // 空白名单 = 全放行（既有语义）；装配只在非空白名单上扩权，不得误收窄。
+    // 空白名单保持旧的开放候选面，但下方 effect 过滤仍把它限定为只读研究工具；装配只在非空白名单上扩权，不得误收窄。
     let base_open = definition.tools.is_empty();
     let mut allowed = definition.tools.clone();
     for grant in &grants {
@@ -1749,11 +1768,12 @@ pub(crate) async fn run_subagent(
             entry == name || (entry.ends_with("__") && name.starts_with(entry.as_str()))
         })
     };
-    // 只读研究契约：子智能体清单再按 effect 过滤——run_command 开特例：
-    // 它的效应是 ProcessExecution，但执行侧 gate_call 已把可执行面收窄到
-    // 白名单只读命令（无 shell 直执行），研究与 git 感知离不开它。
+    let effective_mode = subagent_effective_mode(parent_mode, &definition);
+    // 工具面按父模式解析，但能力仍受定义白名单约束：空 tools 保持旧的只读
+    // 研究面；写工具只有显式声明才进入清单。网络/记忆/非只读 MCP 不属于
+    // 第一版子智能体写权限范围。
     let mut tools: Vec<_> = Vec::new();
-    for spec in kernel.agent_tools(Mode::Plan, run_root.as_deref()).await {
+    for spec in kernel.agent_tools(effective_mode, run_root.as_deref()).await {
         if spec.name == "spawn_subagent" || (!base_open && !tool_allowed(&spec.name)) {
             continue;
         }
@@ -1761,7 +1781,8 @@ pub(crate) async fn run_subagent(
             kernel.tool_effect(&spec.name).await,
             Ok(crate::domain::ToolEffect::ReadOnly)
         );
-        if !read_only && spec.name != "run_command" {
+        let scoped_write = !base_open && matches!(spec.name.as_str(), "write_file" | "apply_patch");
+        if !read_only && spec.name != "run_command" && !scoped_write {
             continue;
         }
         tools.push(spec);
@@ -1788,7 +1809,7 @@ pub(crate) async fn run_subagent(
         tools.push(ToolSpec {
             name: "spawn_subagent".into(),
             description: format!(
-                "向军团成员派发只读研究任务并回收摘要（不写文件、不执行命令）。description 是短标题，prompt 是具体任务。必选成员：{}；可选：{}。",
+                "向军团成员派发任务并回收摘要（成员能力由其 tools 白名单决定）。description 是短标题，prompt 是具体任务。必选成员：{}；可选：{}。",
                 if required.is_empty() { "无".into() } else { required.join("、") },
                 if optional.is_empty() { "无".into() } else { optional.join("、") },
             ),
@@ -2292,6 +2313,7 @@ pub(crate) async fn run_subagent(
                                 arguments,
                                 cancel,
                                 false,
+                                parent_mode,
                                 grants,
                             )
                             .await;
@@ -2321,8 +2343,8 @@ pub(crate) async fn run_subagent(
                 }
             }
             if !runnable.is_empty() {
-                // Plan mode pins the gate to read-only regardless of the parent run's mode.
-                let executed = kernel.execute_subagent_tool_calls(run_id, &subagent_id, &runnable, Some(Mode::Plan)).await;
+                // 写能力成员继承父模式；只读成员仍钉在 Plan 门控。
+                let executed = kernel.execute_subagent_tool_calls(run_id, &subagent_id, &runnable, Some(effective_mode)).await;
                 for ((index, result), (call_name, call_args)) in runnable_indices.into_iter().zip(executed).zip(&runnable) {
                     // 装配必选核销：仅成功调用算数（与会话历史判定同口径）。
                     if result.is_ok() {
@@ -2959,6 +2981,7 @@ pub(crate) async fn run(
                         arguments,
                         cancel,
                         true,
+                        run.mode,
                         Vec::new(),
                     )
                     .await;
@@ -3667,6 +3690,28 @@ mod tests {
             child_session_id(Some("maestro-7"), "sa-7-2")
         );
         assert_eq!(child_session_id(None, "sa-7-1"), "maestro-sub-sa-7-1");
+    }
+
+    #[test]
+    fn subagent_effective_mode_requires_an_explicit_write_tool() {
+        let definition = |tools: &[&str]| crate::domain::AgentDefinition {
+            name: "x".into(),
+            description: String::new(),
+            mode: "subagent".into(),
+            hidden: false,
+            prompt: String::new(),
+            model: None,
+            tools: tools.iter().map(|tool| tool.to_string()).collect(),
+            category: None,
+            steps: None,
+            tool_budget: None,
+            color: None,
+            source: crate::domain::AgentSource::Builtin,
+        };
+        assert_eq!(subagent_effective_mode(Mode::Code, &definition(&[])), Mode::Plan);
+        assert_eq!(subagent_effective_mode(Mode::Code, &definition(&["run_command"])), Mode::Plan);
+        assert_eq!(subagent_effective_mode(Mode::Code, &definition(&["write_file"])), Mode::Code);
+        assert_eq!(subagent_effective_mode(Mode::Confirm, &definition(&["apply_patch"])), Mode::Confirm);
     }
 
     #[test]

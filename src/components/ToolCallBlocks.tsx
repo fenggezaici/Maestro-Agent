@@ -132,6 +132,7 @@ export const ToolCallRow = memo(function ToolCallRow({ call, onSelectFile, onOpe
       {pending ? <Loader2 size={12} className="tool-call-spinner" /> : <Icon size={12} className={call.allowed ? 'tool-call-ok-icon' : 'tool-call-fail-icon'} />}
       <span className="tool-call-verb">{verb}</span>
       <span className="tool-call-target-link"><Target text={target || short} clickable={Boolean(target) && call.tool !== 'run_command'} onOpen={openFile} /></span>
+      {subagent && call.tool !== 'spawn_subagent' && <span className="tool-call-subagent">子智能体 · {subagent.agent}</span>}
       {delta && <span className="tool-call-delta"><em className="add">+{delta.added}</em><em className="del">−{delta.removed}</em></span>}
       <button type="button" className="tool-call-expand tool-call-chevron" aria-label={expanded ? '收起工具明细' : '展开工具明细'}
         onClick={(event) => { event.stopPropagation(); setExpanded((value) => !value); }}>

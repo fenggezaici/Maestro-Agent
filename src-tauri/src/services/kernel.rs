@@ -26,11 +26,10 @@ use crate::{
         CommandScope, ConnectorKind, ConnectorStatus, ConnectorView, ContextCompaction, EventData,
         GraphDecision, HistoryEntry, KernelEvent, Mode, PlanCard, PlanDecision, PlanDraft,
         PlanHandoff, PlanHandoffKind, ProjectView, Question, QuestionAnswer, ReasoningSegment,
-        RunMessage, RunMetrics, RunPart,
-        RunStatus, RunView, SessionDetail, SessionView, Snapshot, SubagentStatus,
-        SubagentTokenKind, SubagentView, ToolCallView, ToolPhase, ToolSpec, TraceStatus, TraceStep,
-        TrelloBoardSnapshot, WorkspaceTrustStatus, DEFAULT_POLL_SECONDS, MAX_CONNECTORS,
-        MAX_RULE_PATTERN_CHARS, MAX_SELECTED_BOARDS,
+        RunMessage, RunMetrics, RunPart, RunStatus, RunView, SessionDetail, SessionView, Snapshot,
+        SubagentStatus, SubagentTokenKind, SubagentView, ToolCallView, ToolPhase, ToolSpec,
+        TraceStatus, TraceStep, TrelloBoardSnapshot, WorkspaceTrustStatus, DEFAULT_POLL_SECONDS,
+        MAX_CONNECTORS, MAX_RULE_PATTERN_CHARS, MAX_SELECTED_BOARDS,
     },
     services::{
         agent_loop,
@@ -78,16 +77,10 @@ struct Control {
     pending: Option<PendingApproval>,
     /// 本批剩余挂起调用的批量决定（allow_batch/deny_batch 写入）。在
     /// `execute_tool_calls_scoped` 入口清空——决定不外泄到下一批。
-    bulk_decision: Option<BulkDecision>,
+    approval_lock: Arc<tokio::sync::Mutex<()>>,
     /// `ask_user` suspension; separate from approvals so neither overwrites
     /// the other. Dropping the responder counts as cancellation.
     pending_question: Option<PendingQuestion>,
-}
-
-#[derive(Clone)]
-struct BulkDecision {
-    approved: bool,
-    feedback: Option<String>,
 }
 
 struct PendingApproval {
@@ -585,7 +578,10 @@ impl Kernel {
                         return Err("修订交接要求当前处于 Plan 模式".into());
                     }
                 }
-                Some(crate::domain::plan_handoff_context(handoff.kind, &plan.draft))
+                Some(crate::domain::plan_handoff_context(
+                    handoff.kind,
+                    &plan.draft,
+                ))
             }
             None => None,
         };
@@ -696,11 +692,7 @@ impl Kernel {
                     .map(|root| root.to_string_lossy().to_string())
                     .unwrap_or_default(),
             };
-            let first_in_session = self
-                .hook_session_fired
-                .lock()
-                .unwrap()
-                .insert(session_id);
+            let first_in_session = self.hook_session_fired.lock().unwrap().insert(session_id);
             let mut contexts: Vec<String> = Vec::new();
             if first_in_session {
                 let input = crate::services::hooks::HookInput {
@@ -717,7 +709,12 @@ impl Kernel {
                 let verdict = self
                     .evaluate_hook(crate::services::hooks::HookEvent::SessionStart, &input, &[])
                     .await;
-                hook_audit.extend(verdict.audit_lines.iter().map(|line| format!("SessionStart: {line}")));
+                hook_audit.extend(
+                    verdict
+                        .audit_lines
+                        .iter()
+                        .map(|line| format!("SessionStart: {line}")),
+                );
                 contexts.extend(verdict.contexts);
             }
             let input = crate::services::hooks::HookInput {
@@ -732,9 +729,18 @@ impl Kernel {
                 mode: mode.as_str().to_string(),
             };
             let verdict = self
-                .evaluate_hook(crate::services::hooks::HookEvent::UserPromptSubmit, &input, &[])
+                .evaluate_hook(
+                    crate::services::hooks::HookEvent::UserPromptSubmit,
+                    &input,
+                    &[],
+                )
                 .await;
-            hook_audit.extend(verdict.audit_lines.iter().map(|line| format!("UserPromptSubmit: {line}")));
+            hook_audit.extend(
+                verdict
+                    .audit_lines
+                    .iter()
+                    .map(|line| format!("UserPromptSubmit: {line}")),
+            );
             if let Some(reason) = verdict.block_reason {
                 return Err(format!("【hook 拦截】{reason}"));
             }
@@ -760,7 +766,9 @@ impl Kernel {
         self.write_net.lock().unwrap().remove(&id);
         // 视觉门控按 run 键控生效：read_file 读图据此决定注入图像还是降级
         // 元数据；并行 run 各自独立（键在 finish 时随 run 清理）。
-        self.router.set_vision_capable(id, config.vision_capable).await;
+        self.router
+            .set_vision_capable(id, config.vision_capable)
+            .await;
         let (branch_id, parent_run_id) = self.database.run_branch_info(id).await?;
         let run = RunView {
             id,
@@ -791,7 +799,7 @@ impl Kernel {
                     finishing: false,
                     workspace_root: run_root,
                     pending: None,
-                    bulk_decision: None,
+                    approval_lock: Arc::new(tokio::sync::Mutex::new(())),
                     pending_question: None,
                 },
             );
@@ -1591,8 +1599,8 @@ impl Kernel {
     }
 
     /// The tool's resolved effect (MCP tools consult the server readOnlyHint).
-    /// Subagent tool lists filter to `ReadOnly` so children never see
-    /// approvable side-effect tools like Plan-mode `run_command`.
+    /// Subagent tool lists use this effect to keep the first writable surface
+    /// scoped to explicit file-write/command capabilities.
     pub(crate) async fn tool_effect(&self, tool: &str) -> AppResult<ToolEffect> {
         self.router.classify(tool).await
     }
@@ -1655,28 +1663,13 @@ impl Kernel {
                 .get_mut(&run_id)
                 .ok_or("没有等待批准的工具调用")?;
             let pending = control.pending.take().ok_or("没有等待批准的工具调用")?;
-            // 批/会话级决定在当前挂起调用之外记账：批决定写入 control，
-            // 会话放行写入 Kernel 级内存集，二者都不需要额外等待。
-            match decision {
-                ApprovalDecision::AllowBatch => {
-                    control.bulk_decision = Some(BulkDecision {
-                        approved: true,
-                        feedback: feedback.clone(),
-                    });
-                }
-                ApprovalDecision::DenyBatch => {
-                    control.bulk_decision = Some(BulkDecision {
-                        approved: false,
-                        feedback: feedback.clone(),
-                    });
-                }
-                ApprovalDecision::AllowSession => {
-                    self.full_access_sessions
-                        .lock()
-                        .unwrap()
-                        .insert(pending.session_id);
-                }
-                _ => {}
+            // 会话放行写入 Kernel 级内存集；批量决定由执行批次局部持有，
+            // 避免在并行子智能体之间串线。
+            if decision == ApprovalDecision::AllowSession {
+                self.full_access_sessions
+                    .lock()
+                    .unwrap()
+                    .insert(pending.session_id);
             }
             let mut new_rules = Vec::new();
             if decision == ApprovalDecision::AllowAlways {
@@ -1942,7 +1935,12 @@ impl Kernel {
         if let Some(root) = run_root {
             if matches!(
                 tool,
-                "read_file" | "write_file" | "apply_patch" | "list_dir" | "glob_files" | "grep_files"
+                "read_file"
+                    | "write_file"
+                    | "apply_patch"
+                    | "list_dir"
+                    | "glob_files"
+                    | "grep_files"
             ) {
                 if let Some((_, resource)) = pairs.first() {
                     let path = std::path::Path::new(resource);
@@ -1951,7 +1949,10 @@ impl Kernel {
                             .parent()
                             .map(|parent| parent.to_path_buf())
                             .unwrap_or_else(|| path.to_path_buf());
-                        pairs.push(("external_directory".into(), dir.to_string_lossy().to_string()));
+                        pairs.push((
+                            "external_directory".into(),
+                            dir.to_string_lossy().to_string(),
+                        ));
                     }
                 }
             }
@@ -1993,11 +1994,7 @@ impl Kernel {
             .evaluate(event, input, trusted.is_some(), extra_envs)
             .await;
         if !verdict.audit_lines.is_empty() {
-            let detail = format!(
-                "{}: {}",
-                event.as_str(),
-                verdict.audit_lines.join(" | ")
-            );
+            let detail = format!("{}: {}", event.as_str(), verdict.audit_lines.join(" | "));
             let _ = self
                 .database
                 .record_anomaly(input.run_id.unwrap_or(0), "hook".into(), detail)
@@ -2073,7 +2070,11 @@ impl Kernel {
                 envs.push(("MAESTRO_FILE".to_string(), file));
             }
             let verdict = self
-                .evaluate_hook(crate::services::hooks::HookEvent::PostToolUse, &input, &envs)
+                .evaluate_hook(
+                    crate::services::hooks::HookEvent::PostToolUse,
+                    &input,
+                    &envs,
+                )
                 .await;
             for note in verdict.notes.iter().chain(verdict.contexts.iter()) {
                 text.push_str("\n\n[hook]\n");
@@ -2082,7 +2083,6 @@ impl Kernel {
         }
         results
     }
-
 
     /// CLI 入口在进入运行前调用：此后所有审批悬挂点走无头闭环。
     pub fn set_headless(&self) {
@@ -2251,13 +2251,9 @@ impl Kernel {
         }
         let (run, run_root, run_cancel) = {
             let _command = self.commands.lock().await;
-            let mut state = self.state.lock().await;
+            let state = self.state.lock().await;
             match Self::active_run_locked(&state, run_id) {
                 Ok(run) => {
-                    // 批边界：上一批的批量决定不外泄。
-                    if let Some(control) = state.controls.get_mut(&run_id) {
-                        control.bulk_decision = None;
-                    }
                     (
                         run,
                         state
@@ -2282,6 +2278,7 @@ impl Kernel {
         // PreToolUse hook 注入的上下文按调用索引暂存，执行成功后追加进结果。
         let mut hook_contexts: Vec<Vec<String>> = vec![Vec::new(); calls.len()];
         let mut any_suspended = false;
+        let mut batch_decision: Option<(bool, Option<String>)> = None;
         // 会话全部放行只在非 Plan 模式生效，且不能越过模式的绝对禁止
         // （它豁免的是 RequireApproval，Plan 的 Deny 在此之前就已分流）。
         let full_access = mode != Mode::Plan
@@ -2306,6 +2303,25 @@ impl Kernel {
             let target = ToolRouter::call_target(tool, arguments_json);
             self.emit_tool_scoped(run_id, subagent_id, tool, ToolPhase::Started, &target)
                 .await;
+            let is_child_background = subagent_id.is_some()
+                && tool == "run_command"
+                && serde_json::from_str::<serde_json::Value>(arguments_json)
+                    .ok()
+                    .and_then(|value| value.get("background").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+            if is_child_background {
+                audit_kinds.push(AuditKind::Autonomous);
+                gates.push(Gate::Denied(
+                    self.block_tool_scoped(
+                        run_id,
+                        subagent_id,
+                        tool,
+                        "子智能体第一版不支持后台命令（background:true）；请改用前台命令".into(),
+                    )
+                    .await,
+                ));
+                continue;
+            }
             let candidate = Self::approval_candidate(tool, arguments_json);
             let command = Self::command_arg(arguments_json);
             audit_kinds.push(
@@ -2358,7 +2374,10 @@ impl Kernel {
                     let force_ask = permission == Some(crate::domain::PermissionEffect::Ask);
                     let ruled_gate = match (permission, raw_gate) {
                         (Some(crate::domain::PermissionEffect::Deny), _) => ToolGate::Deny,
-                        (Some(crate::domain::PermissionEffect::Allow), ToolGate::RequireApproval) => {
+                        (
+                            Some(crate::domain::PermissionEffect::Allow),
+                            ToolGate::RequireApproval,
+                        ) => {
                             audit_kinds[index] = AuditKind::FileRule;
                             ToolGate::Allow
                         }
@@ -2367,12 +2386,7 @@ impl Kernel {
                         }
                         _ => raw_gate,
                     };
-                    // 子智能体保持只读硬门槛：可审批在其作用域内一律降级为
-                    // 拒绝——它的契约是"不执行命令"，审批卡只能由主对话发起。
-                    let tool_gate = match ruled_gate {
-                        ToolGate::RequireApproval if subagent_id.is_some() => ToolGate::Deny,
-                        result => result,
-                    };
+                    let tool_gate = ruled_gate;
                     match tool_gate {
                         ToolGate::Deny => Gate::Denied(
                             self.block_tool_scoped(
@@ -2516,13 +2530,14 @@ impl Kernel {
         {
             let outcomes =
                 futures_util::future::join_all(calls.iter().map(|(tool, arguments_json)| {
-                    self.router.execute(
+                    self.router.execute_scoped(
                         run_id,
                         run.session_id,
                         tool,
                         arguments_json,
                         run_root.as_deref(),
                         run_cancel.as_ref().map(|cancel| cancel.subscribe()),
+                        subagent_id.unwrap_or(""),
                     )
                 }))
                 .await;
@@ -2583,17 +2598,11 @@ impl Kernel {
                 Gate::Suspended(effect, candidate) => {
                     // 本批已有批量决定：不再弹卡，直接套用（clone 而非 take —
                     // 同一决定对批内所有后续挂起生效，批入口负责清空）。
-                    let bulk = {
-                        let state = self.state.lock().await;
-                        state
-                            .controls
-                            .get(&run_id)
-                            .and_then(|control| control.bulk_decision.clone())
-                    };
+                    let bulk = batch_decision.clone();
                     if let Some(bulk) = bulk {
-                        if !bulk.approved {
+                        if !bulk.0 {
                             let reason = bulk
-                                .feedback
+                                .1
                                 .as_deref()
                                 .map(str::trim)
                                 .filter(|value| !value.is_empty())
@@ -2651,6 +2660,15 @@ impl Kernel {
                         results.push(result);
                         continue;
                     }
+                    let approval_lock = {
+                        let state = self.state.lock().await;
+                        state.controls.get(&run_id).map(|control| control.approval_lock.clone())
+                    };
+                    let Some(approval_lock) = approval_lock else {
+                        results.push(Err("Run was cancelled or application is shutting down".into()));
+                        continue;
+                    };
+                    let _approval_guard = approval_lock.lock().await;
                     // Snapshot the write target right before the card is
                     // shown, so an edit made while the user decides is
                     // detected instead of overwritten.
@@ -2686,9 +2704,14 @@ impl Kernel {
                         );
                         continue;
                     }
-                    let (approved, feedback) = self
+                    let (approved, feedback, decision) = self
                         .wait_for_approval(run_id, run.session_id, candidate.clone())
                         .await;
+                    match decision {
+                        Some(ApprovalDecision::AllowBatch) => batch_decision = Some((true, None)),
+                        Some(ApprovalDecision::DenyBatch) => batch_decision = Some((false, feedback.clone())),
+                        _ => {}
+                    }
                     if !approved {
                         let reason = feedback
                             .as_deref()
@@ -3046,7 +3069,7 @@ impl Kernel {
         run_id: i64,
         session_id: i64,
         candidate: ApprovalCandidate,
-    ) -> (bool, Option<String>) {
+    ) -> (bool, Option<String>, Option<ApprovalDecision>) {
         let (tx, rx) = oneshot::channel();
         let waiting = {
             let mut state = self.state.lock().await;
@@ -3066,17 +3089,17 @@ impl Kernel {
             }
         };
         if !waiting {
-            return (false, None);
+            return (false, None, None);
         }
         match rx.await {
             Ok(ApprovalResponse { decision, feedback }) => {
                 if decision.is_allow() {
-                    (true, None)
+                    (true, None, Some(decision))
                 } else {
-                    (false, feedback)
+                    (false, feedback, Some(decision))
                 }
             }
-            Err(_) => (false, None),
+            Err(_) => (false, None, None),
         }
     }
 
@@ -3187,13 +3210,14 @@ impl Kernel {
         };
         let outcome = self
             .router
-            .execute(
+            .execute_scoped(
                 run_id,
                 session_id,
                 tool,
                 arguments_json,
                 run_root.as_deref(),
                 cancel,
+                subagent_id.unwrap_or(""),
             )
             .await;
         self.finish_tool_outcome(
@@ -3485,7 +3509,10 @@ impl Kernel {
         crate::services::change_narrative::schedule(self, job);
     }
 
-    async fn visible_change_run_ids(&self, session_id: i64) -> AppResult<std::collections::HashSet<i64>> {
+    async fn visible_change_run_ids(
+        &self,
+        session_id: i64,
+    ) -> AppResult<std::collections::HashSet<i64>> {
         Ok(self
             .database
             .session_detail(session_id)
@@ -3833,8 +3860,13 @@ impl Kernel {
         run_id: i64,
         arguments_json: &str,
     ) -> AppResult<String> {
-        self.emit_tool(run_id, "request_branch_fork", ToolPhase::Started, "登记分叉请求")
-            .await;
+        self.emit_tool(
+            run_id,
+            "request_branch_fork",
+            ToolPhase::Started,
+            "登记分叉请求",
+        )
+        .await;
         let result: AppResult<String> = async {
             let arguments: serde_json::Value = serde_json::from_str(arguments_json)
                 .map_err(|error| format!("request_branch_fork 参数格式无效：{error}"))?;
@@ -4492,19 +4524,25 @@ impl Kernel {
         self.emit_locked(&mut state, EventData::SessionsChanged);
         match fork_outcome {
             Some((reason, Ok(branch))) => {
-                self.emit_locked(&mut state, EventData::BranchForked {
-                    session_id: run.session_id,
-                    branch_id: branch.id,
-                    branch_name: branch.name,
-                    fork_run_id: branch.fork_run_id.unwrap_or(run.id),
-                    reason,
-                });
+                self.emit_locked(
+                    &mut state,
+                    EventData::BranchForked {
+                        session_id: run.session_id,
+                        branch_id: branch.id,
+                        branch_name: branch.name,
+                        fork_run_id: branch.fork_run_id.unwrap_or(run.id),
+                        reason,
+                    },
+                );
                 self.emit_locked(&mut state, EventData::SessionsChanged);
             }
             Some((_, Err(error))) => {
-                self.emit_locked(&mut state, EventData::BackendError {
-                    message: format!("自主分叉执行失败（对话仍保留在原分支）：{error}"),
-                });
+                self.emit_locked(
+                    &mut state,
+                    EventData::BackendError {
+                        message: format!("自主分叉执行失败（对话仍保留在原分支）：{error}"),
+                    },
+                );
             }
             None => {}
         }
@@ -5664,7 +5702,10 @@ mod tests {
         // 错误 id 的授权照常拒绝；陈旧取消幂等成功且不误伤。
         assert!(kernel.cancel(id + 1000).await.is_ok());
         assert!(kernel.authorize_tool(id, "apply_patch").await.is_err());
-        assert!(kernel.authorize_tool(id + 1000, "read_session").await.is_err());
+        assert!(kernel
+            .authorize_tool(id + 1000, "read_session")
+            .await
+            .is_err());
         kernel.cancel(id).await.unwrap();
         kernel.finish(id, RunStatus::Cancelled, None).await;
         assert_eq!(
@@ -5729,7 +5770,8 @@ mod tests {
         kernel.shutdown().await.unwrap();
     }
 
-    const NARRATIVE_PROBE_TEXT: &str = "**总览** 写入测试文件\n\n**逐文件**\n- `a.txt`：新增测试内容\n\n**影响面** 无外部影响";
+    const NARRATIVE_PROBE_TEXT: &str =
+        "**总览** 写入测试文件\n\n**逐文件**\n- `a.txt`：新增测试内容\n\n**影响面** 无外部影响";
     const MEMORY_PROBE_JSON: &str = r#"[{"op":"upsert","name":"pnpm-only","type":"project","description":"项目使用 pnpm","body":"前端包管理使用 pnpm。"}]"#;
 
     /// 一次性后台 LLM 调用的取消语义探针：真实传输层会把已关闭的 watch
@@ -5769,15 +5811,14 @@ mod tests {
             let narrative = messages.iter().any(|message| {
                 message.role == "system" && message.content.contains("代码变更说明撰写者")
             });
-            let extraction = messages.iter().any(|message| {
-                message.role == "system" && message.content.contains("记忆提取器")
-            });
+            let extraction = messages
+                .iter()
+                .any(|message| message.role == "system" && message.content.contains("记忆提取器"));
             let write_first = self.write_first;
             let round = if narrative || extraction {
                 0
             } else {
-                self.turn
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             };
             Box::pin(async move {
                 use crate::adapters::llm::StreamEvent;
@@ -5862,9 +5903,17 @@ mod tests {
     async fn assert_change_narrative_done(memory_enabled: bool) {
         let (kernel, run_id, _workspace) = run_change_narrative_probe(memory_enabled).await;
         let row = wait_for_narrative_terminal(&kernel, run_id).await;
-        assert_eq!(row.status, "done", "unexpected narrative text: {}", row.text);
+        assert_eq!(
+            row.status, "done",
+            "unexpected narrative text: {}",
+            row.text
+        );
         for section in ["总览", "逐文件", "影响面"] {
-            assert!(row.text.contains(section), "missing {section}: {}", row.text);
+            assert!(
+                row.text.contains(section),
+                "missing {section}: {}",
+                row.text
+            );
         }
         kernel.shutdown().await.unwrap();
     }
@@ -5896,16 +5945,19 @@ mod tests {
         let mut config = test_config();
         config.memory_enabled = true;
         kernel
-            .start_model(session.id, "请记住这个项目使用 pnpm".into(), Vec::new(), config)
+            .start_model(
+                session.id,
+                "请记住这个项目使用 pnpm".into(),
+                Vec::new(),
+                config,
+            )
             .await
             .unwrap();
         wait_for_idle(&kernel).await;
 
-        let memory_file = crate::adapters::memory::project_memory_dir(
-            &kernel.maestro_dir(),
-            workspace.path(),
-        )
-        .join("pnpm-only.md");
+        let memory_file =
+            crate::adapters::memory::project_memory_dir(&kernel.maestro_dir(), workspace.path())
+                .join("pnpm-only.md");
         tokio::time::timeout(Duration::from_secs(2), async {
             while !memory_file.is_file() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -6043,7 +6095,7 @@ mod tests {
                 done,
                 finishing: false,
                 pending: None,
-                bulk_decision: None,
+                approval_lock: Arc::new(tokio::sync::Mutex::new(())),
                 pending_question: None,
                 workspace_root: kernel.router.workspace_root().await,
             },
@@ -6166,7 +6218,10 @@ mod tests {
         *kernel.llm_resolver.lock().unwrap() = Arc::new(|_| Arc::new(StubProvider));
         let session = kernel.create_session(None).await.unwrap();
         let source = seed_run_in_session(&kernel, session.id, Mode::Plan).await;
-        let card = kernel.publish_plan(source, draft("持久化交接")).await.unwrap();
+        let card = kernel
+            .publish_plan(source, draft("持久化交接"))
+            .await
+            .unwrap();
         kernel.finish(source, RunStatus::Completed, None).await;
         kernel
             .decide_plan(session.id, card.id, PlanDecision::Revise)
@@ -6179,7 +6234,10 @@ mod tests {
                 Some(session.id),
                 vec![ChatMessage::text("user", visible)],
                 test_config(),
-                Some(PlanHandoff { kind: PlanHandoffKind::Revise, plan_id: card.id }),
+                Some(PlanHandoff {
+                    kind: PlanHandoffKind::Revise,
+                    plan_id: card.id,
+                }),
             )
             .await
             .unwrap();
@@ -6200,12 +6258,15 @@ mod tests {
             .iter()
             .filter(|message| message.run_id == run_id)
             .collect::<Vec<_>>();
-        assert!(stored.iter().any(|message| {
-            message.seq == 0
-                && message.role == "system"
-                && message.content.contains("【系统生成的计划交接上下文】")
-                && message.content.contains("# 持久化交接")
-        }), "hidden handoff missing: {stored:?}");
+        assert!(
+            stored.iter().any(|message| {
+                message.seq == 0
+                    && message.role == "system"
+                    && message.content.contains("【系统生成的计划交接上下文】")
+                    && message.content.contains("# 持久化交接")
+            }),
+            "hidden handoff missing: {stored:?}"
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -6215,8 +6276,13 @@ mod tests {
         let session = kernel.create_session(None).await.unwrap();
 
         let revise_source = seed_run_in_session(&kernel, session.id, Mode::Plan).await;
-        let revise_card = kernel.publish_plan(revise_source, draft("mode revise")).await.unwrap();
-        kernel.finish(revise_source, RunStatus::Completed, None).await;
+        let revise_card = kernel
+            .publish_plan(revise_source, draft("mode revise"))
+            .await
+            .unwrap();
+        kernel
+            .finish(revise_source, RunStatus::Completed, None)
+            .await;
         kernel
             .decide_plan(session.id, revise_card.id, PlanDecision::Revise)
             .await
@@ -6227,15 +6293,23 @@ mod tests {
                 Some(session.id),
                 vec![ChatMessage::text("user", "修改计划：mode")],
                 test_config(),
-                Some(PlanHandoff { kind: PlanHandoffKind::Revise, plan_id: revise_card.id }),
+                Some(PlanHandoff {
+                    kind: PlanHandoffKind::Revise,
+                    plan_id: revise_card.id,
+                }),
             )
             .await
             .unwrap_err();
         assert!(error.contains("Plan 模式"), "{error}");
 
         let implement_source = seed_run_in_session(&kernel, session.id, Mode::Plan).await;
-        let implement_card = kernel.publish_plan(implement_source, draft("mode implement")).await.unwrap();
-        kernel.finish(implement_source, RunStatus::Completed, None).await;
+        let implement_card = kernel
+            .publish_plan(implement_source, draft("mode implement"))
+            .await
+            .unwrap();
+        kernel
+            .finish(implement_source, RunStatus::Completed, None)
+            .await;
         kernel
             .decide_plan(session.id, implement_card.id, PlanDecision::Approve)
             .await
@@ -6246,7 +6320,10 @@ mod tests {
                 Some(session.id),
                 vec![ChatMessage::text("user", "实施计划：mode")],
                 test_config(),
-                Some(PlanHandoff { kind: PlanHandoffKind::Implement, plan_id: implement_card.id }),
+                Some(PlanHandoff {
+                    kind: PlanHandoffKind::Implement,
+                    plan_id: implement_card.id,
+                }),
             )
             .await
             .unwrap_err();
@@ -6267,7 +6344,10 @@ mod tests {
                 Some(card.session_id),
                 messages.clone(),
                 test_config(),
-                Some(PlanHandoff { kind: PlanHandoffKind::Implement, plan_id: card.id }),
+                Some(PlanHandoff {
+                    kind: PlanHandoffKind::Implement,
+                    plan_id: card.id,
+                }),
             )
             .await
             .unwrap_err();
@@ -6277,7 +6357,10 @@ mod tests {
                 Some(card.session_id),
                 messages,
                 test_config(),
-                Some(PlanHandoff { kind: PlanHandoffKind::Revise, plan_id: card.id }),
+                Some(PlanHandoff {
+                    kind: PlanHandoffKind::Revise,
+                    plan_id: card.id,
+                }),
             )
             .await
             .unwrap_err();
@@ -6504,6 +6587,26 @@ mod tests {
             .is_err());
         kernel.finish(id, RunStatus::Completed, None).await;
         kernel.shutdown().await.unwrap();
+    }
+
+    async fn wait_for_pending_approval(kernel: &Arc<Kernel>, run_id: i64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting = {
+                    let state = kernel.state.lock().await;
+                    state
+                        .controls
+                        .get(&run_id)
+                        .is_some_and(|control| control.pending.is_some())
+                };
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     async fn wait_for_phase(events: &Arc<StdMutex<Vec<KernelEvent>>>, phase: ToolPhase) {
@@ -7666,7 +7769,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagent_scoped_calls_downgrade_plan_approval_to_deny() {
+    async fn subagent_scoped_calls_keep_plan_readonly_gate() {
         let (kernel, _events) = test_kernel().await;
         let workspace = tempfile::tempdir().unwrap();
         kernel
@@ -7699,6 +7802,175 @@ mod tests {
             results[0]
         );
         kernel.finish(plan_run, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagent_write_executes_in_code_mode_and_background_is_rejected() {
+        let (kernel, _events) = test_kernel().await;
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (run, _rx) = seed_run_mode(&kernel, Mode::Code).await;
+        let write = [("write_file".to_string(), r#"{"path":"new.txt","content":"child"}"#.to_string())];
+        let results = kernel
+            .execute_subagent_tool_calls(run, "sub-write", &write, Some(Mode::Code))
+            .await;
+        assert!(results[0].as_ref().is_ok(), "{:?}", results[0]);
+        assert_eq!(std::fs::read_to_string(workspace.path().join("new.txt")).unwrap(), "child");
+        let background = [("run_command".to_string(), r#"{"command":"whoami","background":true}"#.to_string())];
+        let results = kernel
+            .execute_subagent_tool_calls(run, "sub-bg", &background, Some(Mode::Code))
+            .await;
+        assert!(results[0].as_ref().unwrap_err().contains("不支持后台命令"), "{:?}", results[0]);
+        kernel.finish(run, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_subagent_approvals_are_serialized_instead_of_overwritten() {
+        let (kernel, _events) = test_kernel().await;
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (run, _rx) = seed_run_mode(&kernel, Mode::Confirm).await;
+        let worker_a = kernel.clone();
+        let task_a = tokio::spawn(async move {
+            let calls = [("write_file".to_string(), r#"{"path":"approval-a.txt","content":"A"}"#.to_string())];
+            worker_a
+                .execute_subagent_tool_calls(run, "sub-approval-a", &calls, Some(Mode::Confirm))
+                .await
+        });
+        let worker_b = kernel.clone();
+        let task_b = tokio::spawn(async move {
+            let calls = [("write_file".to_string(), r#"{"path":"approval-b.txt","content":"B"}"#.to_string())];
+            worker_b
+                .execute_subagent_tool_calls(run, "sub-approval-b", &calls, Some(Mode::Confirm))
+                .await
+        });
+        wait_for_pending_approval(&kernel, run).await;
+        kernel
+            .resolve_approval(run, ApprovalDecision::AllowOnce, CommandScope::Exact, None)
+            .await
+            .unwrap();
+        wait_for_pending_approval(&kernel, run).await;
+        kernel
+            .resolve_approval(run, ApprovalDecision::AllowOnce, CommandScope::Exact, None)
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(task_a, task_b);
+        assert!(a.unwrap()[0].as_ref().is_ok());
+        assert!(b.unwrap()[0].as_ref().is_ok());
+        assert_eq!(std::fs::read_to_string(workspace.path().join("approval-a.txt")).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(workspace.path().join("approval-b.txt")).unwrap(), "B");
+        kernel.finish(run, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagent_read_only_batch_records_evidence_in_the_child_scope() {
+        let (kernel, _events) = test_kernel().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("scoped.txt"), "base").unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (run, _rx) = seed_run_mode(&kernel, Mode::Code).await;
+        let read = [("read_file".to_string(), r#"{"path":"scoped.txt"}"#.to_string())];
+        let results = kernel
+            .execute_subagent_tool_calls(run, "sub-scoped", &read, Some(Mode::Code))
+            .await;
+        assert!(results[0].as_ref().is_ok(), "{results:?}");
+        let write = [("write_file".to_string(), r#"{"path":"scoped.txt","content":"child"}"#.to_string())];
+        let results = kernel
+            .execute_subagent_tool_calls(run, "sub-scoped", &write, Some(Mode::Code))
+            .await;
+        assert!(results[0].as_ref().is_ok(), "{results:?}");
+        assert_eq!(std::fs::read_to_string(workspace.path().join("scoped.txt")).unwrap(), "child");
+        kernel.finish(run, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagent_batch_decision_does_not_leak_to_a_parallel_sibling() {
+        let (kernel, _events) = test_kernel().await;
+        let workspace = tempfile::tempdir().unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (run, _rx) = seed_run_mode(&kernel, Mode::Confirm).await;
+        let worker_a = kernel.clone();
+        let task_a = tokio::spawn(async move {
+            let calls = [
+                ("write_file".to_string(), r#"{"path":"batch-a1.txt","content":"A1"}"#.to_string()),
+                ("write_file".to_string(), r#"{"path":"batch-a2.txt","content":"A2"}"#.to_string()),
+            ];
+            worker_a
+                .execute_subagent_tool_calls(run, "sub-batch-a", &calls, Some(Mode::Confirm))
+                .await
+        });
+        wait_for_pending_approval(&kernel, run).await;
+        let worker_b = kernel.clone();
+        let task_b = tokio::spawn(async move {
+            let calls = [("write_file".to_string(), r#"{"path":"batch-b.txt","content":"B"}"#.to_string())];
+            worker_b
+                .execute_subagent_tool_calls(run, "sub-batch-b", &calls, Some(Mode::Confirm))
+                .await
+        });
+        kernel
+            .resolve_approval(run, ApprovalDecision::AllowBatch, CommandScope::Exact, None)
+            .await
+            .unwrap();
+        wait_for_pending_approval(&kernel, run).await;
+        kernel
+            .resolve_approval(run, ApprovalDecision::Deny, CommandScope::Exact, Some("B 不批准".into()))
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(task_a, task_b);
+        let a = a.unwrap();
+        assert!(a.iter().all(|result| result.is_ok()), "{a:?}");
+        assert!(b.unwrap()[0].as_ref().unwrap_err().contains("B 不批准"));
+        assert!(workspace.path().join("batch-a1.txt").exists());
+        assert!(workspace.path().join("batch-a2.txt").exists());
+        assert!(!workspace.path().join("batch-b.txt").exists());
+        kernel.finish(run, RunStatus::Cancelled, None).await;
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_subagent_writes_to_one_path_do_not_silently_overwrite() {
+        let (kernel, _events) = test_kernel().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("same.txt"), "base").unwrap();
+        kernel
+            .set_workspace_root(Some(workspace.path().to_path_buf()))
+            .await;
+        let (run, _rx) = seed_run_mode(&kernel, Mode::Code).await;
+        let session_id = kernel.database.list_runs().await.unwrap()[0].session_id;
+        for scope in ["sub-a", "sub-b"] {
+            kernel
+                .router
+                .execute_scoped(run, session_id, "read_file", r#"{"path":"same.txt"}"#, Some(workspace.path()), None, scope)
+                .await
+                .unwrap();
+        }
+        let calls_a = [("write_file".to_string(), r#"{"path":"same.txt","content":"A"}"#.to_string())];
+        let calls_b = [("write_file".to_string(), r#"{"path":"same.txt","content":"B"}"#.to_string())];
+        let (a, b) = tokio::join!(
+            kernel.execute_subagent_tool_calls(run, "sub-a", &calls_a, Some(Mode::Code)),
+            kernel.execute_subagent_tool_calls(run, "sub-b", &calls_b, Some(Mode::Code))
+        );
+        let outcomes = [a.into_iter().next().unwrap(), b.into_iter().next().unwrap()];
+        let successes = outcomes.iter().filter(|result| result.is_ok()).count();
+        let conflicts = outcomes
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .filter(|error| error.contains("请先 read_file 再写入") || error.contains("外部修改"))
+            .count();
+        assert_eq!((successes, conflicts), (1, 1), "{outcomes:?}");
+        kernel.finish(run, RunStatus::Cancelled, None).await;
         kernel.shutdown().await.unwrap();
     }
 
@@ -8199,6 +8471,7 @@ mod tests {
             &format!(r#"{{"description":"测试调研","prompt":"调研仓库结构","subagent_type":"{subagent_type}"}}"#),
             rx,
             false,
+            Mode::Plan,
             Vec::new(),
         )
         .await
@@ -8733,9 +9006,16 @@ line"
             .unwrap();
         kernel.finish(id, RunStatus::Completed, None).await;
 
-        let branches = kernel.database.list_session_branches(session.id).await.unwrap();
+        let branches = kernel
+            .database
+            .list_session_branches(session.id)
+            .await
+            .unwrap();
         assert_eq!(branches.len(), 2);
-        let forked = branches.iter().find(|branch| branch.parent_branch_id.is_some()).unwrap();
+        let forked = branches
+            .iter()
+            .find(|branch| branch.parent_branch_id.is_some())
+            .unwrap();
         assert_eq!(forked.name, "用户改变方向，探索替代方案");
         assert_eq!(forked.fork_run_id, Some(id));
         let detail = kernel.session_detail(session.id).await.unwrap();
@@ -8757,7 +9037,10 @@ line"
         let first = seed_terminal_run(&kernel, session.id).await;
         let id = seed_run_in_session(&kernel, session.id, Mode::Code).await;
         kernel
-            .request_branch_fork(id, &format!(r#"{{"reason":"方向错误","fork_run_id":{first}}}"#))
+            .request_branch_fork(
+                id,
+                &format!(r#"{{"reason":"方向错误","fork_run_id":{first}}}"#),
+            )
             .await
             .unwrap();
         kernel.finish(id, RunStatus::Completed, None).await;
@@ -8777,7 +9060,11 @@ line"
             .await
             .unwrap();
         kernel.finish(id, RunStatus::Cancelled, None).await;
-        let branches = kernel.database.list_session_branches(session.id).await.unwrap();
+        let branches = kernel
+            .database
+            .list_session_branches(session.id)
+            .await
+            .unwrap();
         assert_eq!(branches.len(), 1, "取消的 run 不得执行分叉");
         kernel.shutdown().await.unwrap();
     }
@@ -8795,7 +9082,10 @@ line"
             .request_branch_fork(id, &format!(r#"{{"reason":"x","fork_run_id":{id}}}"#))
             .await
             .is_err());
-        assert!(kernel.request_branch_fork(id, r#"{"reason":""}"#).await.is_err());
+        assert!(kernel
+            .request_branch_fork(id, r#"{"reason":""}"#)
+            .await
+            .is_err());
         kernel
             .request_branch_fork(id, r#"{"reason":"第一次"}"#)
             .await
@@ -8827,23 +9117,67 @@ line"
         let child_run = seed_terminal_run(&kernel, session.id).await;
         kernel
             .database
-            .record_file_change(main_later, session.id, "main.ts".into(), 1, 0, "".into(), "main".into())
+            .record_file_change(
+                main_later,
+                session.id,
+                "main.ts".into(),
+                1,
+                0,
+                "".into(),
+                "main".into(),
+            )
             .await
             .unwrap();
         kernel
             .database
-            .record_file_change(child_run, session.id, "child.ts".into(), 1, 0, "".into(), "child".into())
+            .record_file_change(
+                child_run,
+                session.id,
+                "child.ts".into(),
+                1,
+                0,
+                "".into(),
+                "child".into(),
+            )
             .await
             .unwrap();
 
-        let summaries = kernel.session_run_change_summaries(session.id).await.unwrap();
-        assert_eq!(summaries.iter().map(|entry| entry.run_id).collect::<Vec<_>>(), vec![child_run]);
+        let summaries = kernel
+            .session_run_change_summaries(session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|entry| entry.run_id)
+                .collect::<Vec<_>>(),
+            vec![child_run]
+        );
         let cumulative = kernel.session_changes(session.id).await.unwrap();
-        assert_eq!(cumulative.iter().map(|change| change.path.as_str()).collect::<Vec<_>>(), vec!["child.ts"]);
+        assert_eq!(
+            cumulative
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["child.ts"]
+        );
 
-        kernel.database.switch_session_branch(session.id, branch.parent_branch_id.unwrap()).await.unwrap();
-        let summaries = kernel.session_run_change_summaries(session.id).await.unwrap();
-        assert_eq!(summaries.iter().map(|entry| entry.run_id).collect::<Vec<_>>(), vec![main_later]);
+        kernel
+            .database
+            .switch_session_branch(session.id, branch.parent_branch_id.unwrap())
+            .await
+            .unwrap();
+        let summaries = kernel
+            .session_run_change_summaries(session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|entry| entry.run_id)
+                .collect::<Vec<_>>(),
+            vec![main_later]
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -8858,14 +9192,22 @@ line"
             .fork_session_from_run(session.id, fork_run, None)
             .await
             .unwrap();
-        kernel.database.switch_session_branch(session.id, branch.id).await.unwrap();
+        kernel
+            .database
+            .switch_session_branch(session.id, branch.id)
+            .await
+            .unwrap();
         let child_run = seed_terminal_run(&kernel, session.id).await;
 
         kernel
             .generate_branch_summary(session.id, branch.id, test_config())
             .await
             .unwrap();
-        let branches = kernel.database.list_session_branches(session.id).await.unwrap();
+        let branches = kernel
+            .database
+            .list_session_branches(session.id)
+            .await
+            .unwrap();
         let updated = branches.iter().find(|item| item.id == branch.id).unwrap();
         // 摘要边界是子分支最后一个自有 run——fork 点物理上属于父分支，不计入。
         assert_eq!(updated.summary_through_run_id, Some(child_run));
@@ -8878,8 +9220,19 @@ line"
             .generate_branch_summary(session.id, branch.id, test_config())
             .await
             .unwrap();
-        let again = kernel.database.list_session_branches(session.id).await.unwrap();
-        assert_eq!(again.iter().find(|item| item.id == branch.id).unwrap().summary, first);
+        let again = kernel
+            .database
+            .list_session_branches(session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            again
+                .iter()
+                .find(|item| item.id == branch.id)
+                .unwrap()
+                .summary,
+            first
+        );
         kernel.shutdown().await.unwrap();
     }
 
@@ -8894,7 +9247,11 @@ line"
             .fork_session_from_run(session.id, fork_run, None)
             .await
             .unwrap();
-        kernel.database.switch_session_branch(session.id, branch.id).await.unwrap();
+        kernel
+            .database
+            .switch_session_branch(session.id, branch.id)
+            .await
+            .unwrap();
         seed_terminal_run(&kernel, session.id).await;
 
         // 其他会话的活动 run 不阻塞本会话摘要。
@@ -8919,13 +9276,23 @@ line"
             .generate_branch_summary(session.id, branch.id, test_config())
             .await
             .unwrap();
-        let branches = kernel.database.list_session_branches(session.id).await.unwrap();
+        let branches = kernel
+            .database
+            .list_session_branches(session.id)
+            .await
+            .unwrap();
         assert_eq!(
-            branches.iter().find(|item| item.id == branch.id).unwrap().summary_through_run_id,
+            branches
+                .iter()
+                .find(|item| item.id == branch.id)
+                .unwrap()
+                .summary_through_run_id,
             Some(same_active)
         );
 
-        kernel.finish(other_active, RunStatus::Cancelled, None).await;
+        kernel
+            .finish(other_active, RunStatus::Cancelled, None)
+            .await;
         kernel.shutdown().await.unwrap();
     }
 

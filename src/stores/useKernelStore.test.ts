@@ -125,6 +125,37 @@ it('marks a subagent cancelled when the finish event says so', () => {
 });
 
 
+it('mirrors a subagent approval into the parent timeline and clears it on finish', () => {
+  const trace = { id: 'sa-approval', runId: 7, sessionId: 1, agent: 'builder', description: 'd', prompt: 'p',
+    status: 'running', summary: '', error: null, content: '', reasoning: '', toolCount: 0,
+    startedAt: 1, finishedAt: null, tools: [], timeline: [] } as never;
+  useKernelStore.setState({ subagents: { 'sa-approval': trace }, liveTools: {} });
+  const detail = JSON.stringify({ kind: 'write', path: 'demo.txt', content: 'x' });
+  useKernelStore.getState().applySideEffects({
+    type: 'subagent_tool', runId: 7, subagentId: 'sa-approval', tool: 'write_file',
+    phase: 'awaiting_approval', detail,
+  } as never);
+  expect(useKernelStore.getState().liveTools[7]).toHaveLength(1);
+  expect(useKernelStore.getState().liveTools[7][0]).toMatchObject({
+    tool: 'write_file', subagentId: 'sa-approval', awaitingApproval: true, detail,
+  });
+
+  useKernelStore.getState().applySideEffects({
+    type: 'subagent_tool', runId: 7, subagentId: 'sa-approval', tool: 'write_file',
+    phase: 'finished', detail,
+  } as never);
+  expect(useKernelStore.getState().liveTools[7][0]).toMatchObject({
+    allowed: true, subagentId: 'sa-approval',
+  });
+  expect(useKernelStore.getState().liveTools[7][0].awaitingApproval).toBeUndefined();
+
+  useKernelStore.getState().applySideEffects({
+    type: 'subagent_tool', runId: 7, subagentId: 'sa-approval', tool: 'write_file',
+    phase: 'started', detail: 'demo.txt',
+  } as never);
+  expect(useKernelStore.getState().liveTools[7]).toHaveLength(1);
+});
+
 it('loads session branches together with the selected session detail', async () => {
   const store = useKernelStore.getState();
   store.setConnected(true);

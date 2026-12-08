@@ -223,7 +223,10 @@ pub struct ToolRouter {
     /// Canonical path → fingerprint the agent last observed via `read_file`
     /// (or produced via a successful write). Write tools refuse a file that
     /// was never read or changed since — the ZCode read-before-write rule.
-    file_stamps: Mutex<HashMap<(i64, PathBuf), FileStamp>>,
+    file_stamps: Mutex<HashMap<(i64, String, PathBuf), FileStamp>>,
+    /// Canonical write target → serialization lock. The stamp check and the
+    /// write itself must be atomic per path when parallel subagents write.
+    write_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     /// Background `run_command` tasks keyed `bg-<n>`; outlives the run that
     /// spawned them (ZCode task registry analog).
     background: Mutex<HashMap<String, BgTask>>,
@@ -255,6 +258,7 @@ impl ToolRouter {
             architecture: Mutex::new(ArchitectureState::default()),
             architecture_paused: std::sync::atomic::AtomicBool::new(false),
             file_stamps: Mutex::new(HashMap::new()),
+            write_locks: Mutex::new(HashMap::new()),
             background: Mutex::new(HashMap::new()),
             bg_seq: std::sync::atomic::AtomicU64::new(0),
             bg_completions: Arc::new(StdMutex::new(Vec::new())),
@@ -425,7 +429,7 @@ impl ToolRouter {
     /// run 的证据绝不互相继承（A 读过不等于 B 读过）。
     pub async fn drop_run_state(&self, run_id: i64) {
         self.vision.lock().await.remove(&run_id);
-        self.file_stamps.lock().await.retain(|(id, _), _| *id != run_id);
+        self.file_stamps.lock().await.retain(|(id, _, _), _| *id != run_id);
     }
 
     pub async fn set_workspace_root(&self, root: Option<PathBuf>) {
@@ -1127,7 +1131,7 @@ impl ToolRouter {
         }
         tools.push(ToolSpec {
             name: "spawn_subagent".into(),
-            description: format!("启动一个只读研究子智能体，并行读取/分析代码并返回摘要（不写文件、不执行命令）。description 是短标题，prompt 是具体研究任务。可用：{subagent_catalogue}"),
+            description: format!("启动一个子智能体并行读取、分析或在授权范围内修改代码并返回摘要。子智能体能力由其 tools 白名单与当前模式决定。description 是短标题，prompt 是具体任务。可用：{subagent_catalogue}"),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1459,6 +1463,21 @@ impl ToolRouter {
         workspace_root: Option<&Path>,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> AppResult<ToolOutcome> {
+        self.execute_scoped(run_id, session_id, tool, arguments_json, workspace_root, cancel, "")
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_scoped(
+        &self,
+        run_id: i64,
+        session_id: i64,
+        tool: &str,
+        arguments_json: &str,
+        workspace_root: Option<&Path>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        write_scope: &str,
+    ) -> AppResult<ToolOutcome> {
         let arguments: serde_json::Value =
             serde_json::from_str(arguments_json).unwrap_or_else(|_| json!({}));
         let arg = |key: &str, name: &str| {
@@ -1525,6 +1544,14 @@ impl ToolRouter {
                 let root = workspace_root.ok_or_else(|| NO_WORKSPACE.to_string())?;
                 let rel = arg("path", tool)?;
                 let target = fs::scoped_write_path(root, rel)?;
+                let write_lock = {
+                    let mut locks = self.write_locks.lock().await;
+                    locks
+                        .entry(target.clone())
+                        .or_insert_with(|| Arc::new(Mutex::new(())))
+                        .clone()
+                };
+                let _write_guard = write_lock.lock().await;
                 // Read-before-write: overwriting a file the agent has not
                 // observed (or that changed since) must fail loudly.
                 if target.is_file() {
@@ -1533,7 +1560,7 @@ impl ToolRouter {
                         .file_stamps
                         .lock()
                         .await
-                        .get(&(run_id, target.clone()))
+                        .get(&(run_id, write_scope.to_string(), target.clone()))
                         .copied()
                         .flatten();
                     if current.is_none() || known.is_none() || current != known {
@@ -1581,7 +1608,7 @@ impl ToolRouter {
                 self.file_stamps
                     .lock()
                     .await
-                    .insert((run_id, target.clone()), file_stamp(&target));
+                    .insert((run_id, write_scope.to_string(), target.clone()), file_stamp(&target));
                 (report.summary.clone(), Some(report))
             }
             "run_command" => {
@@ -1755,7 +1782,7 @@ impl ToolRouter {
                 // Record the observed fingerprint — read-before-write gate.
                 if let Ok(path) = fs::scoped_path(root, rel) {
                     let stamp = file_stamp(&path);
-                    self.file_stamps.lock().await.insert((run_id, path), stamp);
+                    self.file_stamps.lock().await.insert((run_id, write_scope.to_string(), path), stamp);
                 }
                 (text, None)
             }

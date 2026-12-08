@@ -185,3 +185,20 @@ describe('reviewFiles scoped change states', () => {
     expect(files).toEqual([]);
   });
 });
+
+describe('subagent approval mirror pairing', () => {
+  it('does not overwrite the spawn row when a child tool approval mirrors into the parent timeline', async () => {
+    const { applyToolEventIndexed } = await import('./conversation');
+    const spawnStarted = { type: 'tool_call' as const, sequence: 1, runId: 1, tool: 'spawn_subagent', phase: 'started' as const, detail: '研究', subagentId: 'sub-1' };
+    const awaiting = { type: 'tool_call' as const, sequence: 2, runId: 1, tool: 'write_file', phase: 'awaiting_approval' as const, detail: '{"kind":"write","path":"a.txt","old":"","new":"x"}', subagentId: 'sub-1' };
+    const afterSpawn = applyToolEventIndexed({}, spawnStarted).next;
+    const afterMirror = applyToolEventIndexed(afterSpawn, awaiting).next;
+    expect(afterMirror[1]).toHaveLength(2);
+    expect(afterMirror[1][0]).toMatchObject({ tool: 'spawn_subagent', pending: true });
+    expect(afterMirror[1][1]).toMatchObject({ tool: 'write_file', awaitingApproval: true });
+    const finished = { ...awaiting, phase: 'finished' as const, detail: 'done' };
+    const afterFinish = applyToolEventIndexed(afterMirror, finished).next;
+    expect(afterFinish[1][0]).toMatchObject({ tool: 'spawn_subagent', pending: true });
+    expect(afterFinish[1][1]).toMatchObject({ tool: 'write_file', detail: 'done', pending: undefined });
+  });
+});

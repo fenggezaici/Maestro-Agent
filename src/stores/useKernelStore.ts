@@ -303,10 +303,23 @@ export const useKernelStore = create<KernelStore>()((set, get) => {
           const trace = s.subagents[event.subagentId];
           if (!trace) return {};
           const now = Date.now();
-          const { next, index } = applyToolEventIndexed({ [event.runId]: trace.tools }, { ...event, type: 'tool_call' as const });
+          const asToolEvent = { ...event, type: 'tool_call' as const };
+          const { next, index } = applyToolEventIndexed({ [event.runId]: trace.tools }, asToolEvent);
           const tools = next[event.runId] ?? trace.tools;
           const timeline = appendTool(closeReasoning(trace.timeline, now), index, now);
-          return { subagents: { ...s.subagents, [event.subagentId]: { ...trace, tools, toolCount: tools.length, timeline } } };
+          const parentCalls = s.liveTools[event.runId] ?? [];
+          const mirrorExists = parentCalls.some((call) => call.subagentId === event.subagentId && call.tool === event.tool && (call.pending || call.awaitingApproval));
+          const shouldMirror = event.phase === 'awaiting_approval' || mirrorExists;
+          if (!shouldMirror) {
+            return { subagents: { ...s.subagents, [event.subagentId]: { ...trace, tools, toolCount: tools.length, timeline } } };
+          }
+          const mirrored = applyToolEventIndexed({ [event.runId]: parentCalls }, asToolEvent);
+          const mirrorIndex = mirrored.index;
+          return {
+            subagents: { ...s.subagents, [event.subagentId]: { ...trace, tools, toolCount: tools.length, timeline } },
+            liveTools: { ...s.liveTools, ...mirrored.next },
+            liveTimeline: { ...s.liveTimeline, [event.runId]: appendTool(s.liveTimeline[event.runId], mirrorIndex, now) },
+          };
         });
       }
       if (event.type === 'subagent_token') {
