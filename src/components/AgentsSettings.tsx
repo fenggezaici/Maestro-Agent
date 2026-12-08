@@ -10,8 +10,11 @@ const SOURCE_LABEL: Record<AgentSource, string> = { builtin: '内置', global: '
 const SOURCE_ORDER: AgentSource[] = ['builtin', 'global', 'project'];
 
 const BUILTIN: AgentDefinition[] = [
-  { name: 'explore', description: '只读代码调研：并行查找文件、证据路径与风险', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill', 'grep_files', 'glob_files', 'repo_map', 'run_command'], steps: null, hidden: false, color: '#8B5CF6', source: 'builtin' },
-  { name: 'general', description: '只读分析总结：整理多来源信息并给出结论', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill', 'grep_files', 'glob_files', 'repo_map', 'run_command'], steps: null, hidden: false, color: '#22D3EE', source: 'builtin' },
+  { name: 'explore', description: '只读代码调研：并行查找文件、证据路径与风险', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill', 'grep_files', 'glob_files', 'repo_map', 'run_command'], commandMode: 'readonly', steps: null, hidden: false, color: '#8B5CF6', source: 'builtin' },
+  { name: 'general', description: '只读分析总结：整理多来源信息并给出结论', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill', 'grep_files', 'glob_files', 'repo_map', 'run_command'], commandMode: 'readonly', steps: null, hidden: false, color: '#22D3EE', source: 'builtin' },
+  { name: 'coder', description: '编码实现：按任务最小修改、读写代码并自行验证', category: '交付', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'grep_files', 'glob_files', 'repo_map', 'write_file', 'apply_patch', 'run_command'], commandMode: 'parent', steps: null, hidden: false, color: '#34D399', source: 'builtin' },
+  { name: 'reviewer', description: '只读代码审查：检查正确性、回归风险与测试缺口', category: '交付', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'grep_files', 'glob_files', 'repo_map', 'run_command'], commandMode: 'readonly', steps: null, hidden: false, color: '#F59E0B', source: 'builtin' },
+  { name: 'tester', description: '测试验收：识别并执行项目验证命令，如实报告结果', category: '交付', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'grep_files', 'glob_files', 'run_command'], commandMode: 'parent', steps: null, hidden: false, color: '#F97316', source: 'builtin' },
 ];
 
 type Draft = { agent: AgentDefinition; scope: 'global' | 'project'; isNew: boolean };
@@ -23,7 +26,7 @@ export interface AgentFocus {
 }
 
 const newDraft = (): Draft => ({
-  agent: { name: '', description: '', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill'], steps: null, toolBudget: null, hidden: false, color: '#8B5CF6', source: 'global' },
+  agent: { name: '', description: '', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill'], commandMode: 'readonly', steps: null, toolBudget: null, hidden: false, color: '#8B5CF6', source: 'global' },
   scope: 'global',
   isNew: true,
 });
@@ -121,7 +124,14 @@ export default function AgentsSettings({ preview, focus }: { preview: boolean; f
       <label className="agent-editor-wide agent-disabled-toggle"><input type="checkbox" checked={draft.agent.hidden} onChange={(event) => patch({ hidden: event.target.checked })} />禁用（hidden：从派发枚举与沙盘物料中隐藏，定义保留）</label>
       <div className="agent-editor-wide agent-tools"><span>只读工具</span>{READ_ONLY_TOOLS.map((tool) => <label key={tool}><input type="checkbox" checked={draft.agent.tools.includes(tool)} onChange={() => toggleTool(tool)} />{tool}</label>)}<small>全不勾选时使用旧的只读研究工具面</small></div>
       <div className="agent-editor-wide agent-tools"><span>写入工具</span>{WRITE_TOOLS.map((tool) => <label key={tool}><input type="checkbox" checked={draft.agent.tools.includes(tool)} onChange={() => toggleTool(tool)} />{tool}</label>)}<small>显式勾选 write_file 或 apply_patch 后才继承父会话写权限；Plan 仍物理剥离</small></div>
-      <div className="agent-editor-wide agent-tools"><span>执行工具</span>{EXEC_TOOLS.map((tool) => <label key={tool}><input type="checkbox" checked={draft.agent.tools.includes(tool)} onChange={() => toggleTool(tool)} />{tool}</label>)}<small>命令按父会话模式与风险分类器/审批规则控制；未开放后台命令</small></div>
+      <div className="agent-editor-wide agent-tools"><span>执行工具</span>{EXEC_TOOLS.map((tool) => <label key={tool}><input type="checkbox" checked={draft.agent.tools.includes(tool)} onChange={() => toggleTool(tool)} />{tool}</label>)}<small>命令本身可能产生构建产物或执行项目代码；后台命令未开放</small></div>
+      <label className="agent-editor-wide">命令执行能力
+        <select value={draft.agent.commandMode ?? 'readonly'} disabled={!draft.agent.tools.includes('run_command')} onChange={(event) => patch({ commandMode: event.target.value as AgentDefinition['commandMode'] })}>
+          <option value="readonly">只读命令（即使父会话是 Code/Auto）</option>
+          <option value="parent">继承父会话命令执行模式</option>
+        </select>
+      </label>
+      <p className="agent-editor-note agent-editor-wide">「继承父会话」只影响 run_command 的模式，不会暴露写文件工具；勾选 write_file/apply_patch 的编码角色本身就会继承父会话写/执行能力。Plan 父会话永不升格。</p>
       <label className="agent-editor-wide">Prompt<textarea rows={5} value={draft.agent.prompt} onChange={(event) => patch({ prompt: event.target.value })} /></label>
       {note && <p className="agent-editor-note agent-editor-wide">{note}</p>}
       <div className="agent-editor-actions"><button type="button" className="button-ghost" onClick={() => setDraft(null)}>取消</button><button type="button" className="button-approve" onClick={save}>保存</button></div>

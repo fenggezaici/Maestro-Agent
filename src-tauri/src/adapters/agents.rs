@@ -1,6 +1,6 @@
 use crate::domain::{
-    AgentDefinition, AgentImportOutcome, AgentItemRef, AgentSource, AppResult, SubagentDefaults,
-    MAX_SUBAGENT_TOOL_BUDGET,
+    AgentDefinition, AgentImportOutcome, AgentItemRef, AgentSource, AppResult, SubagentCommandMode,
+    SubagentDefaults, MAX_SUBAGENT_TOOL_BUDGET,
 };
 use std::{
     collections::BTreeMap,
@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Built-ins are always available and can be overridden by a same-named file.
-const BUILTIN_NAMES: [&str; 2] = ["explore", "general"];
+const BUILTIN_NAMES: [&str; 5] = ["explore", "general", "coder", "reviewer", "tester"];
 
 fn fallback(name: &str, source: AgentSource) -> AgentDefinition {
     AgentDefinition {
@@ -20,6 +20,7 @@ fn fallback(name: &str, source: AgentSource) -> AgentDefinition {
         model: None,
         prompt: String::new(),
         tools: Vec::new(),
+        command_mode: SubagentCommandMode::Readonly,
         steps: None,
         tool_budget: None,
         hidden: false,
@@ -56,6 +57,11 @@ fn parse(content: &str, fallback_name: &str, source: AgentSource) -> AgentDefini
                             .map(|item| item.trim().to_string())
                             .filter(|item| !item.is_empty())
                             .collect()
+                    }
+                    "command_mode" => {
+                        if let Some(mode) = SubagentCommandMode::parse(value) {
+                            agent.command_mode = mode;
+                        }
                     }
                     "steps" => agent.steps = value.parse().ok(),
                     "tool_budget" => agent.tool_budget = value.parse().ok(),
@@ -185,9 +191,9 @@ pub fn save(
     };
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let tools = agent.tools.join(", ");
-    let content = format!("---\nname: {}\ndescription: {}\ncategory: {}\nmode: {}\nmodel: {}\ntools: {}\nsteps: {}\ntool_budget: {}\nhidden: {}\ncolor: {}\n---\n\n{}\n",
+    let content = format!("---\nname: {}\ndescription: {}\ncategory: {}\nmode: {}\nmodel: {}\ntools: {}\ncommand_mode: {}\nsteps: {}\ntool_budget: {}\nhidden: {}\ncolor: {}\n---\n\n{}\n",
         agent.name, agent.description, agent.category.clone().unwrap_or_default(), agent.mode,
-        agent.model.clone().unwrap_or_default(), tools, agent.steps.map(|v| v.to_string()).unwrap_or_default(),
+        agent.model.clone().unwrap_or_default(), tools, agent.command_mode.as_str(), agent.steps.map(|v| v.to_string()).unwrap_or_default(),
         agent.tool_budget.map(|v| v.to_string()).unwrap_or_default(),
         agent.hidden, agent.color.clone().unwrap_or_default(), agent.prompt);
     fs::write(dir.join(format!("{}.md", agent.name)), content).map_err(|error| error.to_string())
@@ -627,6 +633,7 @@ mod tests {
             model: None,
             prompt: "调研".into(),
             tools: vec!["read_file".into(), "list_dir".into()],
+            command_mode: SubagentCommandMode::Readonly,
             steps: Some(4),
             tool_budget: None,
             hidden: false,
@@ -640,7 +647,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = global_dir(root.path());
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("reviewer.md"), "---\nname: reviewer\ndescription: 代码评审\ncategory: 质量\nmode: subagent\nmodel: gpt-x\ntools: read_file, list_dir\nsteps: 6\ntool_budget: 60\nhidden: true\ncolor: #fff\n---\n\n只读评审。\n").unwrap();
+        fs::write(dir.join("reviewer.md"), "---\nname: reviewer\ndescription: 代码评审\ncategory: 质量\nmode: subagent\nmodel: gpt-x\ntools: read_file, list_dir\ncommand_mode: parent\nsteps: 6\ntool_budget: 60\nhidden: true\ncolor: #fff\n---\n\n只读评审。\n").unwrap();
 
         let agents = list(root.path(), None, "global");
         assert_eq!(agents.len(), 1);
@@ -650,6 +657,7 @@ mod tests {
         assert_eq!(parsed.category.as_deref(), Some("质量"));
         assert_eq!(parsed.model.as_deref(), Some("gpt-x"));
         assert_eq!(parsed.tools, vec!["read_file", "list_dir"]);
+        assert_eq!(parsed.command_mode, SubagentCommandMode::Parent);
         assert_eq!(parsed.steps, Some(6));
         assert_eq!(parsed.tool_budget, Some(60));
         assert!(parsed.hidden);
@@ -687,11 +695,13 @@ mod tests {
 
         let agents = list(root.path(), Some(workspace.path()), "all");
         let names: Vec<&str> = agents.iter().map(|item| item.name.as_str()).collect();
-        assert_eq!(names, vec!["explore", "general", "reviewer"]);
-        assert_eq!(agents[0].description, "project override");
-        assert_eq!(agents[0].source, AgentSource::Project);
-        assert_eq!(agents[1].source, AgentSource::Builtin);
-        assert_eq!(agents[2].source, AgentSource::Global);
+        assert_eq!(names, vec!["coder", "explore", "general", "reviewer", "tester"]);
+        assert_eq!(agents[1].description, "project override");
+        assert_eq!(agents[1].source, AgentSource::Project);
+        assert_eq!(agents[2].source, AgentSource::Builtin);
+        assert_eq!(agents[3].source, AgentSource::Global);
+        assert_eq!(agents[0].command_mode, SubagentCommandMode::Parent);
+        assert_eq!(agents[4].command_mode, SubagentCommandMode::Parent);
     }
 
     #[test]
@@ -710,6 +720,18 @@ mod tests {
         assert_eq!(agents[0].name, "reviewer");
         assert_eq!(agents[0].source, AgentSource::Global);
         assert_eq!(agents[0].tools, vec!["read_file", "list_dir"]);
+        assert_eq!(agents[0].command_mode, SubagentCommandMode::Readonly);
+
+        let mut parent_commands = agent("tester", "验收", AgentSource::Global);
+        parent_commands.command_mode = SubagentCommandMode::Parent;
+        save(root.path(), None, "global", &parent_commands).unwrap();
+        let text = fs::read_to_string(global_dir(root.path()).join("tester.md")).unwrap();
+        assert!(text.contains("command_mode: parent"));
+        let agents = list(root.path(), None, "global");
+        assert_eq!(
+            agents.iter().find(|item| item.name == "tester").unwrap().command_mode,
+            SubagentCommandMode::Parent
+        );
     }
 
     #[test]
@@ -831,7 +853,7 @@ mod tests {
         .unwrap();
         fs::create_dir_all(source.path().join("quality")).unwrap();
         fs::write(
-            source.path().join("quality").join("reviewer.md"),
+            source.path().join("quality").join("quality-checker.md"),
             "---\nname: 评审官\ndescription: 代码评审\n---\n\n评审。\n",
         )
         .unwrap();
@@ -858,7 +880,7 @@ mod tests {
         };
         assert_eq!(outcomes.len(), 3);
         assert_eq!(status("cto-advisor"), Some("imported"));
-        assert_eq!(status("reviewer"), Some("imported"));
+        assert_eq!(status("quality-checker"), Some("imported"));
         assert_eq!(
             status("研发专家"),
             Some("failed"),
@@ -872,7 +894,7 @@ mod tests {
             .unwrap();
         assert_eq!(cto.description, "首席技术官");
         assert_eq!(cto.mode, "subagent");
-        let reviewer = agents.iter().find(|item| item.name == "reviewer").unwrap();
+        let reviewer = agents.iter().find(|item| item.name == "quality-checker").unwrap();
         assert_eq!(
             reviewer.description, "代码评审",
             "已有 description 不被中文名覆盖"

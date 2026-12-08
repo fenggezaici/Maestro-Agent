@@ -149,7 +149,9 @@ fn subagent_write_capable(definition: &crate::domain::AgentDefinition) -> bool {
 }
 
 fn subagent_effective_mode(parent_mode: Mode, definition: &crate::domain::AgentDefinition) -> Mode {
-    if subagent_write_capable(definition) {
+    let command_inherits_parent = definition.tools.iter().any(|tool| tool == "run_command")
+        && definition.command_mode == crate::domain::SubagentCommandMode::Parent;
+    if subagent_write_capable(definition) || command_inherits_parent {
         parent_mode
     } else {
         Mode::Plan
@@ -1456,7 +1458,197 @@ fn pending_grants_reminder(pending: &[SubagentGrant]) -> String {
     )
 }
 
-/// 指挥系统提示追加：军团编排契约——成员 enum、必选派发、只读语义。
+const MAX_STAGE_MEMBER_ATTEMPTS: u32 = 3;
+const STAGE_VERDICT_PREFIX: &str = "MAESTRO_STAGE_VERDICT:";
+
+#[derive(Debug, Clone)]
+struct SquadMemberStage {
+    stage: u32,
+    required: bool,
+    gate: bool,
+    completed: bool,
+    attempts: u32,
+    exhaustion_reported: bool,
+}
+
+/// 指挥型有序军团的运行态。键是成员 agent 名；沙盘校验保证有序模式下不重复。
+/// 该状态只约束本次 squad 调用内部，不影响单独 spawn 同名 agent。
+#[derive(Debug, Default)]
+struct SquadStageState {
+    members: HashMap<String, SquadMemberStage>,
+    violations: Vec<String>,
+}
+
+impl SquadStageState {
+    fn new(squad: &ResolvedSquad) -> Self {
+        let members = squad
+            .members
+            .iter()
+            .filter_map(|member| {
+                member.stage.map(|stage| {
+                    (
+                        member.agent.clone(),
+                        SquadMemberStage {
+                            stage,
+                            required: member.required,
+                            gate: member.verdict_gate,
+                            completed: false,
+                            attempts: 0,
+                            exhaustion_reported: false,
+                        },
+                    )
+                })
+            })
+            .collect();
+        Self { members, violations: Vec::new() }
+    }
+
+    fn ordered(&self) -> bool {
+        !self.members.is_empty()
+    }
+
+    fn incomplete_required(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .members
+            .iter()
+            .filter(|(_, state)| state.required && !state.completed && !state.exhaustion_reported)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// 派发前校验并计次。通过后立即使更高阶段失效：低阶段一旦重新动手，
+    /// 旧评审/验收结论不再可信。`batch` 阻止同一轮重复派同一成员。
+    fn authorize_dispatch(
+        &mut self,
+        member: &crate::services::tool_router::ResolvedSquadMember,
+        batch: &mut std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        if !self.ordered() {
+            return Ok(());
+        }
+        if !batch.insert(member.agent.clone()) {
+            return Err(format!(
+                "军团阶段编排：{} 已在本轮派发，同一成员不能在同一轮重复执行",
+                member.agent
+            ));
+        }
+        let stage = member.stage.ok_or_else(|| {
+            format!("军团阶段编排：{} 缺少 stage，不能参与有序军团", member.agent)
+        })?;
+        let blockers: Vec<String> = self
+            .members
+            .iter()
+            .filter(|(_, state)| state.required && state.stage < stage && !state.completed)
+            .map(|(name, state)| format!("{name}(stage {})", state.stage))
+            .collect();
+        if !blockers.is_empty() {
+            return Err(format!(
+                "军团阶段编排：{}(stage {stage}) 尚未解锁；低阶段必选成员未完成/未通过：{}",
+                member.agent,
+                blockers.join("、")
+            ));
+        }
+        let current = self
+            .members
+            .get(&member.agent)
+            .ok_or_else(|| format!("军团阶段编排：{} 不在阶段成员表", member.agent))?;
+        if current.attempts >= MAX_STAGE_MEMBER_ATTEMPTS {
+            return Err(format!(
+                "军团阶段编排：{} 已达到单次军团调用 {} 次尝试上限，不能继续重派",
+                member.agent, MAX_STAGE_MEMBER_ATTEMPTS
+            ));
+        }
+        for state in self.members.values_mut() {
+            if state.stage > stage {
+                state.completed = false;
+            }
+        }
+        if let Some(state) = self.members.get_mut(&member.agent) {
+            state.attempts += 1;
+        }
+        Ok(())
+    }
+
+    /// 在拿到完整成员结果后更新完成态。返回该成员是否满足完成条件；
+    /// gate 缺失/FAIL/格式无效都按未通过（fail closed）。
+    fn record_result(
+        &mut self,
+        member: &crate::services::tool_router::ResolvedSquadMember,
+        result: &AppResult<String>,
+    ) -> bool {
+        if !self.ordered() {
+            return result.is_ok();
+        }
+        let passed = match result {
+            Ok(text) if member.verdict_gate => stage_verdict(text) == Some(true),
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        let Some(state) = self.members.get_mut(&member.agent) else {
+            return result.is_ok();
+        };
+        state.completed = passed;
+        if !passed
+            && state.required
+            && state.attempts >= MAX_STAGE_MEMBER_ATTEMPTS
+            && !state.exhaustion_reported
+        {
+            state.exhaustion_reported = true;
+            self.violations.push(format!(
+                "{} 达到 {} 次尝试上限仍未{}",
+                member.agent,
+                MAX_STAGE_MEMBER_ATTEMPTS,
+                if state.gate { "通过验收门禁" } else { "成功完成" }
+            ));
+        }
+        passed
+    }
+}
+
+/// 严格 verdict：全文中必须恰好一条标记，且它是最后一个非空行。
+/// 这样可以防止报告示例/引用中的 PASS 被误当验收结论。
+fn stage_verdict(text: &str) -> Option<bool> {
+    let markers: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(STAGE_VERDICT_PREFIX))
+        .collect();
+    if markers.len() != 1 {
+        return None;
+    }
+    let last = text.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
+    if last != markers[0] {
+        return None;
+    }
+    match last {
+        "MAESTRO_STAGE_VERDICT: PASS" => Some(true),
+        "MAESTRO_STAGE_VERDICT: FAIL" => Some(false),
+        _ => None,
+    }
+}
+
+fn stage_gate_contract(prompt: &str) -> String {
+    format!(
+        "{prompt}\n\n【阶段门禁契约】你是本军团的验收门禁。只有不存在阻断问题且验收证据充分时才可通过。最终回复的最后一个非空行必须严格是以下两行之一，且全文只能出现一次：\nMAESTRO_STAGE_VERDICT: PASS\nMAESTRO_STAGE_VERDICT: FAIL\n不要把该标记放入代码块；缺失或格式错误都会按未通过处理。"
+    )
+}
+
+/// gate 标记通过内部字段传入；契约在 prompt 长度校验后追加，避免系统契约
+/// 把指挥原本合法的 8KiB 任务文本顶出上限。
+fn gate_contracted_arguments(arguments: &str, gate: bool) -> String {
+    if !gate {
+        return arguments.to_string();
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return arguments.to_string();
+    };
+    value["stage_gate"] = serde_json::Value::Bool(true);
+    serde_json::to_string(&value).unwrap_or_else(|_| arguments.to_string())
+}
+
+/// 指挥系统提示追加：军团编排契约——成员 enum、必选派发、阶段/门禁语义。
 fn squad_dispatch_prompt(squad: &ResolvedSquad) -> String {
     let required: Vec<&str> = squad
         .members
@@ -1470,16 +1662,35 @@ fn squad_dispatch_prompt(squad: &ResolvedSquad) -> String {
         .filter(|member| !member.required)
         .map(|member| member.agent.as_str())
         .collect();
-    format!(
-        "\n【军团编排】你是本军团的指挥：可用 spawn_subagent 向成员派发任务。必选成员（收尾前必须实际派发）：{}。可选成员：{}。成员能力由各自 tools 白名单决定并返回摘要；不要试图派发成员之外的类型。",
+    let base = format!(
+        "\n【军团编排】你是本军团的指挥：可用 spawn_subagent 向成员派发任务。必选成员（收尾前必须完成/通过）：{}。可选成员：{}。成员能力由各自 tools 白名单决定并返回摘要；不要试图派发成员之外的类型。",
         if required.is_empty() { "无".into() } else { required.join("、") },
         if optional.is_empty() { "无".into() } else { optional.join("、") },
+    );
+    if !squad.members.iter().any(|member| member.stage.is_some()) {
+        return base;
+    }
+    let mut staged: Vec<_> = squad.members.iter().collect();
+    staged.sort_by_key(|member| member.stage.unwrap_or(0));
+    let stages = staged
+        .iter()
+        .map(|member| format!(
+            "{}(stage {}{}{})",
+            member.agent,
+            member.stage.unwrap_or(0),
+            if member.required { "，必选" } else { "，可选" },
+            if member.verdict_gate { "，验收门禁" } else { "" }
+        ))
+        .collect::<Vec<_>>()
+        .join("；");
+    format!(
+        "{base}\n【阶段流水线】成员阶段：{stages}。系统强制顺序：低阶段必选成员未完成/未 PASS 时，高阶段派发会被拒绝；同阶段成员可同轮并行。验收门禁成员最终必须输出严格 verdict；FAIL 时先派发低阶段修复并重跑。低阶段重跑会使高阶段结论失效。"
     )
 }
 
 fn pending_members_reminder(pending: &[String]) -> String {
     format!(
-        "【军团编排】必选成员尚未派发：{}。请继续调用 spawn_subagent（subagent_type=成员名）完成派发后才能收尾。",
+        "【军团编排】必选成员尚未完成/通过：{}。请继续调用 spawn_subagent（subagent_type=成员名）完成派发、修复与验收后才能收尾。",
         pending.join("、")
     )
 }
@@ -1642,7 +1853,7 @@ pub(crate) async fn run_subagent(
         .unwrap_or("explore")
         .trim()
         .to_string();
-    let prompt = arguments
+    let mut prompt = arguments
         .get("prompt")
         .and_then(|v| v.as_str())
         .unwrap_or("")
@@ -1650,6 +1861,9 @@ pub(crate) async fn run_subagent(
         .to_string();
     if prompt.is_empty() || prompt.len() > 8192 {
         return Err("spawn_subagent 需要 1–8192 字节的 prompt".into());
+    }
+    if arguments.get("stage_gate").and_then(|v| v.as_bool()) == Some(true) {
+        prompt = stage_gate_contract(&prompt);
     }
     let available = kernel.list_agents("all".into()).await.unwrap_or_default();
     let names = available
@@ -1859,6 +2073,10 @@ pub(crate) async fn run_subagent(
                 .map(|member| member.agent.clone())
                 .collect()
         })
+        .unwrap_or_default();
+    let mut stage_state = squad
+        .as_ref()
+        .map(SquadStageState::new)
         .unwrap_or_default();
     let mut messages = vec![
         ChatMessage::text("system", system_prompt),
@@ -2232,6 +2450,7 @@ pub(crate) async fn run_subagent(
             let mut runnable_indices: Vec<usize> = Vec::new();
             // 指挥的军团成员派发：与父循环同构——拦截 spawn 后 join_all 递归。
             let mut member_spawns: Vec<(usize, String, crate::services::tool_router::ResolvedSquadMember, String, String)> = Vec::new();
+            let mut stage_batch = std::collections::HashSet::new();
             // 停滞检测 pre-pass：与父循环同一阈值；Block 不执行改喂合成
             // 错误，Abort 在本轮结果写回后带诊断收尾。
             let mut doom_streaks: Vec<u32> = Vec::with_capacity(outcome.tool_calls.len());
@@ -2264,6 +2483,11 @@ pub(crate) async fn run_subagent(
                         )));
                         continue;
                     };
+                    if let Err(error) = stage_state.authorize_dispatch(member, &mut stage_batch) {
+                        // 派发前拒绝：不 emit started/record_spawn，避免画布出现从未运行的假节点。
+                        results[index] = Some(Err(error));
+                        continue;
+                    }
                     let member_id = next_subagent_id(run_id);
                     let member_desc = serde_json::from_str::<serde_json::Value>(&call.arguments)
                         .ok()
@@ -2279,7 +2503,13 @@ pub(crate) async fn run_subagent(
                             &crate::services::tool_router::ToolRouter::history_target("spawn_subagent", &call.arguments),
                         )
                         .await;
-                    member_spawns.push((index, member_id, member.clone(), call.arguments.clone(), member_desc));
+                    member_spawns.push((
+                        index,
+                        member_id,
+                        member.clone(),
+                        gate_contracted_arguments(&call.arguments, member.verdict_gate),
+                        member_desc,
+                    ));
                 } else if allowed_names.iter().any(|name| name == &call.name) {
                     runnable.push((call.name.clone(), call.arguments.clone()));
                     runnable_indices.push(index);
@@ -2335,9 +2565,24 @@ pub(crate) async fn run_subagent(
                     .collect();
                 let spawned = join_all(futures).await;
                 for ((index, _, member, _, _), result) in member_spawns.into_iter().zip(spawned) {
-                    // 必选成员核销：派发成功即计（与装配核销同口径）。
-                    if result.is_ok() {
+                    let passed = stage_state.record_result(&member, &result);
+                    if stage_state.ordered() {
+                        // 有序模式：required 成员必须真正完成/通过门禁才核销；
+                        // 低阶段重跑已在 authorize_dispatch 中使高阶段重新挂起。
+                        pending_members = stage_state.incomplete_required();
+                    } else if result.is_ok() {
+                        // 旧式无顺序军团保持原语义：派发成功即计（与装配核销同口径）。
                         pending_members.retain(|name| name != &member.agent);
+                    }
+                    let mut result = result;
+                    if stage_state.ordered() && member.verdict_gate && !passed {
+                        if let Ok(text) = &mut result {
+                            text.push_str(&format!(
+                                "\n\n【阶段门禁】{}(stage {}) 未通过：验收 verdict 缺失、格式无效或结果为 FAIL。更高阶段仍锁定；请先修复并重跑相关低阶段/本阶段。",
+                                member.agent,
+                                member.stage.unwrap_or(0)
+                            ));
+                        }
                     }
                     results[index] = Some(result.map(|text| (text, Vec::new())));
                 }
@@ -2445,8 +2690,14 @@ pub(crate) async fn run_subagent(
     }
     if !pending_members.is_empty() {
         summary.push_str(&format!(
-            "\n【编排违例】军团指挥未派发必选成员：{}——如结论依赖这些视角，请补齐后重派。",
+            "\n【编排违例】军团指挥未完成/通过必选成员：{}——如结论依赖这些视角，请补齐后重派。",
             pending_members.join("、"),
+        ));
+    }
+    if !stage_state.violations.is_empty() {
+        summary.push_str(&format!(
+            "\n【编排违例】{}——流水线未完整通过，结论不应视为已验收交付。",
+            stage_state.violations.join("；"),
         ));
     }
     // 截断标注透传父模型：耗尽/收尾的调研不是完整证据——此前只进 UI
@@ -3692,6 +3943,110 @@ mod tests {
         assert_eq!(child_session_id(None, "sa-7-1"), "maestro-sub-sa-7-1");
     }
 
+    fn stage_member(
+        agent: &str,
+        stage: u32,
+        required: bool,
+        verdict_gate: bool,
+    ) -> crate::services::tool_router::ResolvedSquadMember {
+        crate::services::tool_router::ResolvedSquadMember {
+            agent: agent.into(),
+            required,
+            stage: Some(stage),
+            verdict_gate,
+            grants: Vec::new(),
+        }
+    }
+
+    fn ordered_stage_state(members: Vec<crate::services::tool_router::ResolvedSquadMember>) -> SquadStageState {
+        SquadStageState::new(&crate::services::tool_router::ResolvedSquad {
+            coordinator: Some("general".into()),
+            coordinator_grants: Vec::new(),
+            members,
+            squad_grants: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn stage_verdict_is_strict_and_fail_closed() {
+        assert_eq!(stage_verdict("报告\nMAESTRO_STAGE_VERDICT: PASS"), Some(true));
+        assert_eq!(stage_verdict("报告\nMAESTRO_STAGE_VERDICT: FAIL"), Some(false));
+        assert_eq!(stage_verdict("MAESTRO_STAGE_VERDICT: PASS\n补充说明"), None);
+        assert_eq!(stage_verdict("示例 MAESTRO_STAGE_VERDICT: PASS\n无最终标记"), None);
+        assert_eq!(
+            stage_verdict("MAESTRO_STAGE_VERDICT: PASS\nMAESTRO_STAGE_VERDICT: FAIL"),
+            None
+        );
+        assert_eq!(stage_verdict("没有标记"), None);
+    }
+
+    #[test]
+    fn ordered_stage_state_enforces_unlock_rework_and_attempt_cap() {
+        let coder = stage_member("coder", 1, true, false);
+        let reviewer = stage_member("reviewer", 2, true, true);
+        let tester = stage_member("tester", 3, true, true);
+        let mut state = ordered_stage_state(vec![coder.clone(), reviewer.clone(), tester.clone()]);
+        let mut batch = std::collections::HashSet::new();
+
+        let locked = state.authorize_dispatch(&reviewer, &mut batch).unwrap_err();
+        assert!(locked.contains("尚未解锁"));
+        assert!(state.authorize_dispatch(&coder, &mut batch).is_ok());
+        assert!(state.authorize_dispatch(&coder, &mut batch).unwrap_err().contains("同一轮重复"));
+        assert!(!state.record_result(&coder, &Err("首次实现失败".into())));
+        assert!(state.authorize_dispatch(&reviewer, &mut batch).is_err());
+
+        let mut coder_retry = std::collections::HashSet::new();
+        assert!(state.authorize_dispatch(&reviewer, &mut coder_retry).is_err());
+        assert!(state.authorize_dispatch(&coder, &mut coder_retry).is_ok());
+        assert!(state.record_result(&coder, &Ok("done".into())));
+        let mut next_batch = std::collections::HashSet::new();
+        assert!(state.authorize_dispatch(&reviewer, &mut next_batch).is_ok());
+        assert!(!state.record_result(&reviewer, &Ok("没有 verdict".into())));
+        assert!(state.authorize_dispatch(&tester, &mut std::collections::HashSet::new()).is_err());
+
+        assert!(state.authorize_dispatch(&reviewer, &mut std::collections::HashSet::new()).is_ok());
+        assert!(state.record_result(&reviewer, &Ok("通过\nMAESTRO_STAGE_VERDICT: PASS".into())));
+        assert!(state.authorize_dispatch(&tester, &mut std::collections::HashSet::new()).is_ok());
+        assert!(!state.record_result(&tester, &Ok("失败\nMAESTRO_STAGE_VERDICT: FAIL".into())));
+
+        // tester 连续失败到第 3 次后不再继续挂起指挥，转而形成显式编排违例。
+        assert!(state.authorize_dispatch(&tester, &mut std::collections::HashSet::new()).is_ok());
+        assert!(!state.record_result(&tester, &Err("测试命令失败".into())));
+        assert!(state.authorize_dispatch(&tester, &mut std::collections::HashSet::new()).is_ok());
+        assert!(!state.record_result(&tester, &Err("测试命令仍失败".into())));
+        assert!(state.authorize_dispatch(&tester, &mut std::collections::HashSet::new()).unwrap_err().contains("尝试上限"));
+        assert_eq!(state.violations.len(), 1);
+        assert!(!state.incomplete_required().contains(&"tester".to_string()));
+    }
+
+    #[test]
+    fn lower_stage_redispatch_invalidates_higher_stage_completion() {
+        let coder = stage_member("coder", 1, true, false);
+        let reviewer = stage_member("reviewer", 2, true, true);
+        let mut state = ordered_stage_state(vec![coder.clone(), reviewer.clone()]);
+        assert!(state.authorize_dispatch(&coder, &mut std::collections::HashSet::new()).is_ok());
+        assert!(state.record_result(&coder, &Ok("done".into())));
+        assert!(state.authorize_dispatch(&reviewer, &mut std::collections::HashSet::new()).is_ok());
+        assert!(state.record_result(&reviewer, &Ok("MAESTRO_STAGE_VERDICT: PASS".into())));
+        assert!(state.incomplete_required().is_empty());
+
+        assert!(state.authorize_dispatch(&coder, &mut std::collections::HashSet::new()).is_ok());
+        assert_eq!(state.incomplete_required(), vec!["reviewer".to_string()]);
+    }
+
+    #[test]
+    fn same_stage_members_can_be_authorized_in_one_batch() {
+        let a = stage_member("reviewer-a", 2, true, true);
+        let b = stage_member("reviewer-b", 2, true, true);
+        let coder = stage_member("coder", 1, true, false);
+        let mut state = ordered_stage_state(vec![coder.clone(), a.clone(), b.clone()]);
+        assert!(state.authorize_dispatch(&coder, &mut std::collections::HashSet::new()).is_ok());
+        assert!(state.record_result(&coder, &Ok("done".into())));
+        let mut batch = std::collections::HashSet::new();
+        assert!(state.authorize_dispatch(&a, &mut batch).is_ok());
+        assert!(state.authorize_dispatch(&b, &mut batch).is_ok());
+    }
+
     #[test]
     fn subagent_effective_mode_requires_an_explicit_write_tool() {
         let definition = |tools: &[&str]| crate::domain::AgentDefinition {
@@ -3702,6 +4057,7 @@ mod tests {
             prompt: String::new(),
             model: None,
             tools: tools.iter().map(|tool| tool.to_string()).collect(),
+            command_mode: crate::domain::SubagentCommandMode::Readonly,
             category: None,
             steps: None,
             tool_budget: None,
@@ -3712,6 +4068,13 @@ mod tests {
         assert_eq!(subagent_effective_mode(Mode::Code, &definition(&["run_command"])), Mode::Plan);
         assert_eq!(subagent_effective_mode(Mode::Code, &definition(&["write_file"])), Mode::Code);
         assert_eq!(subagent_effective_mode(Mode::Confirm, &definition(&["apply_patch"])), Mode::Confirm);
+
+        let mut tester = definition(&["run_command"]);
+        tester.command_mode = crate::domain::SubagentCommandMode::Parent;
+        assert_eq!(subagent_effective_mode(Mode::Code, &tester), Mode::Code);
+        assert_eq!(subagent_effective_mode(Mode::Plan, &tester), Mode::Plan);
+        tester.tools.clear();
+        assert_eq!(subagent_effective_mode(Mode::Code, &tester), Mode::Plan);
     }
 
     #[test]

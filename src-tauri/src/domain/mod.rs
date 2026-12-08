@@ -29,7 +29,8 @@ pub use automation::{
 };
 pub use activity::{ActivityDay, ActivitySnapshot, ModelTrendDay, ModelUsage};
 pub use agent::{
-    AgentDefinition, AgentItemRef, AgentSource, SubagentDefaults, MAX_SUBAGENT_TOOL_BUDGET,
+    AgentDefinition, AgentItemRef, AgentSource, SubagentCommandMode, SubagentDefaults,
+    MAX_SUBAGENT_TOOL_BUDGET,
 };
 pub use approval::{
     canonical_json, ApprovalCandidate, ApprovalDecision, ApprovalRule, CommandScope,

@@ -97,6 +97,10 @@ pub struct GraphNodeData {
     pub squad: Option<String>,
     // 军团成员必选性：仅军团内 Subagent 节点使用（默认 required）。
     pub requirement: Option<ExtensionRequirement>,
+    // 军团成员阶段：仅指挥型军团内 dispatch 目标使用；同阶段可并行。
+    pub stage: Option<u32>,
+    // 验收门禁：成员最终 verdict 必须 PASS 才算该阶段完成。
+    pub verdict_gate: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -690,6 +694,64 @@ fn validate_squad(name: &str, squad: &SquadGraph) -> AppResult<()> {
             return Err(format!("军团 {name} 的指挥不能被 dispatch 指向"));
         }
     }
+
+    let subagent_nodes: Vec<&GraphNode> = squad
+        .nodes
+        .iter()
+        .filter(|node| NodeKind::parse(&node.node_type) == Some(NodeKind::Subagent))
+        .collect();
+    let staged_anywhere = subagent_nodes.iter().any(|node| node.data.stage.is_some());
+    match coordinator {
+        None if staged_anywhere => {
+            return Err(format!("军团 {name} 无指挥时全员并行，不能配置 stage"));
+        }
+        Some(coordinator_id) if staged_anywhere => {
+            if subagent_nodes
+                .iter()
+                .find(|node| node.id == coordinator_id)
+                .is_some_and(|node| node.data.stage.is_some() || node.data.verdict_gate == Some(true))
+            {
+                return Err(format!("军团 {name} 的指挥自身不能配置 stage/verdictGate"));
+            }
+            let targets: Vec<&GraphNode> = dispatch_targets
+                .iter()
+                .filter_map(|id| subagent_nodes.iter().find(|node| node.id == *id).copied())
+                .collect();
+            let staged_targets = targets
+                .iter()
+                .filter(|node| node.data.stage.is_some())
+                .count();
+            if staged_targets == 0 {
+                return Err(format!("军团 {name} 的 stage 必须配置在 dispatch 目标成员上"));
+            }
+            if staged_targets != targets.len() {
+                return Err(format!(
+                    "军团 {name} 进入有序阶段模式后，所有 dispatch 目标成员都必须配置 stage"
+                ));
+            }
+            let stray_staged = subagent_nodes
+                .iter()
+                .filter(|node| node.data.stage.is_some() && !dispatch_targets.contains(node.id.as_str()))
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>();
+            if !stray_staged.is_empty() {
+                return Err(format!(
+                    "军团 {name} 中未被 dispatch 指向的成员不能配置 stage：{}",
+                    stray_staged.join("、")
+                ));
+            }
+            let mut agent_names = HashSet::new();
+            for target in targets {
+                let agent = target.data.agent.as_deref().unwrap_or_default().trim();
+                if !agent_names.insert(agent.to_string()) {
+                    return Err(format!(
+                        "军团 {name} 有序阶段模式不允许重复成员类型：{agent}"
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
     if has_cycle(&squad.nodes, &squad.edges) {
         return Err(format!("军团 {name} 内部存在环（必须是 DAG）"));
     }
@@ -780,6 +842,12 @@ fn validate_node_data(kind: NodeKind, node: &GraphNode, effective_after: bool) -
                     "Subagent {} 的 agent 名必须为字母/数字/-/_",
                     node.id
                 ));
+            }
+            if data.stage.is_some_and(|stage| !(1..=99).contains(&stage)) {
+                return Err(format!("Subagent {} 的 stage 必须在 1-99", node.id));
+            }
+            if data.verdict_gate == Some(true) && data.stage.is_none() {
+                return Err(format!("Subagent {} 的 verdictGate 必须搭配 stage", node.id));
             }
         }
         NodeKind::Squad => {
@@ -1821,6 +1889,10 @@ pub struct SquadMember {
     pub agent: String,
     /// `data.requirement`（默认 required）：指挥态未派被追问；并行态忽略（全员皆派）。
     pub required: bool,
+    /// `data.stage`：指挥型有序军团的阶段号；None = 旧式无顺序派发。
+    pub stage: Option<u32>,
+    /// `data.verdictGate`：最终输出必须 PASS 才算完成。
+    pub verdict_gate: bool,
     /// 军团内 Extension → 该成员的装配授权。
     pub grants: Vec<BoundExtension>,
 }
@@ -1891,6 +1963,8 @@ pub fn squad_plan(
                 .trim()
                 .to_string(),
             required: node.data.requirement != Some(ExtensionRequirement::Optional),
+            stage: node.data.stage,
+            verdict_gate: node.data.verdict_gate == Some(true),
             grants: collect_bound(
                 &squad.nodes,
                 &squad.edges,
@@ -4097,6 +4171,94 @@ mod tests {
             ],
         ))
         .is_ok());
+    }
+
+    #[test]
+    fn ordered_squad_stage_validation_and_plan_fields() {
+        let sq = |nodes, edges| {
+            graph_with_squads(
+                vec![squad_node("sq", "team")],
+                vec![],
+                json!({ "team": squad_json(nodes, edges) }),
+            )
+        };
+        let commander = || member_node("c", "general", true);
+        let staged = |id: &str, agent: &str, stage: u32, gate: bool| node(
+            id,
+            "subagent",
+            json!({ "agent": agent, "stage": stage, "verdictGate": gate }),
+        );
+        let valid = sq(
+            vec![
+                commander(),
+                staged("coder", "coder", 1, false),
+                staged("reviewer", "reviewer", 2, true),
+                staged("tester", "tester", 3, true),
+            ],
+            vec![
+                edge("d1", "c", "coder", Some("dispatch")),
+                edge("d2", "c", "reviewer", Some("dispatch")),
+                edge("d3", "c", "tester", Some("dispatch")),
+            ],
+        );
+        validate_graph(&valid).unwrap();
+        let plan = squad_plan(&valid, "team", &BTreeMap::new()).unwrap();
+        let reviewer = plan.members.iter().find(|member| member.agent == "reviewer").unwrap();
+        assert_eq!(reviewer.stage, Some(2));
+        assert!(reviewer.verdict_gate);
+        let coder = plan.members.iter().find(|member| member.agent == "coder").unwrap();
+        assert_eq!(coder.stage, Some(1));
+        assert!(!coder.verdict_gate);
+
+        // 有序模式不允许一部分 dispatch 成员缺 stage。
+        assert!(validate_graph(&sq(
+            vec![
+                commander(),
+                staged("coder", "coder", 1, false),
+                member_node("reviewer", "reviewer", true),
+            ],
+            vec![
+                edge("d1", "c", "coder", Some("dispatch")),
+                edge("d2", "c", "reviewer", Some("dispatch")),
+            ],
+        ))
+        .is_err());
+        // 无指挥并行军团不能配置 stage。
+        assert!(validate_graph(&sq(
+            vec![staged("coder", "coder", 1, false)],
+            vec![],
+        ))
+        .is_err());
+        // 同类型成员重复时运行时无法键控状态。
+        assert!(validate_graph(&sq(
+            vec![
+                commander(),
+                staged("coder1", "coder", 1, false),
+                staged("coder2", "coder", 1, false),
+            ],
+            vec![
+                edge("d1", "c", "coder1", Some("dispatch")),
+                edge("d2", "c", "coder2", Some("dispatch")),
+            ],
+        ))
+        .is_err());
+        // verdictGate 必须搭配 stage；越界 stage 也被拒绝。
+        assert!(validate_graph(&sq(
+            vec![
+                commander(),
+                node("reviewer", "subagent", json!({ "agent": "reviewer", "verdictGate": true })),
+            ],
+            vec![edge("d1", "c", "reviewer", Some("dispatch"))],
+        ))
+        .is_err());
+        assert!(validate_graph(&sq(
+            vec![
+                commander(),
+                staged("coder", "coder", 100, false),
+            ],
+            vec![edge("d1", "c", "coder", Some("dispatch"))],
+        ))
+        .is_err());
     }
 
     #[test]

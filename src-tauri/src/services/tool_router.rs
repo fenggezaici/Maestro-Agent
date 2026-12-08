@@ -68,6 +68,8 @@ pub struct ResolvedSquad {
 pub struct ResolvedSquadMember {
     pub agent: String,
     pub required: bool,
+    pub stage: Option<u32>,
+    pub verdict_gate: bool,
     /// 军团内 Extension → 该成员的装配授权。
     pub grants: Vec<SubagentGrant>,
 }
@@ -685,6 +687,8 @@ impl ToolRouter {
                 .map(|member| ResolvedSquadMember {
                     agent: member.agent,
                     required: member.required,
+                    stage: member.stage,
+                    verdict_gate: member.verdict_gate,
                     grants: member
                         .grants
                         .into_iter()

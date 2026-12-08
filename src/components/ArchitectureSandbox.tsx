@@ -87,6 +87,8 @@ const MaestroNode = memo(function MaestroNode({ data, selected }: NodeProps<Sand
   const Icon = KIND_ICON[kind];
   const hasTarget = kind !== 'trigger';
   const squadMeta = data.squadMeta as { members: number } | undefined;
+  const stageNumber = data.stage as number | undefined;
+  const stageBadge = insideSquad && kind === 'subagent' && typeof stageNumber === 'number';
   const extDetail = detailForExtension(ext);
   const node = (
     <div className={`maestro-node kind-${kind} ${isAfter ? 'timing-after' : ''} ${selected ? 'selected' : ''} ${status ? `trace-${status}` : ''}`}>
@@ -96,9 +98,10 @@ const MaestroNode = memo(function MaestroNode({ data, selected }: NodeProps<Sand
         <span className="maestro-node-title">{title}</span>
       </div>
       {/* 徽标独立成行：head 右侧是 pass/fail 出口标签的绝对定位区，避免重叠。 */}
-      {(isAfter || status) && (
+      {(isAfter || status || stageBadge) && (
         <div className="maestro-node-badges">
           {isAfter && <span className="maestro-node-timing">{inherited ? '事后·继承' : '事后'}</span>}
+          {stageBadge && <span className="maestro-node-timing">阶段 {stageNumber}{data.verdictGate ? ' · 门禁' : ''}</span>}
           {status && <span className={`maestro-node-status status-${status}`}>{STATUS_LABEL[status]}</span>}
         </div>
       )}
@@ -306,6 +309,7 @@ const PropertyPanel = memo(function PropertyPanel({ node, known, effectiveAfter,
     set({ extension: { ...(data.extension as ExtensionData), ...patch } });
 
   const ext = data.extension as ExtensionData | undefined;
+  const stageNumber = data.stage as number | undefined;
   const mcpServer = ext?.kind === 'mcp' ? known.servers.find((item) => item.name === ext.target) : undefined;
 
   return (
@@ -523,14 +527,34 @@ const PropertyPanel = memo(function PropertyPanel({ node, known, effectiveAfter,
           <Field label="派发级别">
             <Choice label="派发级别" value={String(data.requirement ?? 'required')} onChange={(v) => set({ requirement: v as 'required' | 'optional' })}
               options={[
-                { value: 'required', label: '必选（指挥收尾前必须实际派发）' },
-                { value: 'optional', label: '可选（指挥按需派发）' },
+                { value: 'required', label: '必选（指挥收尾前必须完成/通过）' },
+                { value: 'optional', label: '可选（指挥按需派发，不阻塞后续阶段）' },
               ]} />
           </Field>
         )}
+        {insideSquad && <>
+          <Field label="阶段（可选）">
+            <input className="prop-input" type="number" min={1} max={99} step={1} value={stageNumber ?? ''}
+              placeholder="留空 = 旧式无顺序派发"
+              onChange={(event) => {
+                const raw = event.target.value;
+                if (!raw) {
+                  set({ stage: undefined, verdictGate: undefined });
+                  return;
+                }
+                const stage = Math.max(1, Math.min(99, Math.trunc(Number(raw))));
+                set({ stage: Number.isFinite(stage) ? stage : undefined });
+              }} />
+          </Field>
+          <label className="prop-check">
+            <input type="checkbox" checked={Boolean(data.verdictGate)} disabled={stageNumber === undefined}
+              onChange={(event) => set({ verdictGate: event.target.checked || undefined })} />
+            验收门禁（最终 verdict 必须 PASS）
+          </label>
+        </>}
         <p className="prop-note">
           {insideSquad
-            ? <>军团成员：用「派发」出口连向其他成员即成为指挥（至多一个）；扩展「装配」出口连入本成员 = 该成员的能力授权。{String(data.requirement ?? 'required') === 'required' ? '必选成员未派发会被逐轮追问，耗尽标注「编排违例」。' : ''}</>
+            ? <>军团成员：用「派发」出口连向其他成员即成为指挥（至多一个）；扩展「装配」出口连入本成员 = 该成员的能力授权。配置阶段后系统强制低阶段完成/通过才解锁高阶段；重跑低阶段会使高阶段验收失效。{String(data.requirement ?? 'required') === 'required' ? '必选成员未完成/通过会被逐轮追问，耗尽标注「编排违例」。' : ''}</>
             : <>装配终点：扩展节点用「通过」出口连入 = spawn_subagent(type={String(data.agent ?? '') || '…'}) 时子循环获得这些能力；
               触发器/条件连入 = 派发义务，命中触发链时本 run 必须先真实派发该类型。</>}
         </p>
@@ -586,7 +610,7 @@ const PropertyPanel = memo(function PropertyPanel({ node, known, effectiveAfter,
         </Field>
         <p className="prop-note">
           双击本节点进入子沙盘编排：成员（子智能体）「派发」出口连成「指挥→成员」树，扩展「装配」出口给单个成员授权。
-          有指挥 = 指挥嵌套派发成员；无指挥 = 全员并行。本节点是装配终点：主图扩展「通过」连入 = 全员共享授权；
+          有指挥 = 指挥嵌套派发成员；无指挥 = 全员并行。给成员配置阶段后形成系统强制的串行流水线（同阶段可并行）。本节点是装配终点：主图扩展「通过」连入 = 全员共享授权；
           触发器/条件连入 = 派发义务（如「提交计划前必须先派发本军团」）。
         </p>
         {upstream && upstream.some((src) => src.data.nodeType === 'extension') && (

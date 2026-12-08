@@ -81,8 +81,11 @@ export function sandboxFixtureExtensions(): KnownExtensions {
       { name: 'acceptance-checklist', description: '验收清单（项目级清单示例）', kind: 'skill', target: 'plan-review', tool: null, condition: 'required', params: {}, source: 'project', path: '<workspace>/.maestro/plugins/acceptance-checklist.json', error: null },
     ],
     agents: [
-      { name: 'explore', description: '只读代码调研：并行查找文件、证据路径与风险', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill'], hidden: false, source: 'builtin' },
-      { name: 'general', description: '只读分析总结：整理多来源信息并给出结论', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill'], hidden: false, source: 'builtin' },
+      { name: 'explore', description: '只读代码调研：并行查找文件、证据路径与风险', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill'], commandMode: 'readonly', hidden: false, source: 'builtin' },
+      { name: 'general', description: '只读分析总结：整理多来源信息并给出结论', category: '研究', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'load_skill'], commandMode: 'readonly', hidden: false, source: 'builtin' },
+      { name: 'coder', description: '编码实现：按任务最小修改、读写代码并自行验证', category: '交付', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'write_file', 'apply_patch', 'run_command'], commandMode: 'parent', hidden: false, source: 'builtin' },
+      { name: 'reviewer', description: '只读代码审查：检查正确性、回归风险与测试缺口', category: '交付', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'run_command'], commandMode: 'readonly', hidden: false, source: 'builtin' },
+      { name: 'tester', description: '测试验收：识别并执行项目验证命令，如实报告结果', category: '交付', mode: 'subagent', prompt: '', tools: ['read_file', 'list_dir', 'run_command'], commandMode: 'parent', hidden: false, source: 'builtin' },
     ] satisfies AgentDefinition[],
   };
 }

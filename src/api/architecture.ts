@@ -55,6 +55,10 @@ export interface GraphNodeData {
   squad?: string;
   /** 仅军团内成员（subagent）节点：必选/可选（默认 required）。 */
   requirement?: ExtensionRequirement;
+  /** 仅指挥型军团内 dispatch 目标：阶段号（1-99），同阶段成员可并行。 */
+  stage?: number;
+  /** 验收门禁：成员最终 verdict 必须 PASS 才算完成；必须搭配 stage。 */
+  verdictGate?: boolean;
 }
 
 export interface GraphNode {

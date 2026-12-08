@@ -119,6 +119,24 @@ try {
     assert.equal(await toggle.getAttribute('aria-expanded'), beforeExpanded);
   });
 
+  await check('delivery squad template exposes staged gated members in the sandbox', async () => {
+    await page.locator('.primary-navigation > button.navigation-item').nth(3).click();
+    await page.locator('.sandbox-root').waitFor({ timeout: 10_000 });
+    await page.getByRole('button', { name: /预置模板/ }).click();
+    await page.getByRole('button', { name: /示例：交付军团/ }).click();
+    const squadNode = page.locator('.react-flow__node', { hasText: 'delivery-team' }).first();
+    await squadNode.waitFor({ timeout: 5_000 });
+    await squadNode.dblclick();
+    await page.locator('.react-flow__node', { hasText: 'coder' }).first().waitFor({ timeout: 5_000 });
+    await page.locator('.react-flow__node', { hasText: '阶段 1' }).first().waitFor({ timeout: 5_000 });
+    await page.locator('.react-flow__node', { hasText: '阶段 2 · 门禁' }).first().waitFor({ timeout: 5_000 });
+    await page.locator('.react-flow__node', { hasText: '阶段 3 · 门禁' }).first().waitFor({ timeout: 5_000 });
+    await page.getByRole('button', { name: /校验/ }).click();
+    await page.locator('.sandbox-status').waitFor({ timeout: 5_000 });
+    assert.equal(await page.locator('.issue-error').count(), 0);
+    await page.locator('.primary-navigation > button.navigation-item').nth(0).click();
+  });
+
   await check('mode picker lists every mode', async () => {
     await page.getByLabel('由 Rust 强制执行').click();
     for (const label of ['计划', '代码', '确认', '自动']) {

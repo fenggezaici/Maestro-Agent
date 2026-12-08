@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 
 export type AgentSource = 'builtin' | 'global' | 'project';
 export type AgentScope = 'all' | 'global' | 'project';
+/** readonly：run_command 保持 Plan 式只读命令面；parent：显式继承父会话命令执行模式。 */
+export type AgentCommandMode = 'readonly' | 'parent';
 
 export interface AgentDefinition {
   name: string;
@@ -11,6 +13,7 @@ export interface AgentDefinition {
   model?: string | null;
   prompt: string;
   tools: string[];
+  commandMode?: AgentCommandMode;
   steps?: number | null;
   toolBudget?: number | null;
   hidden: boolean;

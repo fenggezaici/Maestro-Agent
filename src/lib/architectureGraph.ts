@@ -128,8 +128,10 @@ export function nodeSummary(node: SandboxNode | GraphNode): string {
       const after = ((data as { effectiveAfter?: boolean }).effectiveAfter ?? ext.timing === 'after') ? '事后验收 · ' : '';
       return `${after}${label} · ${ext.requirement === 'optional' ? '可选' : '必选'}`;
     }
-    case 'subagent':
-      return `type=${data.agent?.trim() || '（未配置）'} · 装配终点`;
+    case 'subagent': {
+      const stage = typeof data.stage === 'number' ? ` · 阶段 ${data.stage}${data.verdictGate ? ' · 门禁' : ''}` : '';
+      return `type=${data.agent?.trim() || '（未配置）'} · 装配终点${stage}`;
+    }
     case 'squad':
       return `军团 ${data.squad?.trim() || '（未配置）'} · spawn_subagent 可调用`;
   }
@@ -374,6 +376,12 @@ export function validateSquadDraft(name: string, nodes: SandboxNode[], edges: Sa
       else if (agent.length > 64 || !/^[A-Za-z0-9_-]+$/.test(agent)) {
         errors.push(`军团 ${name} 成员 ${node.id} 的 agent 名必须为字母/数字/-/_`);
       }
+      if (node.data.stage !== undefined && (!Number.isInteger(node.data.stage) || node.data.stage < 1 || node.data.stage > 99)) {
+        errors.push(`军团 ${name} 成员 ${node.id} 的 stage 必须是 1-99 的整数`);
+      }
+      if (node.data.verdictGate && node.data.stage === undefined) {
+        errors.push(`军团 ${name} 成员 ${node.id} 的 verdictGate 必须搭配 stage`);
+      }
     }
     if (node.data.nodeType === 'extension' && !node.data.extension?.target?.trim()) {
       errors.push(`军团 ${name} 扩展节点 ${node.id} 缺少 target`);
@@ -381,6 +389,36 @@ export function validateSquadDraft(name: string, nodes: SandboxNode[], edges: Sa
   }
   if (members === 0) errors.push(`军团 ${name} 没有成员子智能体`);
   if (members > 12) errors.push(`军团 ${name} 成员数超过 12 上限`);
+
+  const subagents = nodes.filter((node) => node.data.nodeType === 'subagent');
+  const coordinator = squadCoordinatorId(nodes, edges);
+  const stagedAnywhere = subagents.some((node) => node.data.stage !== undefined);
+  if (!coordinator && stagedAnywhere) {
+    errors.push(`军团 ${name} 无指挥时全员并行，不能配置 stage`);
+  } else if (coordinator && stagedAnywhere) {
+    const commanderNode = subagents.find((node) => node.id === coordinator);
+    if (commanderNode?.data.stage !== undefined || commanderNode?.data.verdictGate) {
+      errors.push(`军团 ${name} 的指挥自身不能配置 stage/verdictGate`);
+    }
+    const targetIds = new Set(edges
+      .filter((edge) => edge.source === coordinator && (edge.sourceHandle ?? '') === 'dispatch')
+      .map((edge) => edge.target));
+    const targets = subagents.filter((node) => targetIds.has(node.id));
+    const stagedTargets = targets.filter((node) => node.data.stage !== undefined);
+    if (stagedTargets.length === 0) {
+      errors.push(`军团 ${name} 的 stage 必须配置在 dispatch 目标成员上`);
+    } else if (stagedTargets.length !== targets.length) {
+      errors.push(`军团 ${name} 进入有序阶段模式后，所有 dispatch 目标成员都必须配置 stage`);
+    }
+    const stray = subagents.filter((node) => node.data.stage !== undefined && !targetIds.has(node.id)).map((node) => node.id);
+    if (stray.length) errors.push(`军团 ${name} 中未被 dispatch 指向的成员不能配置 stage：${stray.join('、')}`);
+    const seenAgents = new Set<string>();
+    for (const target of targets) {
+      const agent = target.data.agent?.trim() ?? '';
+      if (seenAgents.has(agent)) errors.push(`军团 ${name} 有序阶段模式不允许重复成员类型：${agent}`);
+      seenAgents.add(agent);
+    }
+  }
   for (const edge of edges) {
     const check = isSquadConnectionAllowed(nodes, edges.filter((item) => item.id !== edge.id), edge);
     if (!check.ok && check.reason !== '重复连线') errors.push(`军团 ${name} 边 ${edge.id}：${check.reason}`);
@@ -406,6 +444,15 @@ export function layoutSquadTree(nodes: SandboxNode[], edges: SandboxEdge[]): San
     for (const edge of edges) {
       if (edge.source !== id || (edge.sourceHandle ?? '') !== 'dispatch') continue;
       queue.push([edge.target, level + 1]);
+    }
+  }
+  // 有序军团按 stage 纵向分层（指挥固定 0 层）；旧式军团保持 BFS 深度。
+  const staged = nodes.some((node) => node.data.nodeType === 'subagent' && node.data.stage !== undefined);
+  if (staged && coordinator) {
+    for (const node of nodes) {
+      if (node.data.nodeType === 'subagent' && node.id !== coordinator && node.data.stage !== undefined) {
+        depth.set(node.id, node.data.stage);
+      }
     }
   }
   // 未在 dispatch 树上的成员放最后一层；扩展挂在最深成员层之下。
@@ -719,6 +766,8 @@ const stripEmpty = (data: GraphNodeData): GraphNodeData => {
   if (data.agent?.trim()) out.agent = data.agent.trim();
   if (data.squad?.trim()) out.squad = data.squad.trim();
   if (data.requirement) out.requirement = data.requirement;
+  if (typeof data.stage === 'number') out.stage = data.stage;
+  if (data.verdictGate) out.verdictGate = true;
   if (data.extension?.kind && data.extension.target?.trim()) {
     const ext = data.extension;
     out.extension = {
@@ -942,6 +991,31 @@ export const SANDBOX_TEMPLATES: SandboxTemplate[] = [
         nodes: [squad, ext],
         edges: [edge(ext, squad, 'pass')],
         squads: { 'research-team': squadSkeleton() },
+      };
+    },
+  },
+  {
+    id: 'delivery-team',
+    label: '示例：交付军团',
+    description: 'coder 编码 → reviewer 审查门禁 → tester 测试验收门禁；系统强制阶段顺序与重跑失效',
+    build: () => {
+      const squad = createNode('squad', at(200, 180), { squad: 'delivery-team' });
+      const commander = createNode('subagent', at(0, 0), { agent: 'general', requirement: 'required' });
+      const coder = createNode('subagent', at(0, 160), { agent: 'coder', requirement: 'required', stage: 1 });
+      const reviewer = createNode('subagent', at(0, 320), { agent: 'reviewer', requirement: 'required', stage: 2, verdictGate: true });
+      const tester = createNode('subagent', at(0, 480), { agent: 'tester', requirement: 'required', stage: 3, verdictGate: true });
+      const dispatch = (target: SandboxNode): SandboxEdge => ({
+        id: nextId(), source: commander.id, target: target.id, sourceHandle: 'dispatch', targetHandle: 'in', type: 'maestro',
+      });
+      return {
+        nodes: [squad],
+        edges: [],
+        squads: {
+          'delivery-team': {
+            nodes: [commander, coder, reviewer, tester],
+            edges: [dispatch(coder), dispatch(reviewer), dispatch(tester)],
+          },
+        },
       };
     },
   },

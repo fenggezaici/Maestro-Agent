@@ -88,6 +88,25 @@ describe('AgentsSettings', () => {
     }));
   });
 
+  it('edits command_mode independently from write tools and persists it', async () => {
+    const tester: AgentDefinition = { ...custom, name: 'tester', tools: ['read_file', 'run_command'], commandMode: 'readonly' };
+    mockList([...builtin, tester]);
+    render(<AgentsSettings preview={false} />);
+    const picker = await screen.findByLabelText('选择要配置的子智能体');
+    await waitFor(() => expect(screen.getByRole('option', { name: 'tester' })).toBeInTheDocument());
+    fireEvent.change(picker, { target: { value: 'tester' } });
+
+    const commandMode = screen.getByLabelText('命令执行能力');
+    expect(commandMode).toBeEnabled();
+    expect(commandMode).toHaveValue('readonly');
+    fireEvent.change(commandMode, { target: { value: 'parent' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('save_agent', {
+      scope: 'global',
+      agent: expect.objectContaining({ name: 'tester', commandMode: 'parent', tools: ['read_file', 'run_command'] }),
+    }));
+  });
+
   it('toggles the hidden disable flag and persists it on save', async () => {
     mockList([...builtin, custom]);
     render(<AgentsSettings preview={false} />);

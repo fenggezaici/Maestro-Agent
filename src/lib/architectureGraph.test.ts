@@ -376,6 +376,33 @@ describe('squad 军团（subnet 子沙盘）', () => {
     expect(validateSquadDraft('t', [c, m, ext], edges)).toEqual([]);
   });
 
+  it('validateSquadDraft：有序阶段模式校验 stage/gate/重复成员', () => {
+    const c = member('general');
+    const coder = createNode('subagent', at, { agent: 'coder', stage: 1 });
+    const reviewer = createNode('subagent', at, { agent: 'reviewer', stage: 2, verdictGate: true });
+    const edges: SandboxEdge[] = [
+      { id: 'd1', source: c.id, target: coder.id, sourceHandle: 'dispatch', targetHandle: 'in' },
+      { id: 'd2', source: c.id, target: reviewer.id, sourceHandle: 'dispatch', targetHandle: 'in' },
+    ];
+    expect(validateSquadDraft('t', [c, coder, reviewer], edges)).toEqual([]);
+
+    const missingStage = member('tester');
+    expect(validateSquadDraft('t', [c, coder, missingStage], [
+      edges[0],
+      { id: 'd3', source: c.id, target: missingStage.id, sourceHandle: 'dispatch', targetHandle: 'in' },
+    ]).some((error) => error.includes('都必须配置 stage'))).toBe(true);
+    expect(validateSquadDraft('t', [coder], []).some((error) => error.includes('无指挥'))).toBe(true);
+    const duplicate = createNode('subagent', at, { agent: 'coder', stage: 1 });
+    expect(validateSquadDraft('t', [c, coder, duplicate], [
+      edges[0],
+      { id: 'd4', source: c.id, target: duplicate.id, sourceHandle: 'dispatch', targetHandle: 'in' },
+    ]).some((error) => error.includes('重复成员类型'))).toBe(true);
+    const gateWithoutStage = createNode('subagent', at, { agent: 'reviewer', verdictGate: true });
+    expect(validateSquadDraft('t', [c, gateWithoutStage], [
+      { id: 'd5', source: c.id, target: gateWithoutStage.id, sourceHandle: 'dispatch', targetHandle: 'in' },
+    ]).some((error) => error.includes('verdictGate 必须搭配 stage'))).toBe(true);
+  });
+
   it('serialize/deserialize 往返保留 squads 与成员 requirement', () => {
     const sq = squadOf('team-1');
     const ext = createExtensionNode(at, { kind: 'skill', name: 's', target: 's', requirement: 'required' });
@@ -390,6 +417,18 @@ describe('squad 军团（subnet 子沙盘）', () => {
     const back = deserializeGraph(graph);
     expect(back.squads['team-1'].nodes[1].data.requirement).toBe('optional');
     expect(back.squads['team-1'].edges[0].sourceHandle).toBe('dispatch');
+  });
+
+  it('serialize/deserialize 往返保留成员 stage 与 verdictGate', () => {
+    const c = member('general');
+    const reviewer = createNode('subagent', at, { agent: 'reviewer', stage: 2, verdictGate: true });
+    const squadEdges: SandboxEdge[] = [{ id: 'd', source: c.id, target: reviewer.id, sourceHandle: 'dispatch', targetHandle: 'in' }];
+    const graph = serializeGraph([], [], { 'team-1': { nodes: [c, reviewer], edges: squadEdges } });
+    expect(graph.squads?.['team-1'].nodes[1].data.stage).toBe(2);
+    expect(graph.squads?.['team-1'].nodes[1].data.verdictGate).toBe(true);
+    const back = deserializeGraph(graph);
+    expect(back.squads['team-1'].nodes[1].data.stage).toBe(2);
+    expect(back.squads['team-1'].nodes[1].data.verdictGate).toBe(true);
   });
 
   it('validateDraft：squad 节点缺名/引用缺失/重名', () => {
@@ -416,6 +455,36 @@ describe('squad 军团（subnet 子沙盘）', () => {
     expect(y(c.id)).toBeLessThan(y(m1.id));
     expect(y(m1.id)).toBe(y(m2.id));
     expect(y(m1.id)).toBeLessThan(y(ext.id));
+  });
+
+  it('layoutSquadTree：有序军团按 stage 分层', () => {
+    const c = member('general');
+    const coder = createNode('subagent', at, { agent: 'coder', stage: 1 });
+    const reviewer = createNode('subagent', at, { agent: 'reviewer', stage: 2, verdictGate: true });
+    const tester = createNode('subagent', at, { agent: 'tester', stage: 3, verdictGate: true });
+    const edges: SandboxEdge[] = [coder, reviewer, tester].map((target, index) => ({
+      id: `d${index}`, source: c.id, target: target.id, sourceHandle: 'dispatch', targetHandle: 'in',
+    }));
+    const laid = layoutSquadTree([tester, reviewer, coder, c], edges);
+    const y = (id: string) => laid.find((node) => node.id === id)!.position.y;
+    expect(y(c.id)).toBeLessThan(y(coder.id));
+    expect(y(coder.id)).toBeLessThan(y(reviewer.id));
+    expect(y(reviewer.id)).toBeLessThan(y(tester.id));
+  });
+
+  it('delivery-team 预置模板：编码、审查、测试验收三段均通过校验', () => {
+    const built = SANDBOX_TEMPLATES.find((template) => template.id === 'delivery-team')!.build(SEED);
+    expect(built.nodes[0]?.data.squad).toBe('delivery-team');
+    const sub = built.squads?.['delivery-team'];
+    expect(sub).toBeDefined();
+    expect(validateSquadDraft('delivery-team', sub!.nodes, sub!.edges)).toEqual([]);
+    const byAgent = (agent: string) => sub!.nodes.find((node) => node.data.agent === agent);
+    expect(byAgent('coder')?.data.stage).toBe(1);
+    expect(byAgent('reviewer')?.data.stage).toBe(2);
+    expect(byAgent('reviewer')?.data.verdictGate).toBe(true);
+    expect(byAgent('tester')?.data.stage).toBe(3);
+    expect(byAgent('tester')?.data.verdictGate).toBe(true);
+    expect(sub!.edges.every((edge) => edge.sourceHandle === 'dispatch')).toBe(true);
   });
 
   it('squad-team 预置模板：主图 squad + 可选共享扩展，子图指挥 dispatch 必选成员', () => {
