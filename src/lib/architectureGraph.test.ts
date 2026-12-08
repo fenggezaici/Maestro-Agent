@@ -431,6 +431,41 @@ describe('squad 军团（subnet 子沙盘）', () => {
     expect(back.squads['team-1'].nodes[1].data.verdictGate).toBe(true);
   });
 
+  it('Rust IPC 载荷（显式 null）反序列化后老军团零误报', () => {
+    // 真实回归：Rust 序列化把缺失字段输出为显式 null，老军团从未配置 stage——
+    // null 必须被视为「未配置」，否则全部老军团幻影报错并阻塞保存。
+    const rustStyleNode = (id: string, agent: string) => ({
+      id,
+      type: 'subagent',
+      position: { x: 0, y: 0 },
+      data: {
+        targetDir: null, action: null, toolName: null, targetFile: null, updatePlan: null,
+        scope: null, timing: null, mode: null, denyRule: null, result: null, message: null,
+        extension: null, agent, squad: null, requirement: 'required', stage: null, verdictGate: null,
+      },
+    });
+    const graph = {
+      version: 1,
+      nodes: [],
+      edges: [],
+      squads: {
+        'team-1': {
+          nodes: [rustStyleNode('n1', 'general'), rustStyleNode('n2', 'explore')],
+          edges: [{ id: 'd', source: 'n1', target: 'n2', sourceHandle: 'dispatch', targetHandle: 'in' }],
+        },
+      },
+    } as never;
+    const back = deserializeGraph(graph);
+    const squad = back.squads['team-1'];
+    expect(squad.nodes[0].data.stage).toBeUndefined();
+    expect(squad.nodes[0].data.verdictGate).toBeUndefined();
+    expect(validateSquadDraft('team-1', squad.nodes, squad.edges)).toEqual([]);
+    // 序列化往返后 stage 键不存在（不会把 null 写回磁盘）。
+    const roundtrip = serializeGraph([], [], { 'team-1': { nodes: squad.nodes, edges: squad.edges } });
+    expect(roundtrip.squads?.['team-1'].nodes[0].data).not.toHaveProperty('stage');
+    expect(roundtrip.squads?.['team-1'].nodes[0].data).not.toHaveProperty('verdictGate');
+  });
+
   it('validateDraft：squad 节点缺名/引用缺失/重名', () => {
     const missing = squadOf('  ');
     expect(validateDraft([missing], [], SEED, {}).errors.some((e) => e.includes('缺少 squad'))).toBe(true);

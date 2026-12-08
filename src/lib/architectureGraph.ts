@@ -372,15 +372,16 @@ export function validateSquadDraft(name: string, nodes: SandboxNode[], edges: Sa
     if (node.data.nodeType === 'subagent') {
       members += 1;
       const agent = node.data.agent?.trim() ?? '';
+      const label = agent || node.id;
       if (!agent) errors.push(`军团 ${name} 成员 ${node.id} 缺少 agent 类型名`);
       else if (agent.length > 64 || !/^[A-Za-z0-9_-]+$/.test(agent)) {
-        errors.push(`军团 ${name} 成员 ${node.id} 的 agent 名必须为字母/数字/-/_`);
+        errors.push(`军团 ${name} 成员 ${label} 的 agent 名必须为字母/数字/-/_`);
       }
-      if (node.data.stage !== undefined && (!Number.isInteger(node.data.stage) || node.data.stage < 1 || node.data.stage > 99)) {
-        errors.push(`军团 ${name} 成员 ${node.id} 的 stage 必须是 1-99 的整数`);
+      if (node.data.stage != null && (!Number.isInteger(node.data.stage) || node.data.stage < 1 || node.data.stage > 99)) {
+        errors.push(`军团 ${name} 成员 ${label} 的 stage 必须是 1-99 的整数`);
       }
-      if (node.data.verdictGate && node.data.stage === undefined) {
-        errors.push(`军团 ${name} 成员 ${node.id} 的 verdictGate 必须搭配 stage`);
+      if (node.data.verdictGate && node.data.stage == null) {
+        errors.push(`军团 ${name} 成员 ${label} 的 verdictGate 必须搭配 stage`);
       }
     }
     if (node.data.nodeType === 'extension' && !node.data.extension?.target?.trim()) {
@@ -392,25 +393,25 @@ export function validateSquadDraft(name: string, nodes: SandboxNode[], edges: Sa
 
   const subagents = nodes.filter((node) => node.data.nodeType === 'subagent');
   const coordinator = squadCoordinatorId(nodes, edges);
-  const stagedAnywhere = subagents.some((node) => node.data.stage !== undefined);
+  const stagedAnywhere = subagents.some((node) => node.data.stage != null);
   if (!coordinator && stagedAnywhere) {
     errors.push(`军团 ${name} 无指挥时全员并行，不能配置 stage`);
   } else if (coordinator && stagedAnywhere) {
     const commanderNode = subagents.find((node) => node.id === coordinator);
-    if (commanderNode?.data.stage !== undefined || commanderNode?.data.verdictGate) {
+    if (commanderNode?.data.stage != null || commanderNode?.data.verdictGate) {
       errors.push(`军团 ${name} 的指挥自身不能配置 stage/verdictGate`);
     }
     const targetIds = new Set(edges
       .filter((edge) => edge.source === coordinator && (edge.sourceHandle ?? '') === 'dispatch')
       .map((edge) => edge.target));
     const targets = subagents.filter((node) => targetIds.has(node.id));
-    const stagedTargets = targets.filter((node) => node.data.stage !== undefined);
+    const stagedTargets = targets.filter((node) => node.data.stage != null);
     if (stagedTargets.length === 0) {
       errors.push(`军团 ${name} 的 stage 必须配置在 dispatch 目标成员上`);
     } else if (stagedTargets.length !== targets.length) {
       errors.push(`军团 ${name} 进入有序阶段模式后，所有 dispatch 目标成员都必须配置 stage`);
     }
-    const stray = subagents.filter((node) => node.data.stage !== undefined && !targetIds.has(node.id)).map((node) => node.id);
+    const stray = subagents.filter((node) => node.data.stage != null && !targetIds.has(node.id)).map((node) => node.data.agent?.trim() || node.id);
     if (stray.length) errors.push(`军团 ${name} 中未被 dispatch 指向的成员不能配置 stage：${stray.join('、')}`);
     const seenAgents = new Set<string>();
     for (const target of targets) {
@@ -447,10 +448,10 @@ export function layoutSquadTree(nodes: SandboxNode[], edges: SandboxEdge[]): San
     }
   }
   // 有序军团按 stage 纵向分层（指挥固定 0 层）；旧式军团保持 BFS 深度。
-  const staged = nodes.some((node) => node.data.nodeType === 'subagent' && node.data.stage !== undefined);
+  const staged = nodes.some((node) => node.data.nodeType === 'subagent' && node.data.stage != null);
   if (staged && coordinator) {
     for (const node of nodes) {
-      if (node.data.nodeType === 'subagent' && node.id !== coordinator && node.data.stage !== undefined) {
+      if (node.data.nodeType === 'subagent' && node.id !== coordinator && node.data.stage != null) {
         depth.set(node.id, node.data.stage);
       }
     }
@@ -785,12 +786,17 @@ const stripEmpty = (data: GraphNodeData): GraphNodeData => {
   return out;
 };
 
+/// Rust 序列化/手编 JSON 可能带显式 null——剔除后内存数据严格符合 `?:` 可选
+/// 类型契约（undefined 是唯一缺席态），校验/布局/属性面板的空值判断不被 null 愚弄。
+const cleanNodeData = (data: GraphNodeData): GraphNodeData =>
+  Object.fromEntries(Object.entries(data).filter(([, value]) => value != null)) as GraphNodeData;
+
 const deserializeNodes = (nodes: GraphNode[]): SandboxNode[] =>
   nodes.map((node) => ({
     id: node.id,
     type: 'maestro',
     position: node.position,
-    data: { ...node.data, nodeType: node.type },
+    data: { ...cleanNodeData(node.data), nodeType: node.type },
   }));
 
 const deserializeEdges = (edges: GraphEdge[]): SandboxEdge[] =>

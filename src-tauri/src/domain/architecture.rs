@@ -72,34 +72,51 @@ pub struct GraphPosition {
 #[serde(rename_all = "camelCase", default)]
 pub struct GraphNodeData {
     // Trigger
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<TriggerAction>,
     // Requirement
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub update_plan: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<SatisfyScope>,
     /// 事前（调用前必须满足）/ 事后（触发后必须完成验收）。默认 before。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timing: Option<GateTiming>,
     /// 挂起策略：仅 timing=after 有效。batch=欠账期间同类触发放行累积；
     /// strict=改一次必须审一次，同类触发也拦。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<GateMode>,
     // Restriction
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deny_rule: Option<String>,
     // Action
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<ActionResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     // Extension
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extension: Option<ExtensionData>,
     // Subagent 装配节点：绑定的子智能体类型名（如 explore/reviewer）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     // Squad 封装节点：引用的军团名（squads 键）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub squad: Option<String>,
     // 军团成员必选性：仅军团内 Subagent 节点使用（默认 required）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub requirement: Option<ExtensionRequirement>,
     // 军团成员阶段：仅指挥型军团内 dispatch 目标使用；同阶段可并行。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<u32>,
     // 验收门禁：成员最终 verdict 必须 PASS 才算该阶段完成。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict_gate: Option<bool>,
 }
 
@@ -228,17 +245,25 @@ pub enum GateMode {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExtensionData {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<ExtensionKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// MCP 具体工具名；缺省表示该 Server 任意工具。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub requirement: Option<ExtensionRequirement>,
     /// `run` 表示每轮 Run 内必须重新满足；默认 session 满足一次即可。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<SatisfyScope>,
     /// 事后模式：触发调用后必须实际调用本扩展完成验收。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timing: Option<GateTiming>,
     /// 仅 timing=after 有效：batch 放行同类触发累积，strict 连同类触发也拦。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<GateMode>,
     #[serde(default)]
     pub params: BTreeMap<String, String>,
@@ -4259,6 +4284,31 @@ mod tests {
             vec![edge("d1", "c", "coder", Some("dispatch"))],
         ))
         .is_err());
+    }
+
+    #[test]
+    fn none_fields_are_omitted_from_serialized_node_data() {
+        // 前端用 `!== undefined` 判断可选字段是否配置——None 序列化为显式 null 会被
+        // 误判为「已配置」（null !== undefined），老军团因此幻影报错。None 必须省略。
+        let data = GraphNodeData {
+            agent: Some("general".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&data).unwrap();
+        let object = json.as_object().unwrap();
+        assert!(!object.contains_key("stage"), "stage None 不得序列化为 null");
+        assert!(!object.contains_key("verdictGate"), "verdictGate None 不得序列化为 null");
+        assert!(!object.contains_key("targetDir"), "其他 None 字段同样不得输出 null");
+        assert_eq!(object.get("agent").and_then(|v| v.as_str()), Some("general"));
+        // 有值字段照常输出。
+        let staged = GraphNodeData {
+            stage: Some(2),
+            verdict_gate: Some(true),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&staged).unwrap();
+        assert_eq!(json["stage"], serde_json::json!(2));
+        assert_eq!(json["verdictGate"], serde_json::json!(true));
     }
 
     #[test]
