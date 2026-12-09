@@ -18,9 +18,9 @@
 
 | 能力 | 要点 |
 | --- | --- |
-| **架构沙盘（规则编排）** | React Flow 节点图取代 YAML/静态门禁：Trigger（modify/read/command/plan/any）→ Requirement/Restriction/扩展节点（Skill·MCP·插件，必选项要求真实调用）→ Action（Block/Warn/Remind + 自定义拦截语）。事前拦截、事后验收欠账（还清前其他实质操作被拦、Run 结束被追问）、多路 fail 汇入同一 Action 时逐条列出全部未满足项（merge 语义）。DAG 校验、项目+全局规则**双图合并生效**（同 id/同名军团项目覆盖全局，非整文件遮蔽）、`architecture_trace` 实时节点高亮；提示语留空自动按上游关卡派生、支持 `{call}`/`{target}` 占位符。`trigger/requirement|restriction --out/pass--> 子智能体/军团` 声明**派发义务**——命中触发链时须已真实 `spawn_subagent(type=名)`（spawn 自身满足不互锁），义务满足窗口可选 `run`（每 run 重派）/`session`（本会话一次即可）；`ask_user`/`spawn_subagent` 特殊通道同样过求值。工具栏 ⏸ **规则暂停**：运行态旁路全部求值与契约注入（不持久化、重启自动恢复），meta 行显示「⏸ 规则已暂停」徽标 |
+| **架构沙盘（规则编排）** | React Flow 节点图取代 YAML/静态门禁：Trigger（modify/read/command/plan/any）→ Requirement/Restriction/扩展节点（Skill·MCP·插件，必选项要求真实调用）→ Action（Block/Warn/Remind + 自定义拦截语）。事前拦截、事后验收欠账（还清前其他实质操作被拦、Run 结束被追问）、多路 fail 汇入同一 Action 时逐条列出全部未满足项（merge 语义）。DAG 校验、项目+全局规则**双图合并生效**（同 id/同名军团项目覆盖全局，非整文件遮蔽）、`architecture_trace` 实时节点高亮；提示语留空自动按上游关卡派生、支持 `{call}`/`{target}` 占位符。`trigger/requirement|restriction --out/pass--> 子智能体/军团` 声明**派发义务**——命中触发链时须已真实 `spawn_subagent(type=名)`（spawn 自身满足不互锁），义务满足窗口可选 `run`（每 run 重派）/`session`（本会话一次即可）；`ask_user`/`spawn_subagent` 特殊通道同样过求值。节点可声明**严格委托（writeIsolation）**：命中修改触发链时父循环写调用一律拦截，实现只能整体委派军团/子智能体内部循环完成——验收覆盖真实写出的代码；派发结局按 clean/violated/failed 机器落库，验收未过驱动重派（封顶 2 次）否则收尾被追问，耗尽须如实上报工具栏 ⏸ **规则暂停**：运行态旁路全部求值与契约注入（不持久化、重启自动恢复），meta 行显示「⏸ 规则已暂停」徽标 |
 | **子智能体装配** | 扩展节点 →「通过」出口 → 🤖 子智能体节点：声明 `spawn_subagent(type=…)` 时子循环获得的能力。必选绑定在子循环内强制真实调用（Skill 正文预注入 ≠ 已调用），未调完不能收尾，耗尽标注「装配违例」回父模型；可选只注入建议 |
-| **智能体军团（子沙盘）** | 🏰 军团节点双击进入内部子沙盘（Houdini subnet）：成员「派发」出口连成「指挥→成员」树，扩展「装配」出口给单个成员授权。`spawn_subagent(type=军团名)` 两态展开——有指挥=指挥嵌套派发（必选成员未派被追问，耗尽标注「编排违例」），无指挥=全员并行合并结果；主图扩展连军团=全员共享授权，扩展「装配」连指挥则仅指挥生效。**新拖入军团自带骨架**（general 指挥→必选 explore 成员），预置「示例：调研军团」模板可一键生成可跑子图；成员不可再派军团；成员可配置 `stage`（1–99）与 `verdictGate` 组成系统强制的有序交付流水线——同阶段可并行，低阶段必选成员未完成/未 PASS 时高阶段派发会被拒绝，重跑低阶段会使高阶段结论失效，同一成员最多尝试 3 次，超限或门禁未过会写入显式「编排违例」而非死循环；预置「示例：交付军团」模板可直接生成 coder→reviewer→tester |
+| **智能体军团（子沙盘）** | 🏰 军团节点双击进入内部子沙盘（Houdini subnet）：成员「派发」出口连成「指挥→成员」树，扩展「装配」出口给单个成员授权。`spawn_subagent(type=军团名)` 两态展开——有指挥=指挥嵌套派发（必选成员未派被追问，耗尽标注「编排违例」），无指挥=全员并行合并结果；主图扩展连军团=全员共享授权，扩展「装配」连指挥则仅指挥生效。**新拖入军团自带骨架**（general 指挥→必选 explore 成员），预置「示例：调研军团」模板可一键生成可跑子图；成员不可再派军团；成员可配置 `stage`（1–99）与 `verdictGate` 组成系统强制的有序交付流水线——同阶段可并行，低阶段必选成员未完成/未 PASS 时高阶段派发会被拒绝，重跑低阶段会使高阶段结论失效，同一成员最多尝试 3 次，超限或门禁未过会写入显式「编排违例」而非死循环；预置「示例：交付军团」模板默认开启严格委托并自带修改触发器连线，可一键生成 coder→reviewer→tester |
 | **Provider 聊天** | OpenAI 兼容/Anthropic SSE 统一适配；reasoning/content Rust 侧分类，经单一 `kernel-event` 通道下发（32ms 窗口合并同 key token，前端再按 40ms tick 合并调度——流式高峰期不饿死 invoke 与懒加载） |
 | **计划审批闭环** | Plan 模式通过 `exit_plan_mode` 提交结构化计划卡；pending 卡提供「修改计划 / 实施计划」。修改会回到 Plan 发起只读修订并事务性失效旧草案，实施会批准计划、强制切到 Code 并自动发起可审计的实施 run；批准、失效或停止源 run 后，卡片在原时间线位置折叠为可展开摘要 |
 | **任务计划可信度** | 步骤状态只信 `update_plan` 上报事实，run 完成不再自动补全剩余步骤；任务计划按 run 隔离，全部完成后隐藏卡片，避免把未验收工作显示成全完成 |
@@ -101,7 +101,7 @@ node scripts/e2e-desktop.mjs               # 真实 exe + WebDriver（含流式�
 cargo build --features tauri/test          # e2e-desktop 前置
 ```
 
-本地一键门禁：`corepack pnpm verify:fast` / `verify` / `verify:desktop`。
+本地一键门禁（与 GitHub Actions 同构，自动引导 MSVC 环境）：`corepack pnpm verify:fast`（仅前端）/ `verify`（前端测试+构建、clippy、cargo test、cargo build+headless CLI 冒烟、preview e2e）/ `verify:desktop`（追加 tauri/test 特性构建+真实 IPC 桌面 e2e）。注意 `pnpm ci` 命中 pnpm 内置安装命令而非门禁。
 
 ## 文档
 
