@@ -118,6 +118,10 @@ pub struct GraphNodeData {
     // 验收门禁：成员最终 verdict 必须 PASS 才算该阶段完成。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict_gate: Option<bool>,
+    // 严格委托：命中修改触发链时，父循环写调用一律拦截——实现只能在
+    // 军团/子智能体内部循环发生（子循环写入仍按 spawn 窗口满足）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_isolation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -348,6 +352,8 @@ pub struct HistoryEntry {
     pub tool: String,
     pub target: String,
     pub run_id: i64,
+    /// `spawn_outcome` 记录的派发结局：clean / violated / failed；其余工具为 None。
+    pub outcome: Option<String>,
 }
 
 /// 插件清单解析后的真实目标（声明式别名，不执行代码）。
@@ -1004,6 +1010,66 @@ pub fn deny_hit(needle: &str, hay: &str) -> bool {
         || hay.contains(&needle.replace('/', "\\"))
 }
 
+/// 严格委托重派封顶：允许的重派次数（首次派发 + 2 次重派 = 至多 3 次尝试）。
+pub const MAX_SQUAD_REDISPATCH: usize = 2;
+
+/// 严格委托节点集合：writeIsolation=true 且存在非扩展入边（派发义务成立）
+/// 的 squad/subagent 节点——重派封顶与收尾追问的作用范围。
+/// 返回 `(节点 id, 派发类型名)`：id 供画布 trace 高亮，名供结局前缀匹配。
+pub fn strict_isolation_nodes(graph: &ArchitectureGraph) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for node in &graph.nodes {
+        let kind = NodeKind::parse(&node.node_type);
+        if !matches!(kind, Some(NodeKind::Subagent | NodeKind::Squad)) {
+            continue;
+        }
+        if node.data.write_isolation != Some(true) {
+            continue;
+        }
+        let obliged = graph.edges.iter().any(|edge| {
+            edge.target == node.id
+                && graph.nodes.iter().any(|source| {
+                    source.id == edge.source
+                        && NodeKind::parse(&source.node_type) != Some(NodeKind::Extension)
+                })
+        });
+        if !obliged {
+            continue;
+        }
+        let name = match kind {
+            Some(NodeKind::Squad) => node.data.squad.as_deref(),
+            _ => node.data.agent.as_deref(),
+        };
+        if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+            if !out.iter().any(|(_, existing)| existing == name) {
+                out.push((node.id.clone(), name.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// run 窗口内某军团/子智能体类型尾部连续非 clean 结局数——clean 结局
+/// 重置计数；非 outcome 条目不参与。0 表示最近一次干净或从未完成。
+/// 用于严格委托的重派封顶与收尾门禁追问。
+pub fn consecutive_spawn_failures(history: &[HistoryEntry], run_id: i64, name: &str) -> usize {
+    let mut count = 0;
+    for entry in history.iter().rev() {
+        if entry.run_id != run_id || entry.tool != "spawn_outcome" {
+            continue;
+        }
+        if !path_matches(name, &entry.target) {
+            continue;
+        }
+        match entry.outcome.as_deref() {
+            Some("clean") => break,
+            Some(_) => count += 1,
+            None => {}
+        }
+    }
+    count
+}
+
 fn scope_hits(scope: SatisfyScope, entry: &HistoryEntry, run_id: i64) -> bool {
     match scope {
         SatisfyScope::Session => true,
@@ -1094,6 +1160,9 @@ struct Eval<'a> {
     triggers: HashMap<&'a str, Vec<GraphNodeData>>,
     /// 本轮用户消息（prompt 触发器在祖先判定中需要）。
     user_message: &'a str,
+    /// 本次调用是否发生在子智能体内部循环：严格委托下父循环写调用
+    /// 一律拦截，子循环写入仍按 spawn 窗口满足（军团内 coder 可写）。
+    in_child_loop: bool,
 }
 
 /// 有效事后关卡集合：事后语义沿 pass 出边向下游 Requirement/Extension 继承——
@@ -1578,17 +1647,24 @@ impl<'a> Eval<'a> {
                     // 纯 extension 入边 = 纯授权：求值透明，不拦截、不产生 trace 步骤。
                     None => (false, false, None, trace),
                     Some((name, label)) => {
+                        // 严格委托：父循环的写调用一律拦截，spawn 历史不再满足——
+                        // 实现只能在军团/子智能体内部循环发生，验收覆盖的才是
+                        // 真实写出的代码。子循环写入（军团内 coder）不受此限。
+                        let strict_write = node.data.write_isolation == Some(true)
+                            && WRITE_TOOLS.contains(&self.call.tool.as_str())
+                            && !self.in_child_loop;
                         // 义务窗口默认 run 级；节点显式 scope=session 时本
                         // 会话派过一次即放行（重型调研义务不被轻量任务反复触发）。
                         // 本调用本身就是满足义务的派发时视为已满足（any/prompt
                         // 触发链不自锁 spawn 调用本身）。
                         let run_window = node.data.scope != Some(SatisfyScope::Session);
-                        let spawned = self.history_has(
-                            (0, run_window),
-                            |tool| tool == "spawn_subagent",
-                            |target| path_matches(&name, target),
-                        ) || (self.call.tool == "spawn_subagent"
-                            && path_matches(&name, &self.call.target));
+                        let spawned = !strict_write
+                            && (self.history_has(
+                                (0, run_window),
+                                |tool| tool == "spawn_subagent",
+                                |target| path_matches(&name, target),
+                            ) || (self.call.tool == "spawn_subagent"
+                                && path_matches(&name, &self.call.target)));
                         if spawned {
                             trace.push(TraceStep {
                                 node_id: id.into(),
@@ -1608,7 +1684,13 @@ impl<'a> Eval<'a> {
                                 .filter(|text| !text.is_empty())
                                 .map(str::to_string)
                                 .unwrap_or_else(|| {
-                                    format!("先派发{label} {name} 完成调研，再继续当前操作")
+                                    if strict_write {
+                                        format!(
+                                            "禁止自行修改：将实施任务整体委派给{label} {name}（spawn_subagent type={name}）——由其在内部循环完成编码、审查与测试验收，验收覆盖的必须是军团内真实写出的代码。不要用纯调研/空跑派发应付义务；验收未通过须重派修复（封顶 2 次），仍失败则如实上报用户"
+                                        )
+                                    } else {
+                                        format!("先派发{label} {name} 完成调研，再继续当前操作")
+                                    }
                                 });
                             (true, false, Some(message), trace)
                         }
@@ -2175,6 +2257,7 @@ pub fn armed_obligations(
         after: &after,
         triggers: HashMap::new(),
         user_message,
+        in_child_loop: false,
     };
     collect_obligations(graph, &after)
         .iter()
@@ -2188,6 +2271,7 @@ pub fn armed_obligations(
 
 /// 主入口：先查事后欠账（Layer-B），再对每个命中的 Trigger 走图。
 /// 返回首个产生拦截的决定性结果；trace 为已评估路径的合并（去重），前端按 node_id 高亮。
+/// 父循环口径（`in_child_loop=false`）——测试与非委托场景的默认包装。
 pub fn evaluate(
     graph: &ArchitectureGraph,
     call: &PendingCall,
@@ -2195,6 +2279,21 @@ pub fn evaluate(
     run_id: i64,
     extensions: &ExtensionSnapshot,
     user_message: &str,
+) -> GraphDecision {
+    evaluate_scoped(graph, call, history, run_id, extensions, user_message, false)
+}
+
+/// 带循环层级的主入口：`in_child_loop` 标记调用是否发生在子智能体内部
+/// 循环——严格委托（writeIsolation）下父循环写调用一律拦截、子循环写入
+/// 仍按 spawn 窗口满足，其余语义与 `evaluate` 相同。
+pub fn evaluate_scoped(
+    graph: &ArchitectureGraph,
+    call: &PendingCall,
+    history: &[HistoryEntry],
+    run_id: i64,
+    extensions: &ExtensionSnapshot,
+    user_message: &str,
+    in_child_loop: bool,
 ) -> GraphDecision {
     let mut decision = GraphDecision::default();
     let after = effective_after_set(graph);
@@ -2235,6 +2334,7 @@ pub fn evaluate(
             .map(|node| (node.id.as_str(), trigger_ancestors(graph, &node.id)))
             .collect(),
         user_message,
+        in_child_loop,
     };
     let obligations = collect_obligations(graph, &after);
     let armed: Vec<&Obligation> = obligations
@@ -2528,6 +2628,7 @@ mod tests {
             tool: tool.into(),
             target: target.into(),
             run_id,
+            outcome: None,
         }
     }
     fn snapshot() -> ExtensionSnapshot {
@@ -4529,6 +4630,169 @@ mod tests {
             content: None,
         };
         assert!(evaluate(&g, &other, &[], 1, &snap, "").blocked);
+    }
+
+    /// 严格委托军团节点：writeIsolation=true 且带 trigger 入边。
+    fn strict_squad_node(id: &str, squad: &str) -> serde_json::Value {
+        node(id, "squad", json!({ "squad": squad, "writeIsolation": true }))
+    }
+
+    #[test]
+    fn strict_write_isolation_parent_write_blocked_despite_spawn() {
+        // 严格委托：父循环写调用一律拦截——spawn 历史不再满足义务。
+        // 这是「验收先于编码」反转漏洞的核心修复：实现只能在军团内部发生。
+        let g = graph_with_squads(
+            vec![
+                node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
+                strict_squad_node("sq", "team"),
+            ],
+            vec![edge("e1", "t", "sq", Some("out"))],
+            json!({ "team": squad_json(vec![member_node("m", "explore", true)], vec![]) }),
+        );
+        validate_graph(&g).unwrap();
+        let snap = snapshot();
+        let spawned = [history("spawn_subagent", "team/实施任务", 1)];
+        // 父循环（in_child_loop=false）：即便本 run 已派发，写调用仍被拦。
+        let hit = evaluate(&g, &write_call("src/a.ts", "x"), &spawned, 1, &snap, "");
+        assert!(hit.matched && hit.blocked);
+        let message = hit.message.unwrap();
+        assert!(
+            message.contains("禁止自行修改") && message.contains("team"),
+            "严格委托消息应指向委派语义：{message}"
+        );
+        // 未派发时同样拦截（语义一致，文案同口径）。
+        assert!(evaluate(&g, &write_call("src/a.ts", "x"), &[], 1, &snap, "").blocked);
+    }
+
+    #[test]
+    fn strict_write_isolation_child_loop_write_passes_with_spawn() {
+        // 子循环写入不受严格委托限制：军团内 coder 的写码是合法通道——
+        // 验收覆盖的正是这些内部真实产出。窗口满足沿用 spawn 记录语义。
+        let g = graph_with_squads(
+            vec![
+                node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
+                strict_squad_node("sq", "team"),
+            ],
+            vec![edge("e1", "t", "sq", Some("out"))],
+            json!({ "team": squad_json(vec![member_node("m", "explore", true)], vec![]) }),
+        );
+        validate_graph(&g).unwrap();
+        let snap = snapshot();
+        let spawned = [history("spawn_subagent", "team/实施任务", 1)];
+        // 子循环（in_child_loop=true）+ 本 run 已在派军团 → 放行。
+        let ok = evaluate_scoped(&g, &write_call("src/a.ts", "x"), &spawned, 1, &snap, "", true);
+        assert!(ok.matched && !ok.blocked);
+        // 子循环但未派发 → 仍被拦（义务对子循环同样成立，只是满足口径不变）。
+        assert!(evaluate_scoped(&g, &write_call("src/a.ts", "x"), &[], 1, &snap, "", true).blocked);
+    }
+
+    #[test]
+    fn non_strict_obligation_spawn_still_satisfies() {
+        // 未开严格委托（缺省/显式 false）：传统调研语义不变——派过即放行。
+        for flag in [serde_json::json!(null), serde_json::json!(false)] {
+            let mut data = json!({ "squad": "team" });
+            if !flag.is_null() {
+                data["writeIsolation"] = flag;
+            }
+            let g = graph_with_squads(
+                vec![
+                    node("t", "trigger", json!({"action":"modify","targetDir":"src"})),
+                    node("sq", "squad", data),
+                ],
+                vec![edge("e1", "t", "sq", Some("out"))],
+                json!({ "team": squad_json(vec![member_node("m", "explore", true)], vec![]) }),
+            );
+            validate_graph(&g).unwrap();
+            let snap = snapshot();
+            let spawned = [history("spawn_subagent", "team/调研", 1)];
+            assert!(!evaluate(&g, &write_call("src/a.ts", "x"), &spawned, 1, &snap, "").blocked);
+        }
+    }
+
+    #[test]
+    fn strict_write_isolation_only_applies_to_write_calls() {
+        // 严格委托只拦写调用：读/问等非写调用命中时仍按传统义务语义。
+        let g = graph_with_squads(
+            vec![
+                node("t", "trigger", json!({"action":"any"})),
+                strict_squad_node("sq", "team"),
+            ],
+            vec![edge("e1", "t", "sq", Some("out"))],
+            json!({ "team": squad_json(vec![member_node("m", "explore", true)], vec![]) }),
+        );
+        validate_graph(&g).unwrap();
+        let snap = snapshot();
+        let spawned = [history("spawn_subagent", "team/x", 1)];
+        let read = PendingCall {
+            tool: "read_file".into(),
+            target: "src/a.ts".into(),
+            content: None,
+        };
+        // 非写调用：spawn 记录照常满足（读链路不被严格委托误伤）。
+        assert!(!evaluate(&g, &read, &spawned, 1, &snap, "").blocked);
+    }
+
+    #[test]
+    fn consecutive_spawn_failures_trailing_count_and_clean_reset() {
+        let outcome = |outcome: &str, run_id: i64| HistoryEntry {
+            tool: "spawn_outcome".into(),
+            target: "team/任务".into(),
+            run_id,
+            outcome: Some(outcome.into()),
+        };
+        // 无记录 → 0
+        assert_eq!(consecutive_spawn_failures(&[], 1, "team"), 0);
+        // 尾部连续 violated/failed 计数；clean 截断重置
+        let hist = vec![
+            outcome("violated", 1),
+            outcome("clean", 1),
+            outcome("failed", 1),
+            outcome("violated", 1),
+        ];
+        assert_eq!(consecutive_spawn_failures(&hist, 1, "team"), 2);
+        // 最新一条 clean → 0
+        let mut reset = hist.clone();
+        reset.push(outcome("clean", 1));
+        assert_eq!(consecutive_spawn_failures(&reset, 1, "team"), 0);
+        // run 窗口隔离：别 run 的失败不计
+        assert_eq!(consecutive_spawn_failures(&[outcome("failed", 9)], 1, "team"), 0);
+        // 类型前缀隔离：别的军团结局不影响
+        let other = HistoryEntry {
+            tool: "spawn_outcome".into(),
+            target: "other/x".into(),
+            run_id: 1,
+            outcome: Some("failed".into()),
+        };
+        assert_eq!(consecutive_spawn_failures(&[other], 1, "team"), 0);
+        // 前缀匹配：delivery-team 命中 delivery-team/描述
+        assert_eq!(consecutive_spawn_failures(&[outcome("violated", 1)], 1, "team"), 1);
+    }
+
+    #[test]
+    fn strict_isolation_nodes_scan_requires_obligation_and_flag() {
+        // 只收集 writeIsolation=true 且非扩展入边成立的节点。
+        let g = graph_with_squads(
+            vec![
+                node("t", "trigger", json!({"action":"modify"})),
+                strict_squad_node("sq", "team"),
+                // 开了严格但没有义务入边 → 不收集
+                strict_squad_node("sq2", "lone"),
+                // 有义务入边但没开严格 → 不收集
+                squad_node("sq3", "legacy"),
+            ],
+            vec![
+                edge("e1", "t", "sq", Some("out")),
+                edge("e2", "t", "sq3", Some("out")),
+            ],
+            json!({
+                "team": squad_json(vec![member_node("m", "explore", true)], vec![]),
+                "lone": squad_json(vec![member_node("m2", "explore", true)], vec![]),
+                "legacy": squad_json(vec![member_node("m3", "explore", true)], vec![]),
+            }),
+        );
+        let nodes = strict_isolation_nodes(&g);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].1, "team");
     }
 
     #[test]

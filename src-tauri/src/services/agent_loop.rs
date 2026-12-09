@@ -1629,6 +1629,23 @@ fn stage_verdict(text: &str) -> Option<bool> {
     }
 }
 
+/// 派发结局分类：failed=失败/取消；violated=契约违例（装配欠账/必选成员
+/// 未派/阶段门禁未过）；clean=其余完成。严格委托的重派封顶据此计数。
+fn spawn_outcome_label(
+    status: SubagentStatus,
+    grants_violated: bool,
+    members_violated: bool,
+    stage_violated: bool,
+) -> &'static str {
+    if matches!(status, SubagentStatus::Failed | SubagentStatus::Cancelled) {
+        "failed"
+    } else if grants_violated || members_violated || stage_violated {
+        "violated"
+    } else {
+        "clean"
+    }
+}
+
 fn stage_gate_contract(prompt: &str) -> String {
     format!(
         "{prompt}\n\n【阶段门禁契约】你是本军团的验收门禁。只有不存在阻断问题且验收证据充分时才可通过。最终回复的最后一个非空行必须严格是以下两行之一，且全文只能出现一次：\nMAESTRO_STAGE_VERDICT: PASS\nMAESTRO_STAGE_VERDICT: FAIL\n不要把该标记放入代码块；缺失或格式错误都会按未通过处理。"
@@ -1889,8 +1906,8 @@ pub(crate) async fn run_subagent(
     if let Some(squad) = &squad {
         if squad.coordinator.is_none() {
             // 并行军团：无指挥——本调用 fan-out 全部成员，结果合并为一条。
-            return run_squad_parallel(
-                kernel,
+            let result = run_squad_parallel(
+                kernel.clone(),
                 config,
                 session_id,
                 run_id,
@@ -1901,6 +1918,14 @@ pub(crate) async fn run_subagent(
                 parent_mode,
             )
             .await;
+            kernel
+                .record_spawn_outcome(
+                    run_id,
+                    &format!("{subagent_type}/{description}"),
+                    if result.is_ok() { "clean" } else { "failed" },
+                )
+                .await;
+            return result;
         }
     }
     let (definition, squad) = match (agent_def, squad) {
@@ -2714,6 +2739,18 @@ pub(crate) async fn run_subagent(
         ));
     }
 
+    // 派发结局落库：严格委托的结果感知——验收是否干净通过不再依赖父模型
+    // 读摘要文本，重派封顶与收尾门禁追问据此机器判定。每次完成的调用恰好一条；
+    // 中途崩溃（未达收尾）不留结局，不计入封顶。
+    let outcome_label = spawn_outcome_label(
+        status,
+        !pending_grants.is_empty(),
+        !pending_members.is_empty(),
+        !stage_state.violations.is_empty(),
+    );
+    kernel
+        .record_spawn_outcome(run_id, &format!("{subagent_type}/{description}"), outcome_label)
+        .await;
     let _ = kernel
         .finish_subagent(
             &subagent_id,
@@ -3978,6 +4015,35 @@ mod tests {
             None
         );
         assert_eq!(stage_verdict("没有标记"), None);
+    }
+
+    #[test]
+    fn spawn_outcome_label_classification() {
+        // failed/cancelled 优先于一切违例；任一契约违例即 violated；其余 clean。
+        assert_eq!(
+            spawn_outcome_label(SubagentStatus::Failed, false, false, false),
+            "failed"
+        );
+        assert_eq!(
+            spawn_outcome_label(SubagentStatus::Cancelled, true, true, true),
+            "failed"
+        );
+        assert_eq!(
+            spawn_outcome_label(SubagentStatus::Completed, true, false, false),
+            "violated"
+        );
+        assert_eq!(
+            spawn_outcome_label(SubagentStatus::Completed, false, true, false),
+            "violated"
+        );
+        assert_eq!(
+            spawn_outcome_label(SubagentStatus::Completed, false, false, true),
+            "violated"
+        );
+        assert_eq!(
+            spawn_outcome_label(SubagentStatus::Completed, false, false, false),
+            "clean"
+        );
     }
 
     #[test]

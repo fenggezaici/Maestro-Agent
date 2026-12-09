@@ -599,6 +599,12 @@ const PropertyPanel = memo(function PropertyPanel({ node, known, effectiveAfter,
                   { value: 'session', label: '每会话（本会话派发一次即可）' },
                 ]} />
             </Field>
+            <label className="prop-check">
+              <input type="checkbox" checked={Boolean(data.writeIsolation)}
+                onChange={(event) => set({ writeIsolation: event.target.checked || undefined })} />
+              严格委托（写入只能在内部循环发生）
+            </label>
+            <p className="prop-note">开启后：命中修改触发链时你的写调用一律被拦截，实现必须整体委派——由内部 coder 写码、reviewer/tester 验收真实产出；验收未通过须重派（封顶 2 次），耗尽须如实上报。关闭则退回「派过一次即放行」的调研语义。</p>
           </div>
         )}
       </>}
@@ -654,6 +660,12 @@ const PropertyPanel = memo(function PropertyPanel({ node, known, effectiveAfter,
                   { value: 'session', label: '每会话（本会话派发一次即可）' },
                 ]} />
             </Field>
+            <label className="prop-check">
+              <input type="checkbox" checked={Boolean(data.writeIsolation)}
+                onChange={(event) => set({ writeIsolation: event.target.checked || undefined })} />
+              严格委托（写入只能在内部循环发生）
+            </label>
+            <p className="prop-note">开启后：命中修改触发链时你的写调用一律被拦截，实现必须整体委派——由内部 coder 写码、reviewer/tester 验收真实产出；验收未通过须重派（封顶 2 次），耗尽须如实上报。关闭则退回「派过一次即放行」的调研语义。</p>
           </div>
         )}
       </>}

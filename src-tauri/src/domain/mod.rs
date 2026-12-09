@@ -37,14 +37,16 @@ pub use approval::{
     MAX_RULE_PATTERN_CHARS,
 };
 pub use architecture::{
-    armed_obligations, describe_obligation, effective_after_set, evaluate as evaluate_architecture,
+    armed_obligations, consecutive_spawn_failures, describe_obligation, effective_after_set,
+    evaluate as evaluate_architecture, evaluate_scoped,
     merge_graphs, obligation_trigger_ancestors, optional_extensions, parse_graph, path_matches,
+    strict_isolation_nodes,
     required_extensions, squad_bindings, squad_plan, subagent_bindings, trigger_ancestors,
     validate_graph, ActionResult, ArchitectureGraph, ArmedObligation, BoundExtension,
     ExtensionData, ExtensionKind, ExtensionRequirement, ExtensionSnapshot, GateMode, GateTiming,
     GraphDecision, GraphEdge, GraphNode, GraphNodeData, GraphPosition, HistoryEntry, NodeKind,
     PendingCall, ResolvedPlugin, SatisfyScope, SquadGraph, SquadMember, SquadPlan, TraceStatus,
-    TraceStep, TriggerAction, GRAPH_VERSION, RULES_FILE_NAME,
+    TraceStep, TriggerAction, GRAPH_VERSION, MAX_SQUAD_REDISPATCH, RULES_FILE_NAME,
 };
 pub use branch::{filter_detail_to_branch, visible_run_ids};
 pub use change::{

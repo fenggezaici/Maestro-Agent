@@ -1516,6 +1516,15 @@ impl Kernel {
             .await;
     }
 
+    /// 派发结局落库：target 与 spawn 历史同构（`type/description`），
+    /// outcome ∈ clean/violated/failed——重派封顶与收尾门禁的机器依据。
+    pub(crate) async fn record_spawn_outcome(&self, run_id: i64, target: &str, outcome: &str) {
+        let _ = self
+            .database
+            .record_spawn_outcome(run_id, target.to_string(), outcome.to_string())
+            .await;
+    }
+
     /// The only registered tool dispatcher. No frontend-selected effect or arbitrary SQL/path.
     /// Exercised by the kernel test suite; the agent loop uses execute_model_tool.
     #[allow(dead_code)]
@@ -2514,6 +2523,7 @@ impl Kernel {
                             tool: prior_tool.clone(),
                             target: ToolRouter::history_target(prior_tool, prior_args),
                             run_id,
+                            outcome: None,
                         });
                     }
                     let decision = self
@@ -2526,6 +2536,7 @@ impl Kernel {
                             run_id,
                             run_root.as_deref(),
                             run.prompt.as_str(),
+                            subagent_id.is_some(),
                         )
                         .await;
                     self.emit_architecture_trace(
@@ -2688,6 +2699,7 @@ impl Kernel {
                                 tool: tool.clone(),
                                 target: ToolRouter::history_target(tool, arguments_json),
                                 run_id,
+                                outcome: None,
                             });
                         }
                         results.push(result);
@@ -2812,6 +2824,7 @@ impl Kernel {
                             tool: tool.clone(),
                             target: ToolRouter::history_target(tool, arguments_json),
                             run_id,
+                            outcome: None,
                         });
                     }
                     results.push(result);
@@ -2859,6 +2872,7 @@ impl Kernel {
                             tool: tool.clone(),
                             target: ToolRouter::history_target(tool, arguments_json),
                             run_id,
+                            outcome: None,
                         });
                     }
                     results.push(result);
@@ -2909,6 +2923,7 @@ impl Kernel {
                 run_id,
                 run_root,
                 user_message,
+                subagent_id.is_some(),
             )
             .await;
         self.emit_architecture_trace(run_id, session_id, subagent_id, tool, target, &decision)
@@ -2955,6 +2970,8 @@ impl Kernel {
             .await
             .unwrap_or_default();
         let target = ToolRouter::history_target(tool, arguments_json);
+        // 特殊通道只服务父循环（子循环成员派发走 run_subagent 内部路径），
+        // 且 spawn/ask_user/exit_plan 均非写调用——in_child_loop 恒 false。
         let decision = self
             .router
             .architecture_decision(
@@ -2965,12 +2982,37 @@ impl Kernel {
                 run_id,
                 run_root.as_deref(),
                 user_message,
+                false,
             )
             .await;
         self.emit_architecture_trace(run_id, session_id, None, tool, &target, &decision)
             .await;
         if decision.blocked {
             return Err(Self::architecture_reason(&decision));
+        }
+        // 严格委托重派封顶：连续非 clean 结局耗尽重派次数后拒绝再次派发——
+        // 验收失败的死循环在机器层终止，剩余选择是如实上报用户。
+        if tool == "spawn_subagent" {
+            let spawn_type = serde_json::from_str::<serde_json::Value>(arguments_json)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("subagent_type")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "explore".into());
+            let strict = self.router.strict_isolation_nodes().await;
+            if strict.iter().any(|(_, name)| name == &spawn_type) {
+                let failures =
+                    crate::domain::consecutive_spawn_failures(&history, run_id, &spawn_type);
+                if failures > crate::domain::MAX_SQUAD_REDISPATCH {
+                    return Err(format!(
+                        "军团/子智能体 {spawn_type} 已连续 {failures} 次验收未通过或编排违例，重派上限（{} 次）耗尽：请在最终答复中向用户如实上报验收未通过及失败原因，不要继续重派",
+                        crate::domain::MAX_SQUAD_REDISPATCH
+                    ));
+                }
+            }
         }
         Ok(decision.reminder)
     }
@@ -3058,10 +3100,24 @@ impl Kernel {
             .session_tool_history(session_id)
             .await
             .unwrap_or_default();
-        let outstanding = self
+        let mut outstanding = self
             .router
             .architecture_outstanding(&history, run_id, run_root, user_message)
             .await;
+        // 严格委托验收追问：最近一次派发结局非 clean 且重派未超封顶——
+        // 验收未通过前不许收尾交差；超封顶后 spawn 通道已拒绝，不再追问。
+        for (node_id, name) in self.router.strict_isolation_nodes().await {
+            let failures = crate::domain::consecutive_spawn_failures(&history, run_id, &name);
+            if (1..=crate::domain::MAX_SQUAD_REDISPATCH).contains(&failures) {
+                let remaining = crate::domain::MAX_SQUAD_REDISPATCH - failures + 1;
+                outstanding.push(ArmedObligation {
+                    node_id,
+                    message: format!(
+                        "军团/子智能体 {name} 验收未通过或编排违例（连续 {failures} 次）：须重派修复（还可重派 {remaining} 次）；重派耗尽后须在最终答复中向用户如实上报验收未通过"
+                    ),
+                });
+            }
+        }
         if !outstanding.is_empty() {
             let decision = GraphDecision {
                 matched: true,

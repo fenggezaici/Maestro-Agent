@@ -130,10 +130,11 @@ export function nodeSummary(node: SandboxNode | GraphNode): string {
     }
     case 'subagent': {
       const stage = typeof data.stage === 'number' ? ` · 阶段 ${data.stage}${data.verdictGate ? ' · 门禁' : ''}` : '';
-      return `type=${data.agent?.trim() || '（未配置）'} · 装配终点${stage}`;
+      const isolation = data.writeIsolation ? ' · 严格委托' : '';
+      return `type=${data.agent?.trim() || '（未配置）'} · 装配终点${stage}${isolation}`;
     }
     case 'squad':
-      return `军团 ${data.squad?.trim() || '（未配置）'} · spawn_subagent 可调用`;
+      return `军团 ${data.squad?.trim() || '（未配置）'} · spawn_subagent 可调用${data.writeIsolation ? ' · 严格委托' : ''}`;
   }
 }
 
@@ -1003,9 +1004,10 @@ export const SANDBOX_TEMPLATES: SandboxTemplate[] = [
   {
     id: 'delivery-team',
     label: '示例：交付军团',
-    description: 'coder 编码 → reviewer 审查门禁 → tester 测试验收门禁；系统强制阶段顺序与重跑失效',
+    description: '严格委托：修改一律委派军团——coder 内部编码 → reviewer 审查门禁 → tester 测试验收门禁；系统强制阶段顺序与重跑失效',
     build: () => {
-      const squad = createNode('squad', at(200, 180), { squad: 'delivery-team' });
+      const trigger = createNode('trigger', at(-80, 180), { action: 'modify' });
+      const squad = createNode('squad', at(200, 180), { squad: 'delivery-team', writeIsolation: true });
       const commander = createNode('subagent', at(0, 0), { agent: 'general', requirement: 'required' });
       const coder = createNode('subagent', at(0, 160), { agent: 'coder', requirement: 'required', stage: 1 });
       const reviewer = createNode('subagent', at(0, 320), { agent: 'reviewer', requirement: 'required', stage: 2, verdictGate: true });
@@ -1014,8 +1016,8 @@ export const SANDBOX_TEMPLATES: SandboxTemplate[] = [
         id: nextId(), source: commander.id, target: target.id, sourceHandle: 'dispatch', targetHandle: 'in', type: 'maestro',
       });
       return {
-        nodes: [squad],
-        edges: [],
+        nodes: [trigger, squad],
+        edges: [edge(trigger, squad, 'out')],
         squads: {
           'delivery-team': {
             nodes: [commander, coder, reviewer, tester],

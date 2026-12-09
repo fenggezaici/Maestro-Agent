@@ -1841,6 +1841,27 @@ impl Database {
         .await
     }
 
+    /// 派发结局落库（`spawn_outcome`）：严格委托的结果感知——验收是否干净
+    /// 通过不再靠父模型读摘要文本，而是机器可查的 outcome 字段。
+    pub async fn record_spawn_outcome(
+        &self,
+        run_id: i64,
+        target: String,
+        outcome: String,
+    ) -> AppResult<()> {
+        self.call(move |connection| {
+            let detail = serde_json::json!({ "tool": "spawn_outcome", "target": target, "outcome": outcome }).to_string();
+            connection
+                .execute(
+                    "INSERT INTO audit (run_id, action, detail) VALUES (?1, 'tool_history', ?2)",
+                    params![run_id, detail],
+                )
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// 一个 Session 跨全部 Run 的成功调用历史（架构 Requirement/Extension
     /// 满足度判定用）；子智能体的调用不写入父 Session。
     pub async fn session_tool_history(
@@ -1872,6 +1893,10 @@ impl Database {
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
                             .to_string(),
+                        outcome: parsed
+                            .get("outcome")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
                     })
                 })
                 .map_err(db_error)?;

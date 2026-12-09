@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use crate::{
     adapters::{db::Database, fs},
     domain::{
-        armed_obligations, effective_after_set, evaluate_architecture, merge_file_changes,
+        armed_obligations, effective_after_set, evaluate_scoped, merge_file_changes,
         optional_extensions, policy, required_extensions, trigger_ancestors, validate_plan_steps,
         AppResult, ArchitectureGraph, ArmedObligation, ExtensionKind, ExtensionSnapshot,
         GraphDecision, HistoryEntry, Mode, PendingCall, PlanStep, PluginKind, ResolvedPlugin,
@@ -506,6 +506,23 @@ impl ToolRouter {
         state.graph.is_some() || state.error.is_some()
     }
 
+    /// 严格委托（writeIsolation + 派发义务成立）节点集合：`(节点 id, 类型名)`。
+    /// 重派封顶与收尾追问的作用范围；暂停态/无图返回空。
+    pub async fn strict_isolation_nodes(&self) -> Vec<(String, String)> {
+        if self
+            .architecture_paused
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        let state = self.architecture.lock().await;
+        state
+            .graph
+            .as_ref()
+            .map(crate::domain::strict_isolation_nodes)
+            .unwrap_or_default()
+    }
+
     pub fn set_architecture_paused(&self, paused: bool) {
         self.architecture_paused
             .store(paused, std::sync::atomic::Ordering::Relaxed);
@@ -730,7 +747,8 @@ impl ToolRouter {
     }
 
     /// 工具执行前的架构判定。`history` 为「本会话已成功 + 本批次乐观」的
-    /// 调用历史；`run_id` 用于 `scope: run` 节点判定。
+    /// 调用历史；`run_id` 用于 `scope: run` 节点判定。`in_child_loop` 标记
+    /// 调用是否发生在子智能体内部循环（严格委托写隔离的分叉点）。
     #[allow(clippy::too_many_arguments)]
     pub async fn architecture_decision(
         &self,
@@ -741,6 +759,7 @@ impl ToolRouter {
         run_id: i64,
         workspace_root: Option<&Path>,
         user_message: &str,
+        in_child_loop: bool,
     ) -> GraphDecision {
         let (graph, error) = {
             let state = self.architecture.lock().await;
@@ -773,7 +792,15 @@ impl ToolRouter {
             content: Self::simulated_content(workspace_root, tool, &arguments),
         };
         let snapshot = self.extension_snapshot(workspace_root).await;
-        evaluate_architecture(&graph, &call, history, run_id, &snapshot, user_message)
+        evaluate_scoped(
+            &graph,
+            &call,
+            history,
+            run_id,
+            &snapshot,
+            user_message,
+            in_child_loop,
+        )
     }
 
     /// Run 末欠账查询：会话历史中仍挂着未验收的事后义务。
@@ -2178,7 +2205,26 @@ impl ToolRouter {
                         if !optional.is_empty() {
                             line.push_str(&format!("（可选：{}）", optional.join("、")));
                         }
-                        line.push_str("。成员只读并返回摘要给指挥；必选成员未实际派发会在结果中标注编排违例。");
+                        line.push_str("。成员能力由各自 agent 定义决定（编码型成员可写文件），各自返回摘要给指挥；必选成员未实际派发会在结果中标注编排违例。");
+                        if plan.members.iter().any(|m| m.stage.is_some()) {
+                            let mut staged: Vec<_> = plan.members.iter().collect();
+                            staged.sort_by_key(|m| m.stage.unwrap_or(0));
+                            let pipeline = staged
+                                .iter()
+                                .map(|m| {
+                                    format!(
+                                        "{}(阶段{}{})",
+                                        m.agent,
+                                        m.stage.unwrap_or(0),
+                                        if m.verdict_gate { "，验收门禁" } else { "" }
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" → ");
+                            line.push_str(&format!(
+                                "阶段流水线：{pipeline}——系统强制低阶段完成/通过才解锁高阶段，验收门禁成员必须输出严格 verdict。"
+                            ));
+                        }
                         lines.push(line);
                     }
                     None => {
@@ -2233,9 +2279,15 @@ impl ToolRouter {
             } else {
                 "本 run"
             };
-            lines.push(format!(
-                "- 派发义务：{ctx}前，{window}必须已真实 spawn_subagent(type={name}) 派发{label}，否则调用会被拦截。"
-            ));
+            if node.data.write_isolation == Some(true) {
+                lines.push(format!(
+                    "- 派发义务（严格委托）：{ctx}一律被拦截——禁止自行修改。你必须把实施任务整体委派给{label}：spawn_subagent(type={name})，由其内部循环完成编码、审查与测试验收（验收覆盖的必须是军团内真实写出的代码）。不要用纯调研/空跑派发应付义务；验收未通过或编排违例时须修复后重派（封顶 2 次），重派耗尽须在最终答复中向用户如实上报验收未通过。"
+                ));
+            } else {
+                lines.push(format!(
+                    "- 派发义务：{ctx}前，{window}必须已真实 spawn_subagent(type={name}) 派发{label}，否则调用会被拦截。"
+                ));
+            }
         }
         if required_extensions(&graph).is_empty() {
             lines.push("- 图中包含前置要求（Requirement）与禁止内容（Restriction）约束：命中触发器时按连线顺序校验。".into());

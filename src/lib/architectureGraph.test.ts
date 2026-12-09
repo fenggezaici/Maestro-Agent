@@ -509,7 +509,13 @@ describe('squad 军团（subnet 子沙盘）', () => {
 
   it('delivery-team 预置模板：编码、审查、测试验收三段均通过校验', () => {
     const built = SANDBOX_TEMPLATES.find((template) => template.id === 'delivery-team')!.build(SEED);
-    expect(built.nodes[0]?.data.squad).toBe('delivery-team');
+    const squadNode = built.nodes.find((node) => node.data.nodeType === 'squad');
+    expect(squadNode?.data.squad).toBe('delivery-team');
+    // 严格委托默认开启 + 修改触发器连入（义务成立，写隔离生效）。
+    expect(squadNode?.data.writeIsolation).toBe(true);
+    const triggerNode = built.nodes.find((node) => node.data.nodeType === 'trigger');
+    expect(triggerNode?.data.action).toBe('modify');
+    expect(built.edges.some((edge) => edge.source === triggerNode!.id && edge.target === squadNode!.id)).toBe(true);
     const sub = built.squads?.['delivery-team'];
     expect(sub).toBeDefined();
     expect(validateSquadDraft('delivery-team', sub!.nodes, sub!.edges)).toEqual([]);

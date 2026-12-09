@@ -59,6 +59,9 @@ export interface GraphNodeData {
   stage?: number;
   /** 验收门禁：成员最终 verdict 必须 PASS 才算完成；必须搭配 stage。 */
   verdictGate?: boolean;
+  /** 严格委托：命中修改触发链时父循环写调用一律拦截——实现只能在
+   * 军团/子智能体内部循环发生（验收覆盖真实写出的代码）。 */
+  writeIsolation?: boolean;
 }
 
 export interface GraphNode {
