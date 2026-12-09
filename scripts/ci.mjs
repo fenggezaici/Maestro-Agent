@@ -66,7 +66,8 @@ if (!fast) {
   });
   // 与远端 test job 对齐的 headless 冒烟：二进制真实启动、无 GUI 依赖、
   // 控制台子系统 attach 不崩溃的最低保证（tests/cli.rs 已覆盖 mock LLM 全链路）。
-  const exe = process.platform === 'win32' ? 'target/debug/maestro.exe' : 'target/debug/maestro';
+  // 走专用脚本而非 shell 命令串——cmd 把正斜杠当开关前缀、反斜杠又要穿过
+  // 多层转义，shell 形态在本机实测两种写法都会失败。
   steps.push({
     name: 'cargo build',
     command: 'cargo build --manifest-path src-tauri/Cargo.toml',
@@ -74,7 +75,7 @@ if (!fast) {
   });
   steps.push({
     name: 'headless cli smoke',
-    command: `${exe} --version && ${exe} doctor`,
+    command: 'node scripts/smoke-headless.mjs',
   });
   if (!noE2e) steps.push({ name: 'preview e2e', command: 'node scripts/e2e-preview.mjs' });
   if (desktop) {
