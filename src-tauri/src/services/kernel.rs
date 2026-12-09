@@ -2399,6 +2399,39 @@ impl Kernel {
                                     format!(
                                         "Permission rule denied tool: {tool}; a user permission rule denies this action/resource in every mode"
                                     )
+                                } else if tool == "run_command" {
+                                    // 拒绝原因透明化：模型需要知道是命令本身危险
+                                    // 还是仅仅没登记，否则只能盲目换标志试探。
+                                    // 用原始命令文本（不受上方 background 置空影响）。
+                                    let cmd = Self::command_arg(arguments_json)
+                                        .unwrap_or_default()
+                                        .chars()
+                                        .take(200)
+                                        .collect::<String>();
+                                    let wants_background =
+                                        serde_json::from_str::<serde_json::Value>(arguments_json)
+                                            .ok()
+                                            .and_then(|value| {
+                                                value.get("background").and_then(|v| v.as_bool())
+                                            })
+                                            .unwrap_or(false);
+                                    if cmd.is_empty() {
+                                        format!(
+                                            "Plan Mode blocked tool: {tool}; only read tools and allowlisted read-only commands are allowed"
+                                        )
+                                    } else if wants_background {
+                                        format!(
+                                            "Plan 模式拒绝：background 后台命令在 Plan 模式不可用（走 shell 无法保证只读）。请去掉 background 以前台重试 `{cmd}`；白名单只读命令可直接执行"
+                                        )
+                                    } else if command_policy::is_dangerous(&cmd) {
+                                        format!(
+                                            "Plan 模式拒绝：命令 `{cmd}` 命中危险/写操作分类（Plan 只允许只读命令）。确需执行请切换到 Code 模式后重试"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Plan 模式拒绝：命令 `{cmd}` 未命中只读命令白名单。git status/diff/log/show/blame/rev-parse/ls-files、rg/fd/grep/cat/ls/head/tail/wc/sort（相对路径）等常用只读形态可直放；含空格或 * ? 等字符的参数用引号包裹后重试（如 git ls-files \"*.rs\"）；写/危险命令请切到 Code 模式"
+                                        )
+                                    }
                                 } else {
                                     format!(
                                         "Plan Mode blocked tool: {tool}; only read tools and allowlisted read-only commands are allowed"
@@ -7741,18 +7774,20 @@ mod tests {
             .set_workspace_root(Some(workspace.path().to_path_buf()))
             .await;
         let (plan_run, _rx) = seed_run_mode(&kernel, Mode::Plan).await;
-        // 非白名单命令：不挂起，直接拒绝。
-        for arguments in [
-            r#"{"command":"npm install"}"#,
-            r#"{"command":"git push"}"#,
-            r#"{"command":"whoami","background":true}"#,
-        ] {
+        // 非白名单命令：不挂起，直接拒绝——拒绝原因对模型透明（区分未登记
+        // 只读形态与危险/写操作，background 单列）。
+        let cases: [(&str, &str); 3] = [
+            (r#"{"command":"npm install"}"#, "未命中只读命令白名单"),
+            (r#"{"command":"git push"}"#, "命中危险/写操作分类"),
+            (r#"{"command":"whoami","background":true}"#, "background 后台命令在 Plan 模式不可用"),
+        ];
+        for (arguments, expected) in cases {
             let denied = kernel
                 .execute_model_tool(plan_run, "run_command", arguments)
                 .await
                 .unwrap_err();
             assert!(denied.contains("【命令未执行】"), "{denied}");
-            assert!(denied.contains("Plan Mode blocked"), "{denied}");
+            assert!(denied.contains(expected), "{denied}");
         }
         // 白名单命令直放：无审批环节，直接执行返回输出。
         let output = kernel
@@ -7797,7 +7832,7 @@ mod tests {
             results[0]
                 .as_ref()
                 .unwrap_err()
-                .contains("Plan Mode blocked"),
+                .contains("命中危险/写操作分类"),
             "{:?}",
             results[0]
         );

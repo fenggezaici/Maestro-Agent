@@ -17,24 +17,33 @@
 //! rarely being interrupted.
 //!
 //! The read-only parser is still conservative about metacharacters: outside
-//! quotes they are rejected outright, so an accepted command can never become
-//! a compound one. Inside quotes they pass through literally — read-only
-//! execution is type-driven argv (`run_pipeline` spawns each segment with
-//! `Command::new(program).args(args)`, pipes are real fds, there is no shell
-//! anywhere in the chain), so a quoted `*` reaches the program exactly as
-//! written, which is precisely what `git ls-files "*.rs"` (git-side glob) or
-//! `git log --pretty=format:"%h"` need. The unquoted rejection stays as the
+//! quotes, characters that can **compose** commands (`& | ; < >` `` ` `` `$`
+//! and the grouping braces) are rejected outright, so an accepted command can
+//! never become a compound one. Pure expansion characters (`~ ^ %`) pass
+//! literally — they cannot compose commands in any shell, and no-shell argv
+//! execution never expands them, which is precisely what `git diff HEAD~1`
+//! or `git log --format=%H` need. Inside quotes everything passes through
+//! literally — read-only execution is type-driven argv (`run_pipeline` spawns
+//! each segment with `Command::new(program).args(args)`, pipes are real fds,
+//! there is no shell anywhere in the chain), so a quoted `*` reaches the
+//! program exactly as written, which is precisely what `git ls-files "*.rs"`
+//! (git-side glob) needs. The unquoted composition rejection stays as the
 //! regression guard, and the tests pin the literal-argv semantics so a future
 //! change that reintroduces a shell fails loudly.
 
 /// Same ceiling as the exec adapter: longer strings are never parsed.
 const MAX_COMMAND_CHARS: usize = 4096;
 
-/// Characters that only mean something to a shell. Rejected **outside quotes**,
-/// so an accepted command is always a single literal invocation; inside quotes
-/// they are literal argv content because execution never involves a shell.
+/// Shell **composition** characters. Rejected **outside quotes**, so an
+/// accepted command is always a single literal invocation; inside quotes they
+/// are literal argv content because execution never involves a shell.
+/// `~`/`^`/`%` are deliberately absent: they expand but can never compose
+/// commands in any shell, and direct-argv execution passes them literally —
+/// git revisions (`HEAD~1`, `HEAD^`) and format strings (`--format=%H`) need
+/// them unquoted. File-reading positionals still reject leading `~`/`%` via
+/// [`positional_is_relative`], so home/env paths stay out of scope.
 const SHELL_METACHARS: &[char] = &[
-    '&', '|', ';', '<', '>', '^', '%', '$', '`', '(', ')', '{', '}', '[', ']', '*', '?', '~', '!',
+    '&', '|', ';', '<', '>', '$', '`', '(', ')', '{', '}', '[', ']', '*', '?', '!',
     '#',
 ];
 
@@ -920,6 +929,9 @@ fn dangerous_program_exempt(program: &str, args: &[String]) -> bool {
 }
 
 fn git_dangerous(args: &[String]) -> bool {
+    // 良性展示开关（`--no-pager`/`-P`）先剥离——`git --no-pager push` 仍按
+    // push 判危险，`git --no-pager diff` 不再误伤。
+    let args = strip_benign_git_globals(args);
     let Some(sub) = args.first() else {
         return false;
     };
@@ -1122,6 +1134,19 @@ fn args_match(args: &[String], flags: &[FlagSpec], allow_positional: bool) -> bo
                     }
                 }
             }
+            // `-U0` 这类黏连短旗值（getopt 惯例，等同 `-U 0`）：单 `-` token
+            // 以某个已登记 valued 短旗（名长恰为 2）为前缀且剩余非空。值本就
+            // 在同一 argv token 内、无 shell 参与，不存在注入面；valued 标志
+            // 的值内容本来就不做限制。
+            if !arg.starts_with("--") && arg.len() > 2 {
+                let glued = flags.iter().any(|spec| {
+                    spec.takes_value && spec.name.len() == 2 && arg.starts_with(spec.name)
+                });
+                if glued {
+                    index += 1;
+                    continue;
+                }
+            }
             // `--flag=value` 内联形态：值在同一 argv 元素内，无 shell 参与
             // 不存在注入面——按 valued 规格接受；非 valued 规格拒收。
             if let Some(eq) = arg.strip_prefix("--").and_then(|rest| rest.find('=')) {
@@ -1181,8 +1206,12 @@ const GIT_STATUS: &[FlagSpec] = &[
     flag("--ignore-submodules"),
     flag("--"),
 ];
+// diff 格式标志族在 GIT_DIFF/GIT_SHOW/GIT_LOG 三表间手工同步——三者接受同一
+// 套 diff 输出参数。明确不入表的危险面：`--output`（写文件）、`--ext-diff`/
+// `--textconv`（执行外部程序）、`--no-index`（可比较工作区外任意路径）。
 const GIT_DIFF: &[FlagSpec] = &[
     flag("--stat"),
+    valued("--stat"),
     flag("--shortstat"),
     flag("--numstat"),
     flag("--name-only"),
@@ -1190,11 +1219,47 @@ const GIT_DIFF: &[FlagSpec] = &[
     flag("--cached"),
     flag("--staged"),
     flag("--no-color"),
+    // ---- diff 格式族（与 GIT_SHOW/GIT_LOG 同步）----
+    flag("--raw"),
+    flag("-p"),
+    flag("-u"),
+    flag("--patch"),
+    flag("-s"),
+    flag("--no-patch"),
+    flag("--patch-with-stat"),
+    flag("--compact-summary"),
+    flag("--summary"),
+    flag("--dirstat"),
+    valued("--dirstat"),
+    flag("-z"),
+    flag("--full-index"),
+    flag("--abbrev"),
+    valued("--abbrev"),
+    flag("-M"),
+    valued("-M"),
+    flag("-C"),
+    valued("-C"),
+    flag("--no-renames"),
+    valued("--find-renames"),
+    valued("--find-copies"),
+    valued("--diff-algorithm"),
+    valued("-U"),
+    valued("--unified"),
+    valued("--inter-hunk-context"),
+    flag("-w"),
+    flag("--ignore-all-space"),
+    flag("-b"),
+    flag("--ignore-space-change"),
+    flag("--ignore-blank-lines"),
+    flag("--ignore-space-at-eol"),
+    flag("--ignore-cr-at-eol"),
+    // ---- 同步结束 ----
     flag("--"),
 ];
 const GIT_LOG: &[FlagSpec] = &[
     flag("--oneline"),
     flag("--stat"),
+    valued("--stat"),
     flag("--shortstat"),
     flag("--numstat"),
     flag("--graph"),
@@ -1223,15 +1288,85 @@ const GIT_LOG: &[FlagSpec] = &[
     valued("--date"),
     valued("--pretty"),
     valued("--format"),
+    // ---- diff 格式族（与 GIT_DIFF/GIT_SHOW 同步；`-p` 已在上方原生登记）----
+    flag("--raw"),
+    flag("-u"),
+    flag("--patch"),
+    flag("-s"),
+    flag("--no-patch"),
+    flag("--patch-with-stat"),
+    flag("--compact-summary"),
+    flag("--summary"),
+    flag("--dirstat"),
+    valued("--dirstat"),
+    flag("-z"),
+    flag("--full-index"),
+    flag("--abbrev"),
+    valued("--abbrev"),
+    flag("-M"),
+    valued("-M"),
+    flag("-C"),
+    valued("-C"),
+    flag("--no-renames"),
+    valued("--find-renames"),
+    valued("--find-copies"),
+    valued("--diff-algorithm"),
+    valued("-U"),
+    valued("--unified"),
+    valued("--inter-hunk-context"),
+    flag("-w"),
+    flag("--ignore-all-space"),
+    flag("-b"),
+    flag("--ignore-space-change"),
+    flag("--ignore-blank-lines"),
+    flag("--ignore-space-at-eol"),
+    flag("--ignore-cr-at-eol"),
+    // ---- 同步结束 ----
     flag("--"),
 ];
 const GIT_SHOW: &[FlagSpec] = &[
     flag("--stat"),
+    valued("--stat"),
     flag("--no-color"),
     flag("--name-only"),
     flag("--name-status"),
     valued("--pretty"),
     valued("--format"),
+    // ---- diff 格式族（与 GIT_DIFF/GIT_LOG 同步）----
+    flag("--raw"),
+    flag("-p"),
+    flag("-u"),
+    flag("--patch"),
+    flag("-s"),
+    flag("--no-patch"),
+    flag("--patch-with-stat"),
+    flag("--compact-summary"),
+    flag("--summary"),
+    flag("--dirstat"),
+    valued("--dirstat"),
+    flag("-z"),
+    flag("--full-index"),
+    flag("--abbrev"),
+    valued("--abbrev"),
+    flag("-M"),
+    valued("-M"),
+    flag("-C"),
+    valued("-C"),
+    flag("--no-renames"),
+    valued("--find-renames"),
+    valued("--find-copies"),
+    valued("--diff-algorithm"),
+    valued("-U"),
+    valued("--unified"),
+    valued("--inter-hunk-context"),
+    flag("-w"),
+    flag("--ignore-all-space"),
+    flag("-b"),
+    flag("--ignore-space-change"),
+    flag("--ignore-blank-lines"),
+    flag("--ignore-space-at-eol"),
+    flag("--ignore-cr-at-eol"),
+    // ---- 同步结束 ----
     flag("--"),
 ];
 const GIT_REFLOG: &[FlagSpec] = &[
@@ -1400,12 +1535,31 @@ fn without_numeric_shortcut(args: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Benign git global options: pure presentation toggles that can neither
+/// execute nor reconfigure git. `-c`/`--exec-path`/`--git-dir`/`-C` etc. stay
+/// rejected — `-c` injects arbitrary config, the others redirect paths.
+const GIT_BENIGN_GLOBALS: &[&str] = &["--no-pager", "-P"];
+
+/// Strip leading benign global options so the subcommand can be examined.
+/// Anything else starting with `-` keeps the caller's reject/dangerous verdict.
+fn strip_benign_git_globals(mut args: &[String]) -> &[String] {
+    while let Some(first) = args.first() {
+        if GIT_BENIGN_GLOBALS.contains(&first.as_str()) {
+            args = &args[1..];
+        } else {
+            break;
+        }
+    }
+    args
+}
+
 fn git_args(args: &[String]) -> bool {
+    let args = strip_benign_git_globals(args);
     let Some(subcommand) = args.first() else {
         return false;
     };
-    // Global options (`-c`, `--no-pager`, …) can execute or reconfigure git, so
-    // the first argument must be a plain subcommand.
+    // Global options (`-c`, `--exec-path`, …) can execute or reconfigure git,
+    // so the first non-benign argument must be a plain subcommand.
     if subcommand.starts_with('-') {
         return false;
     }
@@ -1547,10 +1701,14 @@ fn split_flags_positionals<'a>(
 }
 
 /// 单个位置参数的工作区内相对性（与 positionals_are_relative 同口径）。
+/// `~`/`%` 前导同样拒收：元字符放宽只服务 git 修订符（`HEAD~1` 在 token
+/// 中段，不经此函数），文件读取命令的家目录/环境变量前导路径必须留在边界外。
 fn positional_is_relative(arg: &str) -> bool {
     !arg.contains(':')
         && !arg.starts_with('/')
         && !arg.starts_with('\\')
+        && !arg.starts_with('~')
+        && !arg.starts_with('%')
         && !arg.split(['/', '\\']).any(|part| part == "..")
 }
 
@@ -1564,6 +1722,8 @@ fn positionals_are_relative(args: &[String]) -> bool {
             || (!arg.contains(':')
                 && !arg.starts_with('/')
                 && !arg.starts_with('\\')
+                && !arg.starts_with('~')
+                && !arg.starts_with('%')
                 && !arg.split(['/', '\\']).any(|part| part == ".."))
     })
 }
@@ -1728,6 +1888,7 @@ mod tests {
             "git rev-parse --abbrev-ref HEAD",
             "git ls-files --modified",
             "git blame -L 1,10 src/a.ts",
+            "git blame -L1,10 src/a.ts",
             "git describe --tags --always",
             "git shortlog -s HEAD",
             "git branch --list",
@@ -1736,6 +1897,43 @@ mod tests {
             "git config --global --get user.name",
             "git config --list",
             "git.exe status",
+        ] {
+            assert!(safe(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn git_benign_global_options_and_diff_family_are_safe() {
+        for command in [
+            // 截图原案五条：良性全局选项 + diff 扩面 + 黏连短旗值。
+            "git diff --raw",
+            "git diff --stat --ignore-all-space",
+            "git diff -U0 core/ review_config.py",
+            "git --no-pager diff HEAD --numstat",
+            "git --no-pager status",
+            // 良性全局选项的等价与叠加形态。
+            "git -P diff --stat",
+            "git --no-pager -P log --oneline",
+            // diff 格式族。
+            "git diff -w",
+            "git diff -b --ignore-blank-lines",
+            "git diff --patch-with-stat --compact-summary",
+            "git diff --dirstat=cumulative",
+            "git diff --stat=120",
+            "git diff -M -C --cached",
+            "git diff -M90 -C80 --stat",
+            "git log -M90 --oneline",
+            "git show --find-renames=90",
+            "git diff --unified=3",
+            "git diff -U 5 src/a.rs",
+            "git diff HEAD~1",
+            "git diff HEAD~3..HEAD",
+            "git show HEAD^ --raw",
+            "git show --raw -U0",
+            "git log -p -w",
+            "git log -n20 --oneline",
+            "git log --format=%H",
+            "git log --raw --abbrev=8",
         ] {
             assert!(safe(command), "{command}");
         }
@@ -1753,11 +1951,16 @@ mod tests {
             "git clean -fdx",
             "git stash",
             "git -c core.pager=calc diff",
-            "git --no-pager diff",
+            "git -c core.fsmonitor=evil status",
+            "git --no-pager -c x=y diff",
+            "git -C ../x status",
+            "git --git-dir=x status",
             "git diff --output=x",
             "git diff --output x",
             "git log --output x",
-            "git log --format=%H",
+            "git diff --no-index a b",
+            "git diff --ext-diff",
+            "git diff --textconv",
             "git branch -D main",
             "git branch new-branch",
             "git config user.name x",
@@ -1783,12 +1986,10 @@ mod tests {
             "git status < in.txt",
             "git status\ndel x",
             "git status\tdel x",
-            "git status %PATH%",
             "git status ^& del x",
             "git status $(rm -rf .)",
             "git status `rm -rf .`",
             "git status *.rs",
-            "git status ~/x",
             "git status !x",
             "git status #x",
             "git status (x)",
@@ -1797,6 +1998,18 @@ mod tests {
             "git status ?",
         ] {
             assert!(!safe(command), "{command}");
+        }
+        // `~`/`^`/`%` 纯展开字符的有意放宽：它们在 token 中段是 git 修订符
+        // （`HEAD~1`/`HEAD^`）与格式串（`--format=%H`）的刚需；无 shell 直跑
+        // 下按字面抵达程序，任何 shell 也无法用它们组合命令。
+        for command in [
+            "git status %PATH%",
+            "git status ~/x",
+            "git log --format=%H",
+            "git diff HEAD~1",
+            "git show HEAD^",
+        ] {
+            assert!(safe(command), "{command}");
         }
     }
 
@@ -1846,7 +2059,9 @@ mod tests {
             "cat C:/Windows/system.ini",
             "cat /etc/passwd",
             "cat ../outside.txt",
+            "cat ~/.ssh/config",
             "head ..\\\\secret.txt",
+            "head %SYSTEMROOT%\\\\x",
             "more C:\\\\autoexec.bat",
             "fd -x rm",
             "grep -r x /etc",
@@ -2032,6 +2247,9 @@ mod tests {
             "git add .",
             "git commit -m x",
             "git log --oneline -n 5",
+            "git --no-pager diff",
+            "git --no-pager status",
+            "git -P log --oneline",
             "git merge feature",
             "git checkout -b new-branch",
             "git stash",
@@ -2091,6 +2309,8 @@ mod tests {
             "choco install x",
             "git push",
             "git push origin main",
+            "git --no-pager push",
+            "git --no-pager reset --hard",
             "git reset --hard",
             "git clean -fd",
             "git checkout .",

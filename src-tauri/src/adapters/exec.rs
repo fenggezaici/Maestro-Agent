@@ -239,7 +239,7 @@ pub async fn run_program(
         .canonicalize()
         .map_err(|_| "工作区不可用".to_string())?;
     let mut process = Command::new(program);
-    process.args(args);
+    process.args(hardened_git_args(program, args));
     apply_git_env(&mut process, program);
     spawn_and_collect(
         process,
@@ -252,19 +252,38 @@ pub async fn run_program(
     .await
 }
 
-/// git would otherwise spawn a pager and refresh the index; both would make
-/// a "read-only" command write or block.
-fn apply_git_env(process: &mut Command, program: &Path) {
-    if program
+fn is_git(program: &Path) -> bool {
+    program
         .file_stem()
         .and_then(|stem| stem.to_str())
         .is_some_and(|stem| stem.eq_ignore_ascii_case("git"))
-    {
+}
+
+/// git would otherwise spawn a pager and refresh the index; both would make
+/// a "read-only" command write or block.
+fn apply_git_env(process: &mut Command, program: &Path) {
+    if is_git(program) {
         process
             .env("GIT_PAGER", "cat")
             .env("PAGER", "cat")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0");
+    }
+}
+
+/// 仓库 `.git/config` 可把 `core.fsmonitor` 配成一个 hook 命令，git 扫描工作
+/// 区时会拉起它——即使 `git status` 这类白名单只读命令也不例外。CLI `-c` 优先
+/// 级高于仓库配置，且模型无法经白名单传入 `-c`（`git_args` 拒收一切非良性全局
+/// 选项），所以在 argv 最前注入该覆盖可收口此执行面而不给命令行任何新影响。
+fn hardened_git_args(program: &Path, args: &[String]) -> Vec<String> {
+    if is_git(program) {
+        let mut hardened = Vec::with_capacity(args.len() + 2);
+        hardened.push("-c".to_string());
+        hardened.push("core.fsmonitor=false".to_string());
+        hardened.extend(args.iter().cloned());
+        hardened
+    } else {
+        args.to_vec()
     }
 }
 
@@ -291,7 +310,7 @@ pub async fn run_pipeline(
     let mut names: Vec<String> = Vec::new();
     for (program, args) in segments {
         let mut process = Command::new(program);
-        process.args(args);
+        process.args(hardened_git_args(program, args));
         apply_git_env(&mut process, program);
         names.push(format!(
             "{} {}",
@@ -1030,6 +1049,30 @@ mod tests {
         .await
         .unwrap();
         assert!(out.contains("a&b c"), "{out}");
+    }
+
+    #[test]
+    fn git_argv_is_hardened_against_repo_fsmonitor_hooks() {
+        let git = if cfg!(windows) {
+            Path::new("C:/Program Files/Git/cmd/git.exe")
+        } else {
+            Path::new("/usr/bin/git")
+        };
+        let hardened = hardened_git_args(git, &["status".to_string(), "--short".to_string()]);
+        assert_eq!(
+            hardened,
+            vec!["-c", "core.fsmonitor=false", "status", "--short"],
+            "CLI -c 必须在 argv 最前且先于子命令"
+        );
+        // 全局选项原样保留在注入之后（`--no-pager` 等良性前缀不影响注入位置）。
+        let hardened = hardened_git_args(git, &["--no-pager".to_string(), "diff".to_string()]);
+        assert_eq!(
+            hardened,
+            vec!["-c", "core.fsmonitor=false", "--no-pager", "diff"]
+        );
+        // 非 git 程序 argv 原样不动。
+        let plain = hardened_git_args(Path::new("/bin/echo"), &["x".to_string()]);
+        assert_eq!(plain, vec!["x"]);
     }
 
     #[tokio::test]
