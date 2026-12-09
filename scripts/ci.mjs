@@ -4,10 +4,11 @@
 /// over MSVC's linker and the build fails with a confusing error).
 ///
 /// Usage:
-///   corepack pnpm ci            # full local gate
-///   corepack pnpm ci:fast       # frontend tests + build only
-///   corepack pnpm ci:desktop    # full gate + real-IPC desktop E2E
+///   corepack pnpm verify         # full local gate
+///   corepack pnpm verify:fast    # frontend tests + build only
+///   corepack pnpm verify:desktop # full gate + real-IPC desktop E2E
 ///   node scripts/ci.mjs --no-e2e --fail-fast
+/// （`corepack pnpm ci` 命中 pnpm 内置的清理安装命令，不是门禁——脚本名是 verify。）
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
@@ -63,10 +64,30 @@ if (!fast) {
     command: 'cargo test --manifest-path src-tauri/Cargo.toml --workspace',
     msvc: true,
   });
+  // 与远端 test job 对齐的 headless 冒烟：二进制真实启动、无 GUI 依赖、
+  // 控制台子系统 attach 不崩溃的最低保证（tests/cli.rs 已覆盖 mock LLM 全链路）。
+  const exe = process.platform === 'win32' ? 'target/debug/maestro.exe' : 'target/debug/maestro';
+  steps.push({
+    name: 'cargo build',
+    command: 'cargo build --manifest-path src-tauri/Cargo.toml',
+    msvc: true,
+  });
+  steps.push({
+    name: 'headless cli smoke',
+    command: `${exe} --version && ${exe} doctor`,
+  });
   if (!noE2e) steps.push({ name: 'preview e2e', command: 'node scripts/e2e-preview.mjs' });
   if (desktop) {
-    if (hasDesktopDriver()) steps.push({ name: 'desktop e2e', command: 'node scripts/e2e-desktop.mjs' });
-    else console.warn('[ci] 跳过 desktop e2e：缺少 tauri-driver 或 msedgedriver（node scripts/e2e-driver-setup.mjs）');
+    if (hasDesktopDriver()) {
+      // 远端 desktop job 同款前置：WebDriver 桥只在 tauri/test 特性下编译进二进制，
+      // 缺了它 tauri-driver 永远连不上。
+      steps.push({
+        name: 'desktop build (tauri/test)',
+        command: 'cargo build --manifest-path src-tauri/Cargo.toml --features tauri/test',
+        msvc: true,
+      });
+      steps.push({ name: 'desktop e2e', command: 'node scripts/e2e-desktop.mjs' });
+    } else console.warn('[ci] 跳过 desktop e2e：缺少 tauri-driver 或 msedgedriver（node scripts/e2e-driver-setup.mjs）');
   }
 }
 
